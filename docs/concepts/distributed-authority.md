@@ -223,7 +223,7 @@ periodic anti-entropy (the anti-entropy admission requires a ready state). Self-
 `READY` is **not authorized by Stage 2**: there is no `PromoteToReady` path in the current
 code, and a `SYNCING` replica cannot move itself to `READY`. A controlled `READY` promotion
 through authorized Stage 3D orchestration (synchronization-completion promotion; the operator's
-finalization and lifecycle coordination) is planned, not implemented; Stages 3C–3D do not imply
+finalization and lifecycle coordination) is planned, not implemented; Stages 3C.2–3C.3 and 3D do not imply
 unrestricted self-promotion. The
 request-purpose header is untrusted — it only selects which admission check the serving replica
 applies; it never grants a privilege. mTLS and epoch validation apply regardless of the header.

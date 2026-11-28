@@ -23,8 +23,12 @@ membership, reusing the existing discovery manager and the production
 `peertls.BootstrapSourceObserver`, with bounded execution and typed selection outcomes) is
 implemented and locally tested
 (see [Stage 3B — deterministic bootstrap-source discovery and selection](#stage-3b--deterministic-bootstrap-source-discovery-and-selection));
-Stages 3C–3D (sweep scheduling, synchronization-completion `READY` promotion) are designed
-but not implemented.
+Stage 3C.1 (bounded, caller-driven bootstrap sweep and progress accounting: the `BootstrapSweep`
+that composes multiple Stage 2 `FetchBootstrapBaseline` page transfers into a bounded, resumable
+inventory sweep pinned to a fixed source and authoritative target, with 9 typed outcomes,
+in-memory cursor progression, and concurrent-execution busy-rejection) is implemented and
+locally tested; Stages 3C.2-3C.3 (retry coordination, initial catch-up) and 3D
+(synchronization-completion `READY` promotion) are designed but not implemented.
 
 This document supersedes the `Milestone 5B` and `Milestone 5C` sections of
 [architecture.md](architecture.md) where the two disagree. For a learning-oriented walkthrough of
@@ -1238,8 +1242,9 @@ through the migration).
 
 ### What Stage 3A does NOT implement
 
-- Automatic source discovery or selection (Stage 3B).
-- Periodic bootstrap sweep scheduling (Stage 3C).
+- Automatic source discovery or selection (Stage 3B, implemented).
+- Bounded bootstrap sweep and progress accounting (Stage 3C.1, implemented).
+- Periodic bootstrap sweep scheduling and retry coordination (Stage 3C.2, planned).
 - Synchronization-completion `READY` promotion from `SYNCING` (Stage 3D).
 - Production orchestration worker.
 - M5C operator recovery.
@@ -1406,7 +1411,7 @@ authority to recover. `RECOVERY_REQUIRED` is driven by the controller's own auth
 evaluation (a conflicting durable binding, a proven epoch mismatch, or a confirmed
 genesis-authorization revocation), not by the absence of an eligible source. The
 selector's no-source result is a typed, structured outcome that the
-future Stage 3C orchestration layer can act on without parsing error-string strings.
+future Stage 3C.2 orchestration layer can act on without parsing error-string strings.
 
 ### Stage 3B tests
 

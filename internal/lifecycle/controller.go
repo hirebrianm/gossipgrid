@@ -2299,6 +2299,23 @@ func (c *Controller) CommitUnderAuthorization(fn func() error) error {
 	return fn()
 }
 
+// ErrBootstrapAuthorizationRejected is the narrow, typed sentinel returned
+// by the bootstrap commit guard (CommitUnderBootstrapAuthorization) when the
+// guard rejects the commit before executing the callback — that is, when the
+// bootstrap authorization is no longer valid at the commit boundary (a
+// revocation, an epoch/metadata change, a stale or invalid observation, a
+// binding change, or Stop). It is distinct from an error returned BY the
+// callback (an ordinary store or SQLite failure inside the bounded install
+// transaction), which is NOT wrapped with this sentinel.
+//
+// The anti-entropy engine (internal/antientropy) wraps this sentinel when a
+// bootstrap admission check or a bootstrap commit guard rejects before the
+// callback is executed, so the bootstrap sweep can classify the outcome with
+// errors.Is instead of error-string parsing. A callback-internal error is
+// preserved through the engine's normal wrapping without this sentinel, so it
+// is classified as an ordinary page failure, not an authorization failure.
+var ErrBootstrapAuthorizationRejected = errors.New("lifecycle bootstrap authorization rejected: the guard rejected the commit before executing the callback")
+
 // CommitUnderBootstrapAuthorization executes a commit callback (installing a
 // fetched bootstrap baseline into the local store) while holding the
 // controller's authorization read lock (c.mu RLock) and the lifecycle state
@@ -2369,7 +2386,12 @@ func (c *Controller) CommitUnderBootstrapAuthorization(expected RequestContext, 
 	defer c.machine.mu.RUnlock()
 	snap := c.authorizationSnapshotLocked()
 	if !snap.bootstrapAuthorized() {
-		return errors.New("lifecycle bootstrap commit rejected: " + snap.bootstrapAuthorizationReason())
+		// A pre-callback rejection: the bootstrap authorization is no longer
+		// valid at the commit boundary. The typed sentinel
+		// (ErrBootstrapAuthorizationRejected) lets the anti-entropy engine
+		// classify this as a typed authorization failure rather than an
+		// ordinary page failure (errors.Is; no error-string parsing).
+		return fmt.Errorf("%w: %s", ErrBootstrapAuthorizationRejected, snap.bootstrapAuthorizationReason())
 	}
 	// Validate the pinned expected context against the CURRENT snapshot's
 	// metadata (Issue 4: no old response installed under newly acquired
@@ -2378,17 +2400,30 @@ func (c *Controller) CommitUnderBootstrapAuthorization(expected RequestContext, 
 	// incomplete expected context is rejected (fail-closed). The disabled
 	// passthrough (above) handles the no-pin case.
 	if expected.ClusterID == "" || expected.EpochID == "" {
-		return errors.New("lifecycle bootstrap commit rejected: expected context is incomplete (both ClusterID and EpochID are required when lifecycle is enabled)")
+		// A pre-callback rejection: the expected context is incomplete. The
+		// typed sentinel is preserved so the engine can classify this as an
+		// authorization failure (the callback was not executed).
+		return fmt.Errorf("%w: expected context is incomplete (both ClusterID and EpochID are required when lifecycle is enabled)", ErrBootstrapAuthorizationRejected)
 	}
 	meta := snap.Metadata
 	if meta == nil {
-		return errors.New("lifecycle bootstrap commit rejected: no authoritative metadata to validate the expected context against")
+		// A pre-callback rejection: no authoritative metadata to validate
+		// against. The typed sentinel is preserved.
+		return fmt.Errorf("%w: no authoritative metadata to validate the expected context against", ErrBootstrapAuthorizationRejected)
 	}
 	if expected.ClusterID != meta.ClusterID {
-		return errors.New("lifecycle bootstrap commit rejected: epoch changed — expected cluster " + expected.ClusterID + " but current snapshot is " + meta.ClusterID)
+		// A pre-callback rejection: the pinned expected cluster differs from
+		// the current snapshot's metadata (an explicit pinned-target
+		// mismatch; the callback was not executed). The typed sentinel is
+		// preserved.
+		return fmt.Errorf("%w: expected cluster %s but current snapshot is %s", ErrBootstrapAuthorizationRejected, expected.ClusterID, meta.ClusterID)
 	}
 	if expected.EpochID != meta.EpochID {
-		return errors.New("lifecycle bootstrap commit rejected: epoch changed — expected epoch " + expected.EpochID + " but current snapshot is " + meta.EpochID)
+		// A pre-callback rejection: the pinned expected epoch differs from
+		// the current snapshot's metadata (an explicit pinned-target
+		// mismatch; the callback was not executed). The typed sentinel is
+		// preserved.
+		return fmt.Errorf("%w: expected epoch %s but current snapshot is %s", ErrBootstrapAuthorizationRejected, expected.EpochID, meta.EpochID)
 	}
 	return fn()
 }

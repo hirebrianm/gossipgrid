@@ -987,6 +987,17 @@ func normalizeDialAddr(addr string) (string, error) {
 	return normalizedHost + ":" + strconv.FormatUint(portNum, 10), nil
 }
 
+// NormalizeDialAddr is the exported form of the shared dial-address
+// normalization used by the bootstrap-source selector (buildCandidates and
+// revalidateAfterObservation) and the bootstrap sweep (Stage 3C.1). It
+// validates a candidate's dial address and returns the canonical, normalized
+// host:port form. The sweep reuses this single normalization (not a new
+// parser) so the stored cursor/identity and the address it dials always agree
+// with the selector's candidate convention.
+func NormalizeDialAddr(addr string) (string, error) {
+	return normalizeDialAddr(addr)
+}
+
 // validateAndNormalizeHost validates and normalizes the host component of a
 // dial address. It distinguishes numeric IP addresses from DNS hostnames:
 //
@@ -1180,7 +1191,13 @@ func validateSourceObservation(c *Controller, r SourceObservationResult, meta *C
 	if meta == nil {
 		return errors.New("source observation: no target metadata to validate against")
 	}
-	if !r.Valid(c.now()) {
+	var now time.Time
+	if c == nil {
+		now = time.Now()
+	} else {
+		now = c.now()
+	}
+	if !r.Valid(now) {
 		return fmt.Errorf("source observation is not valid or is outside its bounded lifetime (peer=%s)", r.peerIdentity)
 	}
 	if r.lifecycleState != "READY" && r.lifecycleState != "DEGRADED" {
@@ -1198,7 +1215,7 @@ func validateSourceObservation(c *Controller, r SourceObservationResult, meta *C
 	if r.peerIdentity == "" || r.peerNodeID == "" {
 		return errors.New("source observation: peer identity is missing (authenticated identity or self-reported node ID is empty)")
 	}
-	if c.cfg.NodeID != "" && r.peerNodeID == c.cfg.NodeID {
+	if c != nil && c.cfg.NodeID != "" && r.peerNodeID == c.cfg.NodeID {
 		return fmt.Errorf("source observation: the observed peer %q is the local replica; self-observation is not a bootstrap source", r.peerNodeID)
 	}
 	if r.expected.ClusterID != target.ClusterID || r.expected.EpochID != target.EpochID {
@@ -1206,6 +1223,69 @@ func validateSourceObservation(c *Controller, r SourceObservationResult, meta *C
 	}
 	if r.peerIdentity != expectedIdentity {
 		return fmt.Errorf("source observation: authenticated peer identity %q does not match the expected identity %q", r.peerIdentity, expectedIdentity)
+	}
+	return nil
+}
+
+// ValidateBootstrapSourceObservation is the shared, strict, fail-closed
+// validation of an authenticated bootstrap-source observation used by the
+// bootstrap sweep at construction (Milestone 5B, Stage 3C.1, section 2). It is
+// the same observation contract the production bootstrap-source selector
+// applies (BootstrapSourceSelector.validateObservation), applied to a
+// SelectionResult: it reuses the shared validateSourceObservation (validity,
+// eligible state, BootstrapSourceEligible and readiness, reported cluster/epoch
+// agreement, peer identity, self-exclusion, pinned-target agreement, and
+// authenticated-identity agreement) and adds the selector-specific canonical
+// PodID agreement (the peer's self-reported node ID must match the selected
+// candidate's canonical PodID).
+//
+// The metadata view passed to the shared validator carries the ORIGINAL pinned
+// target's cluster/epoch (not the current metadata), so the shared
+// validator's cluster/epoch check validates the observation's reported
+// cluster/epoch against the original target. The self-exclusion check uses the
+// supplied localNodeID (the local replica's canonical identity) in place of the
+// controller's configured NodeID; the controller is not required.
+//
+// A publicly-constructible SelectionResult is NOT treated as an unforgeable
+// token: this function performs the complete, fail-closed observation contract
+// on it. The observation need not remain valid throughout a long sweep; it is
+// validated only at construction.
+func ValidateBootstrapSourceObservation(r *SelectionResult, target RequestContext, localNodeID string) error {
+	if r == nil {
+		return errors.New("source observation: selection result is nil")
+	}
+	if r.Outcome != OutcomeSelected {
+		return fmt.Errorf("source observation: selection outcome is %s (must be selected)", r.Outcome)
+	}
+	if r.Candidate == nil {
+		return errors.New("source observation: selection result has no candidate")
+	}
+	if r.Observation == nil {
+		return errors.New("source observation: selection result has no observation")
+	}
+	if target.ClusterID == "" || target.EpochID == "" {
+		return errors.New("source observation: target must have nonempty cluster and epoch IDs")
+	}
+	meta := ClusterMetadata{
+		ClusterID: target.ClusterID,
+		EpochID:   target.EpochID,
+	}
+	// A nil controller is permitted: the shared validator's self-exclusion
+	// check is the only use of the controller and it falls back to the
+	// supplied localNodeID.
+	if err := validateSourceObservation(nil, *r.Observation, &meta, target, r.Candidate.ExpectedIdentity); err != nil {
+		return err
+	}
+	// The shared validator's self-exclusion only fires when c != nil. When a
+	// localNodeID is supplied (as in bootstrap-sweep construction), perform the
+	// self-exclusion check here using the local replica's canonical identity.
+	if localNodeID != "" && r.Observation.PeerNodeID() == localNodeID {
+		return fmt.Errorf("source observation: the observed peer %q is the local replica; self-observation is not a bootstrap source", localNodeID)
+	}
+	// Selector-specific check: the peer's self-reported node ID must match
+	// the selected candidate's canonical PodID.
+	if r.Observation.PeerNodeID() != r.Candidate.PodIdentity {
+		return fmt.Errorf("source observation: peer reported PodID %q does not match the selected candidate %q", r.Observation.PeerNodeID(), r.Candidate.PodIdentity)
 	}
 	return nil
 }

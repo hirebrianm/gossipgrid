@@ -678,48 +678,286 @@ func (e *Engine) SetBootstrapAuthorizationSource(src BootstrapAuthorizationSourc
 	e.bootstrapAuthSource = src
 }
 
-// commitBootstrap executes the local install callback for a fetched bootstrap
-// baseline. It briefly acquires e.mu to obtain the bootstrap guard, releases
-// e.mu, and then invokes the guard (CommitUnderBootstrapAuthorization), which
-// holds the controller's authorization read lock (c.mu RLock) and machine
-// read lock (m.mu RLock) for the duration of the callback. It revalidates the
-// DEDICATED bootstrap authorization (bootstrapAuthorized) at the actual local
-// write boundary (Milestone 5B, Stage 2).
+// sweepDependencies is the immutable, coherent dependency bundle for a single
+// bootstrap sweep execution invocation (Milestone 5B, Stage 3C.1, section 3).
+// It captures the three bootstrap engine dependencies (the admission check, the
+// authorization source, and the commit guard) once, under the engine's mutex,
+// and is used throughout the entire sweep execution invocation. The bundle is
+// immutable: a concurrent setter that changes an engine dependency after the
+// capture cannot affect the in-progress invocation. The strict sweep path
+// (a non-nil bundle) NEVER falls back to the legacy nil-guard / nil-source
+// passthrough at a later boundary (the dependencies are the captured values,
+// not fresh re-reads from engine.mu).
 //
-// A successful bootstrap HTTP request does not by itself authorize
-// installation of its response. This method is the linearization point: if the
-// bootstrap authorization is no longer valid at commit time (the replica left
-// SYNCING, the epoch/metadata changed, the observation is stale or invalid,
-// the binding changed, or the controller stopped), the callback is not
-// executed and a rejection error is returned. Already-committed valid data is
-// preserved (this method never deletes or resets the store).
-//
-// Lock-order contract: Controller.mu (RLock) → Machine.mu (RLock) → callback.
-// e.mu is NOT part of this contract: it is acquired only to read the guard,
-// released, and is not held through the callback (so the callback — the
-// bounded bootstrap SQLite transaction — never runs under e.mu). The callback
-// must NOT re-read any method that acquires Controller.mu or Machine.mu (both
-// RWMutexes are non-reentrant) or perform network I/O. When the bootstrap
-// guard is nil (lifecycle protection disabled), the callback is executed
-// directly, with no lock held at all (disabled-mode passthrough, legacy
-// behavior preserved).
-//
-// The expected parameter is the pinned RequestContext for the bootstrap page
-// (Issue 4); the guard validates it against the current authorization snapshot
-// under the same locks, rejecting a commit when the epoch changed or the
-// authorization was revoked since the pin.
-func (e *Engine) commitBootstrap(expected lifecycle.RequestContext, fn func() error) error {
-	e.mu.Lock()
-	guard := e.bootstrapGuard
-	e.mu.Unlock()
-
-	if guard != nil {
-		return guard.CommitUnderBootstrapAuthorization(expected, fn)
-	}
-	// Lifecycle protection disabled: insert directly under e.mu.
-	return fn()
+// The bundle's values are the actual engine dependency values (interfaces and
+// functions), not copies: the engine's methods (bootstrapAdmissionOK,
+// pinBootstrapAuth, revalidateBootstrapAuth, commitBootstrap) are overridden
+// by the sweep's strict-boundary methods that accept the bundle, so the
+// captured values reach every boundary (admission, revalidation, install,
+// progress commit) within one invocation.
+type sweepDependencies struct {
+	admissionCheck func(ctx context.Context) error
+	authSource     BootstrapAuthorizationSource
+	bootstrapGuard BootstrapGuard
 }
 
+// captureSweepDependencies captures the three bootstrap engine dependencies
+// into an immutable bundle under the engine's mutex (a single short critical
+// section) and fails closed when any dependency is missing. The strict sweep
+// path requires ALL THREE dependencies to be present; a missing dependency is
+// a fail-closed rejection (OutcomeInvalidInput) before any transfer work.
+// The bundle is used throughout the entire sweep execution invocation, so a
+// concurrent setter that changes a dependency after the capture cannot cause
+// the in-progress invocation to fall back to a legacy passthrough.
+func (e *Engine) captureSweepDependencies() (*sweepDependencies, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.bootstrapAdmissionCheck == nil {
+		return nil, errors.New("sweep: missing required bootstrap dependency: bootstrapAdmissionCheck")
+	}
+	if e.bootstrapAuthSource == nil {
+		return nil, errors.New("sweep: missing required bootstrap dependency: bootstrapAuthSource")
+	}
+	if e.bootstrapGuard == nil {
+		return nil, errors.New("sweep: missing required bootstrap dependency: bootstrapGuard")
+	}
+	return &sweepDependencies{
+		admissionCheck: e.bootstrapAdmissionCheck,
+		authSource:     e.bootstrapAuthSource,
+		bootstrapGuard: e.bootstrapGuard,
+	}, nil
+}
+
+// commitUnderGuardedCallback is the guarded-callback adapter that the engine
+// uses for both the bootstrap install (commitBootstrap) and the bootstrap
+// progress commit (commitProgress). It distinguishes:
+//
+//   - a guard rejection BEFORE the callback is executed (the guard returned
+//     an error without invoking the callback). This is a typed authorization
+//     failure: the error is wrapped with errBootstrapAuthUnavailable (the
+//     "authorization unavailable" class), so the sweep classifies it as
+//     OutcomeAuthorizationUnavailable (NOT an ordinary page failure). The
+//     production guard (Controller.CommitUnderBootstrapAuthorization) wraps its
+//     pre-callback rejections with lifecycle.ErrBootstrapAuthorizationRejected;
+//     a test guard (or a custom guard) may return any error; the adapter does
+//     NOT parse the error string — it records whether the callback was
+//     invoked and wraps the guard's returned error with the sentinel.
+//   - an error returned BY the callback (the callback was invoked and returned
+//     an error). This is an ordinary page failure: the error is preserved
+//     through normal wrapping (no sentinel), so the sweep classifies it as
+//     OutcomePageFailed. The callback's error (e.g. a SQLite I/O error) is
+//     recoverable with errors.Is.
+//
+// The adapter does NOT hold any engine, controller, or sweep mutex while the
+// guard and callback run (the guard holds the controller's RLocks; the callback
+// performs the bounded SQLite transaction or the short in-memory progress
+// mutation). The callback-invoked flag is a single atomic bool (no lock).
+func (e *Engine) commitUnderGuardedCallback(expected lifecycle.RequestContext, guard BootstrapGuard, fn func() error) error {
+	var invoked atomic.Bool
+	err := guard.CommitUnderBootstrapAuthorization(expected, func() error {
+		invoked.Store(true)
+		return fn()
+	})
+	if err == nil {
+		return nil
+	}
+	if invoked.Load() {
+		// The callback was invoked and returned an error: an ordinary page
+		// failure. Preserve the error through normal wrapping (no sentinel).
+		return fmt.Errorf("commit under guarded callback: %w", err)
+	}
+	// The guard rejected the commit BEFORE the callback was executed: a typed
+	// authorization failure. Wrap the guard's error with the
+	// authorization-unavailable sentinel (the "authorization unavailable"
+	// class). The underlying guard error (e.g. the production
+	// ErrBootstrapAuthorizationRejected, or a test guard's plain error) is
+	// preserved through the wrapping chain (recoverable with errors.Is).
+	return fmt.Errorf("%w: %w", errBootstrapAuthUnavailable, err)
+}
+
+// sweepAuthorizationPolicy is the authorization-policy abstraction that both
+// the standalone Stage 2 bootstrap page path and the Stage 3C.1 strict sweep
+// path use for their three boundary operations (admission, revalidation, and
+// installation commit) (Milestone 5B, Stage 3C.1, section 1). The policy
+// encapsulates the difference between the two callers:
+//
+//   - the standalone Stage 2 path (lifecycle-disabled compatibility): a nil
+//     dependency means "disabled" (passthrough); an admission denial is
+//     wrapped with errBootstrapAuthUnavailable; a revalidation error is
+//     returned directly; an install commit goes through the guarded-callback
+//     adapter when the guard is non-nil, or runs directly when nil.
+//
+//   - the Stage 3C.1 strict path (captured non-nil dependencies): a nil
+//     dependency is fail-closed (the strict path requires the dependency; it
+//     never permits without it); an admission denial is wrapped with
+//     errBootstrapAuthUnavailable; a revalidation error is returned directly
+//     (with the same typed sentinels); an install commit ALWAYS goes through
+//     the guarded-callback adapter (no legacy nil-guard fallback).
+//
+// The policy is constructed ONCE per page invocation (under the engine's
+// mutex for the standalone path, from the captured bundle for the strict
+// path) and is used for the entire page. The engine does NOT hold engine.mu
+// across the boundary operations: the policy captures the dependencies
+// (interface values and functions) under engine.mu in a short critical
+// section and then the boundary operations run without engine.mu.
+type sweepAuthorizationPolicy struct {
+	admissionCheck func(ctx context.Context) error
+	authSource     BootstrapAuthorizationSource
+	bootstrapGuard BootstrapGuard
+	// strict is true for the Stage 3C.1 sweep path (captured non-nil
+	// dependencies; fail-closed on nil; no legacy nil-guard fallback).
+	// It is false for the standalone Stage 2 path (lifecycle-disabled
+	// compatibility; nil means passthrough).
+	strict bool
+}
+
+// admissionOK returns nil when the bootstrap admission is currently authorized,
+// or an error when the admission guard rejects the operation. For the strict
+// path, a nil check is fail-closed (the strict sweep requires the admission
+// check; it never permits without it). For the standalone path, a nil check
+// means lifecycle protection is disabled (passthrough).
+func (p *sweepAuthorizationPolicy) admissionOK(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	check := p.admissionCheck
+	if check == nil {
+		if p.strict {
+			return fmt.Errorf("%w: missing required bootstrap dependency: bootstrapAdmissionCheck", errBootstrapAuthUnavailable)
+		}
+		return nil
+	}
+	if err := check(ctx); err != nil {
+		return fmt.Errorf("%w: %w", errBootstrapAuthUnavailable, err)
+	}
+	return nil
+}
+
+// revalidate revalidates the pinned expected context against the current
+// authorization snapshot. For the strict path, a nil source is fail-closed
+// (the strict sweep requires the authorization source; it never yields a
+// zero context). For the standalone path, a nil source means lifecycle
+// protection is disabled (no revalidation). The typed sentinels
+// (errBootstrapAuthUnavailable, errBootstrapAuthChanged) are the same in both
+// paths: the sweep's classification is identical.
+func (p *sweepAuthorizationPolicy) revalidate(ctx context.Context, expected lifecycle.RequestContext) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	src := p.authSource
+	if src == nil {
+		if p.strict {
+			return fmt.Errorf("%w: missing required bootstrap dependency: bootstrapAuthSource", errBootstrapAuthUnavailable)
+		}
+		return nil
+	}
+	reqCtx, authorized, err := src.BootstrapAuthorizationSnapshot()
+	if err != nil {
+		return fmt.Errorf("%w: %w", errBootstrapAuthUnavailable, err)
+	}
+	if !authorized {
+		return errBootstrapAuthUnavailable
+	}
+	if expected.ClusterID == "" && expected.EpochID == "" {
+		return nil
+	}
+	if reqCtx.ClusterID != expected.ClusterID || reqCtx.EpochID != expected.EpochID {
+		return fmt.Errorf("%w (pinned=%s/%s, current=%s/%s); page data is not authorized for the current epoch",
+			errBootstrapAuthChanged, expected.ClusterID, expected.EpochID, reqCtx.ClusterID, reqCtx.EpochID)
+	}
+	return nil
+}
+
+// commit executes the installation callback under the bootstrap commit guard.
+// For the strict path, a nil guard is fail-closed (the strict sweep requires
+// the commit guard; it never commits without the authorization boundary). For
+// the standalone path, a nil guard means lifecycle protection is disabled (the
+// callback runs directly, legacy behavior preserved). A non-nil guard ALWAYS
+// goes through the guarded-callback adapter (commitUnderGuardedCallback), which
+// distinguishes a pre-callback guard rejection (a typed authorization failure)
+// from a callback-internal error (an ordinary page failure).
+func (e *Engine) commitUnderPolicy(p *sweepAuthorizationPolicy, expected lifecycle.RequestContext, fn func() error) error {
+	guard := p.bootstrapGuard
+	if guard == nil {
+		if p.strict {
+			return fmt.Errorf("%w: missing required bootstrap dependency: bootstrapGuard", errBootstrapAuthUnavailable)
+		}
+		return fn()
+	}
+	return e.commitUnderGuardedCallback(expected, guard, fn)
+}
+
+// pinBootstrapAuthStrict is the strict-boundary counterpart to pinBootstrapAuth
+// for the bootstrap sweep (section 3). It uses the CAPTURED authorization
+// source from the sweep dependency bundle (not a fresh re-read from e.mu), so
+// a concurrent setter that changes e.bootstrapAuthSource after the sweep's
+// initial capture cannot affect the in-progress invocation. A missing (nil)
+// source in the bundle is fail-closed (the strict path requires the
+// dependency; it never yields a zero context).
+func (e *Engine) pinBootstrapAuthStrict(ctx context.Context, deps *sweepDependencies) (lifecycle.RequestContext, error) {
+	if ctx.Err() != nil {
+		return lifecycle.RequestContext{}, ctx.Err()
+	}
+	src := deps.authSource
+	if src == nil {
+		// Fail-closed: the strict sweep requires the authorization source.
+		return lifecycle.RequestContext{}, fmt.Errorf("%w: missing required bootstrap dependency: bootstrapAuthSource", errBootstrapAuthUnavailable)
+	}
+	reqCtx, authorized, err := src.BootstrapAuthorizationSnapshot()
+	if err != nil {
+		return lifecycle.RequestContext{}, fmt.Errorf("%w: %w", errBootstrapAuthUnavailable, err)
+	}
+	if !authorized {
+		return lifecycle.RequestContext{}, errBootstrapAuthUnavailable
+	}
+	return reqCtx, nil
+}
+
+// revalidateBootstrapAuthStrict is the strict-boundary counterpart to
+// revalidateBootstrapAuth for the bootstrap sweep (section 3). It uses the
+// CAPTURED authorization source from the sweep dependency bundle (not a fresh
+// re-read from e.mu), so a concurrent setter that changes e.bootstrapAuthSource
+// after the sweep's initial capture cannot affect the in-progress invocation.
+// A missing (nil) source in the bundle is fail-closed (the strict path requires
+// the dependency; it never treats a missing source as a no-op passthrough).
+func (e *Engine) revalidateBootstrapAuthStrict(ctx context.Context, deps *sweepDependencies, expected lifecycle.RequestContext) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	src := deps.authSource
+	if src == nil {
+		// Fail-closed: the strict sweep requires the authorization source.
+		return fmt.Errorf("%w: missing required bootstrap dependency: bootstrapAuthSource", errBootstrapAuthUnavailable)
+	}
+	reqCtx, authorized, err := src.BootstrapAuthorizationSnapshot()
+	if err != nil {
+		return fmt.Errorf("%w: %w", errBootstrapAuthUnavailable, err)
+	}
+	if !authorized {
+		return errBootstrapAuthUnavailable
+	}
+	if expected.ClusterID == "" && expected.EpochID == "" {
+		return nil
+	}
+	if reqCtx.ClusterID != expected.ClusterID || reqCtx.EpochID != expected.EpochID {
+		return fmt.Errorf("%w (pinned=%s/%s, current=%s/%s); page data is not authorized for the current epoch",
+			errBootstrapAuthChanged, expected.ClusterID, expected.EpochID, reqCtx.ClusterID, reqCtx.EpochID)
+	}
+	return nil
+}
+
+// The bootstrap sweep's strict page path (Stage 3C.1) no longer has a
+// separate fetchBootstrapBaselinePageStrict method: it reuses the common
+// processBootstrapPage implementation with a sweepAuthorizationPolicy
+// constructed from the captured sweep dependency bundle (strict=true). The
+// standalone Stage 2 path (FetchBootstrapBaseline) reuses the same common
+// implementation with a policy constructed from the engine's current
+// dependencies (strict=false, lifecycle-disabled compatibility). The
+// strict-boundary methods (bootstrapAdmissionOKStrict,
+// revalidateBootstrapAuthStrict, commitBootstrapStrict) are retained for the
+// sweep's non-page boundaries (the initial pin in Execute and the
+// progress-commit revalidation).
+//
 // FetchBootstrapBaseline retrieves a bounded bootstrap baseline page from an
 // eligible authoritative source and installs the fetched records into the local
 // store through the guarded bootstrap commit boundary (Milestone 5B, Stage 2).
@@ -799,6 +1037,100 @@ func (e *Engine) commitBootstrap(expected lifecycle.RequestContext, fn func() er
 // validated at the install boundary, not assumed from the absence of
 // records).
 func (e *Engine) FetchBootstrapBaseline(ctx context.Context, dialAddr, expectedIdentity, after string, limit int) *BootstrapPageResult {
+	// Pin the expected cluster/epoch ONCE from a consistent authorized
+	// snapshot (the production-wired lifecycle controller). The pinned
+	// context is the single epoch the whole page is bound to; it is
+	// revalidated at every boundary. A nil source (lifecycle protection
+	// disabled) yields a zero context (no revalidation). The standalone
+	// page method (Stage 2) pins independently for each invocation; a
+	// multi-page sweep (Stage 3C) supplies the caller-pinned sweep target
+	// through fetchBootstrapBaselinePage, which reuses this same common
+	// page implementation.
+	expected, err := e.pinBootstrapAuth(ctx)
+	if err != nil {
+		res := &BootstrapPageResult{Peer: PeerTarget{DialAddr: dialAddr, ExpectedIdentity: expectedIdentity}, InputCursor: after}
+		res.Error = err
+		return res
+	}
+	return e.fetchBootstrapBaselinePage(ctx, dialAddr, expectedIdentity, after, limit, expected)
+}
+
+// fetchBootstrapBaselinePage performs a single, bounded bootstrap baseline
+// inventory page transfer (Milestone 5B, Stage 2 and Stage 3C.1). It is the
+// common page implementation shared by:
+//
+//   - FetchBootstrapBaseline (Stage 2 standalone): pins the expected
+//     cluster/epoch independently for each invocation.
+//   - the bootstrap sweep (Stage 3C.1): supplies the caller-pinned sweep
+//     target (the original target fixed at sweep creation) so a multi-page
+//     sweep is not retargeted between pages.
+//
+// The expected parameter is the pinned RequestContext the whole page is bound
+// to: it is revalidated at every boundary (before the inventory fetch, before
+// every fetch batch and retry, before the installation commit, and before
+// reporting completion) and is passed to the peertls client so the transport
+// binds the outbound headers to the pinned cluster/epoch. A revocation or
+// epoch change that linearizes at a boundary fails the page before any
+// network I/O (for the inventory boundary) or before installation (for the
+// commit boundary); already-committed batches are preserved.
+//
+// The method returns the structured *BootstrapPageResult (the per-record
+// categories, cursor/HasMore, and completed-vs-partial). A failed or revoked
+// page is NEVER marked completed, even if some records were committed in a
+// prior batch. Authorization is validated before reporting successful
+// completion, including empty and all-already-present pages.
+func (e *Engine) fetchBootstrapBaselinePage(ctx context.Context, dialAddr, expectedIdentity, after string, limit int, expected lifecycle.RequestContext) *BootstrapPageResult {
+	// Construct the authorization policy for this page invocation. The
+	// standalone Stage 2 path reads the engine's dependencies under e.mu in a
+	// short critical section (lifecycle-disabled compatibility: a nil
+	// dependency means passthrough). The engine does NOT hold e.mu across
+	// the network, store, or controller operations.
+	e.mu.Lock()
+	p := &sweepAuthorizationPolicy{
+		admissionCheck: e.bootstrapAdmissionCheck,
+		authSource:     e.bootstrapAuthSource,
+		bootstrapGuard: e.bootstrapGuard,
+	}
+	e.mu.Unlock()
+	return e.processBootstrapPage(ctx, p, dialAddr, expectedIdentity, after, limit, expected)
+}
+
+// processBootstrapPage is the single, common, bounded bootstrap baseline
+// inventory page transfer implementation shared by:
+//
+//   - FetchBootstrapBaseline (Stage 2 standalone): constructs a
+//     sweepAuthorizationPolicy with strict=false (lifecycle-disabled
+//     compatibility: a nil dependency means passthrough).
+//   - the bootstrap sweep (Stage 3C.1): constructs a
+//     sweepAuthorizationPolicy with strict=true from the captured sweep
+//     dependency bundle (the strict path requires non-nil dependencies; a
+//     nil dependency is fail-closed; no legacy nil-guard fallback).
+//
+// The method performs the complete, bounded page transfer: the admission
+// check, the pinned-context revalidation at every boundary, the inventory
+// fetch, the diff against the local store, the bounded batched message fetch,
+// the timestamp validation, the transactional installation under the
+// authorization policy's commit boundary, and the completion revalidation.
+// The expected parameter is the pinned RequestContext the whole page is
+// bound to: it is revalidated at every boundary (before the inventory fetch,
+// before every fetch batch, before the installation commit, and before
+// reporting completion) and is passed to the peertls client so the transport
+// binds the outbound headers to the pinned cluster/epoch. A revocation or
+// epoch change that linearizes at a boundary fails the page before any
+// network I/O (for the inventory boundary) or before installation (for the
+// commit boundary); already-committed batches are preserved.
+//
+// The engine does NOT hold engine.mu across the network, store, or controller
+// operations: the policy captures the dependencies under engine.mu in a short
+// critical section (for the standalone path) or from the captured bundle (for
+// the strict path), and the boundary operations run without engine.mu.
+//
+// The method returns the structured *BootstrapPageResult (the per-record
+// categories, cursor/HasMore, and completed-vs-partial). A failed or revoked
+// page is NEVER marked completed, even if some records were committed in a
+// prior batch. Authorization is validated before reporting successful
+// completion, including empty and all-already-present pages.
+func (e *Engine) processBootstrapPage(ctx context.Context, p *sweepAuthorizationPolicy, dialAddr, expectedIdentity, after string, limit int, expected lifecycle.RequestContext) *BootstrapPageResult {
 	peer := PeerTarget{DialAddr: dialAddr, ExpectedIdentity: expectedIdentity}
 	res := &BootstrapPageResult{Peer: peer, InputCursor: after}
 
@@ -806,20 +1138,18 @@ func (e *Engine) FetchBootstrapBaseline(ctx context.Context, dialAddr, expectedI
 	// admission check (wired to CheckBootstrapFetch in production, NOT the
 	// ordinary CheckReplicationOutbound). A non-authorized requester (not
 	// SYNCING, unbound, stale, invalid, stopped, or wrong epoch) is blocked
-	// before any request. A nil check (lifecycle protection disabled)
-	// always permits (legacy behavior).
-	if err := e.bootstrapAdmissionOK(ctx); err != nil {
-		res.Error = fmt.Errorf("lifecycle bootstrap admission: %w", err)
-		return res
-	}
-
-	// Pin the expected cluster/epoch ONCE from a consistent authorized
-	// snapshot (the production-wired lifecycle controller). The pinned
-	// context is the single epoch the whole page is bound to; it is
-	// revalidated at every boundary. A nil source (lifecycle protection
-	// disabled) yields a zero context (no revalidation).
-	expected, err := e.pinBootstrapAuth(ctx)
-	if err != nil {
+	// before any request. For the standalone path, a nil check (lifecycle
+	// protection disabled) always permits (legacy behavior). For the strict
+	// path, a nil check is fail-closed (the strict sweep requires it).
+	//
+	// A bootstrap admission denial is a typed authorization failure (NOT an
+	// ordinary page failure): the check is a pre-request authorization
+	// boundary, and its rejection means the requester is not authorized to
+	// fetch. The error is wrapped with errBootstrapAuthUnavailable so the
+	// bootstrap sweep classifies it as OutcomeAuthorizationUnavailable
+	// (errors.Is; no error-string parsing). An ordinary transport or store
+	// error from a later boundary is NOT wrapped with this sentinel.
+	if err := p.admissionOK(ctx); err != nil {
 		res.Error = err
 		return res
 	}
@@ -830,7 +1160,7 @@ func (e *Engine) FetchBootstrapBaseline(ctx context.Context, dialAddr, expectedI
 	// only used for a ctx.Err() cancellation check; the actual network
 	// request gets its own request-timeout context (Issue 3: the request
 	// timeout is per network operation, not a page-level snapshot).
-	if err := e.revalidateBootstrapAuth(ctx, expected); err != nil {
+	if err := p.revalidate(ctx, expected); err != nil {
 		res.Error = err
 		return res
 	}
@@ -851,6 +1181,10 @@ func (e *Engine) FetchBootstrapBaseline(ctx context.Context, dialAddr, expectedI
 		res.Error = fmt.Errorf("fetching bootstrap inventory from peer %s: %w", expectedIdentity, err)
 		return res
 	}
+	if page == nil {
+		res.Error = fmt.Errorf("fetching bootstrap inventory from peer %s: nil page response", expectedIdentity)
+		return res
+	}
 	res.NextCursor = page.NextCursor
 	res.HasMore = page.HasMore
 	res.Inventoried = append(res.Inventoried, page.IDs...)
@@ -859,7 +1193,7 @@ func (e *Engine) FetchBootstrapBaseline(ctx context.Context, dialAddr, expectedI
 		// complete). This is a successful no-op, but the authorization must
 		// still be validated before reporting completion (Issue 6): a
 		// revoked requester does not "complete" an empty page.
-		if err := e.revalidateBootstrapAuth(ctx, expected); err != nil {
+		if err := p.revalidate(ctx, expected); err != nil {
 			res.Error = err
 			return res
 		}
@@ -894,7 +1228,7 @@ func (e *Engine) FetchBootstrapBaseline(ctx context.Context, dialAddr, expectedI
 		// All records are already present: the baseline is installed (no-op).
 		// The authorization must still be validated before reporting
 		// completion (Issue 6).
-		if err := e.revalidateBootstrapAuth(ctx, expected); err != nil {
+		if err := p.revalidate(ctx, expected); err != nil {
 			res.Error = err
 			return res
 		}
@@ -923,7 +1257,7 @@ func (e *Engine) FetchBootstrapBaseline(ctx context.Context, dialAddr, expectedI
 		// a revocation or epoch change between batches fails the page).
 		// The revalidation context is the page-level parent (used only for
 		// a ctx.Err() cancellation check).
-		if err := e.revalidateBootstrapAuth(ctx, expected); err != nil {
+		if err := p.revalidate(ctx, expected); err != nil {
 			res.Error = err
 			return res
 		}
@@ -993,18 +1327,19 @@ func (e *Engine) FetchBootstrapBaseline(ctx context.Context, dialAddr, expectedI
 		// (boundary 4: a revocation or epoch change between the fetch and
 		// the commit fails the page; the commit guard ALSO revalidates at
 		// the write boundary under the same locks).
-		if err := e.revalidateBootstrapAuth(ctx, expected); err != nil {
+		if err := p.revalidate(ctx, expected); err != nil {
 			res.Error = err
 			return res
 		}
 
-		// Install the batch through the guarded bootstrap commit boundary: a
-		// single, bounded, context-aware SQLite transaction under the
-		// controller's authorization read lock. The retention threshold
-		// callback is evaluated INSIDE the transaction, after the
+		// Install the batch through the authorization policy's commit
+		// boundary: a single, bounded, context-aware SQLite transaction
+		// under the controller's authorization read lock. The retention
+		// threshold callback is evaluated INSIDE the transaction, after the
 		// transaction acquires the SQLite write lock (single-transaction
 		// correction). A nil callback (retention disabled) skips the
-		// write-lock acquisition and threshold evaluation.
+		// write-lock acquisition and threshold evaluation. For the strict
+		// path, a nil guard is fail-closed (no legacy nil-guard fallback).
 		var insertRes store.BootstrapInsertResult
 		var thresholdCb func() time.Time
 		if e.retentionTTL > 0 {
@@ -1012,7 +1347,7 @@ func (e *Engine) FetchBootstrapBaseline(ctx context.Context, dialAddr, expectedI
 				return store.ExpirationThreshold(e.retentionTTL, e.now())
 			}
 		}
-		ierr := e.commitBootstrap(expected, func() error {
+		ierr := e.commitUnderPolicy(p, expected, func() error {
 			r, ierr := e.localStore.InsertReplicatedMessagesBounded(ctx, storeMsgs, thresholdCb)
 			insertRes = r
 			return ierr
@@ -1022,7 +1357,7 @@ func (e *Engine) FetchBootstrapBaseline(ctx context.Context, dialAddr, expectedI
 			// write boundary) or a non-conflict insert error: the batch is
 			// rolled back (no partial commit) and the page is failed.
 			// Batches committed before this one are preserved.
-			res.Error = fmt.Errorf("installing bootstrap batch: %w", ierr)
+			res.Error = ierr
 			return res
 		}
 		// Record the per-disposition counts from the transactional install.
@@ -1043,7 +1378,7 @@ func (e *Engine) FetchBootstrapBaseline(ctx context.Context, dialAddr, expectedI
 	// the authorization must be validated at the install boundary, not
 	// assumed from the absence of records). A revoked or epoch-changed
 	// requester does not "complete" a page that was fully processed.
-	if err := e.revalidateBootstrapAuth(ctx, expected); err != nil {
+	if err := p.revalidate(ctx, expected); err != nil {
 		res.Error = err
 		return res
 	}
@@ -1092,23 +1427,82 @@ func (e *Engine) admissionOK(ctx context.Context) error {
 	return check(ctx)
 }
 
-// bootstrapAdmissionOK returns nil when the DEDICATED bootstrap outbound
-// admission is currently authorized, or an error when the bootstrap admission
-// guard rejects the operation. A nil guard (lifecycle protection disabled)
-// always permits. It is the bootstrap counterpart to admissionOK: it uses
-// e.bootstrapAdmissionCheck (wired to CheckBootstrapFetch in production), NOT
-// e.admissionCheck (wired to CheckReplicationOutbound, which requires a ready
-// state a joining replica lacks). It is checked before issuing a bootstrap
-// request and before each retry, so a bootstrap pass admitted while authorized
-// does not fetch after a subsequent revocation.
-func (e *Engine) bootstrapAdmissionOK(ctx context.Context) error {
-	e.mu.Lock()
-	check := e.bootstrapAdmissionCheck
-	e.mu.Unlock()
-	if check == nil {
-		return nil
+// Typed bootstrap authorization sentinel errors (Milestone 5B, Stage 3C.1,
+// section 5). The engine wraps these with fmt.Errorf("%w", ...) so
+// errors.Is traverses the chain; the bootstrap sweep classifies outcomes
+// with errors.Is instead of parsing error-message strings. They distinguish
+// the conditions the sweep must differentiate:
+//
+//   - errBootstrapAuthUnavailable: the requester's bootstrap authorization
+//     was unavailable (not SYNCING, unbound, stale, invalid, stopped, or a
+//     snapshot-read error) when a context was pinned or revalidated. A
+//     context error (caller cancellation or deadline) is NOT this error; it
+//     is checked separately with errors.Is(err, context.Canceled/
+//     DeadlineExceeded).
+//   - errBootstrapAuthChanged: the current bootstrap authorization target
+//     differs from the pinned expected context (an epoch or cluster change
+//     linearized between the pin and a boundary).
+var (
+	errBootstrapAuthUnavailable = errors.New("lifecycle bootstrap admission: requester is not authorized to fetch (not SYNCING, unbound, stale, invalid, stopped, or epoch/cluster mismatch)")
+	errBootstrapAuthChanged     = errors.New("lifecycle bootstrap admission: epoch changed at the boundary")
+)
+
+// authErrorClass is a narrow, typed classification of a bootstrap
+// authorization error (section 4). It distinguishes the two sentinel
+// conditions the sweep must differentiate without error-string parsing.
+type authErrorClass int
+
+const (
+	authErrNone        authErrorClass = iota
+	authErrUnavailable                // authorization was unavailable (not authorized, snapshot-read error, pre-callback guard rejection)
+	authErrChanged                    // authorization target changed (epoch or cluster mismatch)
+)
+
+// classifyAuthError classifies a bootstrap authorization error using the
+// typed sentinel errors with errors.Is (no error-string parsing). A context
+// error (caller cancellation or deadline) is NOT an authorization error; it
+// is classified as authErrNone (the caller checks it separately via
+// terminal()). A non-authorization error (an ordinary store failure, a
+// transport error) is classified as authErrNone.
+//
+// The production typed boundaries that supply these sentinels:
+//
+//   - errBootstrapAuthUnavailable is supplied by:
+//   - Engine.pinBootstrapAuth / Engine.revalidateBootstrapAuth (a
+//     non-authorized snapshot or a snapshot-read error at a revalidation
+//     boundary);
+//   - Engine.fetchBootstrapBaselinePage's bootstrap admission denial
+//     (a pre-request admission check rejection);
+//   - Engine.commitUnderGuardedCallback when the bootstrap commit guard
+//     rejects the commit BEFORE the callback is executed (a pre-callback
+//     guard rejection; the production guard wraps its rejections with
+//     lifecycle.ErrBootstrapAuthorizationRejected, which the adapter then
+//     wraps with this sentinel).
+//   - errBootstrapAuthChanged is supplied by
+//     Engine.revalidateBootstrapAuth (a cluster/epoch mismatch between the
+//     pinned expected context and the current snapshot's metadata).
+//
+// Distinguishing a guard rejecting before executing its callback from a
+// store operation returning an error inside that callback: the engine's
+// guarded-callback adapter (commitUnderGuardedCallback) records whether the
+// callback was invoked. When the guard rejects BEFORE the callback runs, the
+// adapter wraps the guard's error with errBootstrapAuthUnavailable (a typed
+// authorization failure). When the callback IS invoked and returns an error
+// (an ordinary store or SQLite failure), the adapter preserves the error
+// through normal wrapping WITHOUT a sentinel (classified as authErrNone, i.e.
+// an ordinary page failure). This is the actual production path: the sweep
+// does NOT rely on a fake guard returning a pre-injected sentinel.
+func classifyAuthError(err error) authErrorClass {
+	if err == nil {
+		return authErrNone
 	}
-	return check(ctx)
+	if errors.Is(err, errBootstrapAuthUnavailable) {
+		return authErrUnavailable
+	}
+	if errors.Is(err, errBootstrapAuthChanged) {
+		return authErrChanged
+	}
+	return authErrNone
 }
 
 // pinBootstrapAuth pins the expected RequestContext for a bootstrap page from
@@ -1142,55 +1536,16 @@ func (e *Engine) pinBootstrapAuth(ctx context.Context) (lifecycle.RequestContext
 	}
 	reqCtx, authorized, err := src.BootstrapAuthorizationSnapshot()
 	if err != nil {
-		return lifecycle.RequestContext{}, fmt.Errorf("reading bootstrap authorization snapshot: %w", err)
+		// A snapshot-read error is an authorization-unavailable condition
+		// (not an epoch change): it is a fail-closed, typed
+		// authorization-unavailable error, so the sweep does not misclassify
+		// it as a target change.
+		return lifecycle.RequestContext{}, fmt.Errorf("%w: %w", errBootstrapAuthUnavailable, err)
 	}
 	if !authorized {
-		return lifecycle.RequestContext{}, errors.New("lifecycle bootstrap admission: requester is not authorized to fetch (not SYNCING, unbound, stale, invalid, stopped, or epoch/cluster mismatch)")
+		return lifecycle.RequestContext{}, errBootstrapAuthUnavailable
 	}
 	return reqCtx, nil
-}
-
-// revalidateBootstrapAuth revalidates the pinned expected RequestContext
-// against the CURRENT bootstrap authorization snapshot (Milestone 5B, Stage 2,
-// Issue 4). It is called at every boundary (before the inventory fetch, before
-// every fetch batch and retry, and before the installation commit) so a
-// concurrent epoch change or revocation between the pin and the boundary is
-// observed and the page is failed (no request is issued, no data installed).
-//
-// The revalidation reads the bootstrap authorization source fresh (a new
-// consistent snapshot) and compares its cluster and epoch against the pinned
-// expected context: a mismatch means the local epoch changed since the pin and
-// the page's data (fetched under the old epoch) must not be installed under
-// the new authorization. A non-authorized snapshot (revocation, state change,
-// stop) is likewise rejected. When the source is nil (lifecycle protection
-// disabled), this is a no-op (nil).
-func (e *Engine) revalidateBootstrapAuth(ctx context.Context, expected lifecycle.RequestContext) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	e.mu.Lock()
-	src := e.bootstrapAuthSource
-	e.mu.Unlock()
-	if src == nil {
-		return nil // lifecycle protection disabled
-	}
-	reqCtx, authorized, err := src.BootstrapAuthorizationSnapshot()
-	if err != nil {
-		return fmt.Errorf("revalidating bootstrap authorization snapshot: %w", err)
-	}
-	if !authorized {
-		return errors.New("lifecycle bootstrap admission: requester is no longer authorized (revocation or state change observed at the boundary)")
-	}
-	if expected.ClusterID == "" && expected.EpochID == "" {
-		// A zero pinned context (defensive; should not occur when src is
-		// set) is not revalidated against a concrete expected value.
-		return nil
-	}
-	if reqCtx.ClusterID != expected.ClusterID || reqCtx.EpochID != expected.EpochID {
-		return fmt.Errorf("lifecycle bootstrap admission: epoch changed at the boundary (pinned=%s/%s, current=%s/%s); page data is not authorized for the current epoch",
-			expected.ClusterID, expected.EpochID, reqCtx.ClusterID, reqCtx.EpochID)
-	}
-	return nil
 }
 
 // commitCursor is the local linearization point for a successful page

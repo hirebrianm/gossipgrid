@@ -16,14 +16,18 @@ selection: the `BootstrapSourceSelector` that selects an eligible, authenticated
 the current discovery membership, reusing the existing discovery manager and the production
 `peertls.BootstrapSourceObserver`, with bounded execution, typed selection outcomes, production discovery adapter,
 and real-mTLS integration tests) is implemented and locally tested (not yet cluster-verified, uncommitted pending
-operator review); Stages 3C–3D (sweep scheduling,
-synchronization-completion `READY` promotion) are designed but not implemented. Milestone 5C
-(operator recovery) is designed but not implemented. Milestone 5B overall is **incomplete and not yet
-cluster-verified**: the one-time genesis authorization and finalization (Stages 1A/1B), the dedicated bootstrap
-admission and fail-closed authority handling (Stages 0, 2), the authorized joining and durable binding
-foundation with final guard (Stage 3A), and the deterministic bootstrap-source discovery and selection
-(Stage 3B) are implemented; the reconstruction orchestration (Stages 3C–3D) and
-operator recovery (5C) remain planned.
+operator review); Stage 3C.1 (bounded, caller-driven bootstrap sweep and progress accounting: the
+`BootstrapSweep` that composes multiple Stage 2 `FetchBootstrapBaseline` page transfers into a bounded,
+resumable inventory sweep pinned to a fixed source and authoritative target, with 9 typed outcomes, in-memory
+cursor progression, and concurrent-execution busy-rejection) is implemented and locally tested (not yet
+cluster-verified, uncommitted pending operator review); Stages 3C.2-3C.3 (retry coordination, initial
+catch-up) and 3D (synchronization-completion `READY` promotion) are designed but not implemented.
+Milestone 5C (operator recovery) is designed but not implemented. Milestone 5B overall is **incomplete and not
+yet cluster-verified**: the one-time genesis authorization and finalization (Stages 1A/1B), the dedicated
+bootstrap admission and fail-closed authority handling (Stages 0, 2), the authorized joining and durable
+binding foundation with final guard (Stage 3A), the deterministic bootstrap-source discovery and selection
+(Stage 3B), and the bounded bootstrap sweep and progress accounting (Stage 3C.1) are implemented; the
+reconstruction orchestration (Stages 3C.2-3C.3, 3D) and operator recovery (5C) remain planned.
 
 **Replication diagram:** The implemented distributed messaging mechanism (local persistence, gossip fanout,
 idempotent peer transfer, retries, and anti-entropy reconciliation toward eventual convergence) is illustrated
@@ -241,7 +245,7 @@ behind each transition are:
   `BootstrapSourceSelector` (Stage 3B) picks an eligible, authenticated bootstrap
   source from the current discovery membership; selecting one does not move the
   replica between states. A source's absence alone does not cause a recovery
-  lockout — `SYNCING → DISCOVERING` is the retry path (Stage 3C, planned), and
+  lockout — `SYNCING → DISCOVERING` is the retry path (Stage 3C.2, planned), and
   `RECOVERY_REQUIRED` is reached only on a *confirmed* lockout, not on temporary
   metadata unavailability.
 - **Genesis-seed restoration** (`DISCOVERING → READY`, Stage 1B) requires
@@ -255,7 +259,7 @@ behind each transition are:
   lockout merely because cluster/epoch IDs match, and a new epoch alone cannot
   clear a conflicting durable binding.
 - **`SYNCING → READY`** (synchronization complete) is Stage 3D, planned — not
-  automatic; the retry orchestration (`SYNCING → DISCOVERING`) is Stage 3C, planned.
+  automatic; the retry orchestration (`SYNCING → DISCOVERING`) is Stage 3C.2, planned.
 - **`READY` and `DEGRADED` are readiness-eligible states**, but actual HTTP
   readiness (`/readyz`) also requires the applicable authorization and
   initial-sync gates; `RECOVERY_REQUIRED` returns 503.
@@ -419,12 +423,15 @@ implements operator-authorized genesis finalization (the mechanism that atomical
 the ConfigMap via CAS, consumes the
 authorization, arms `DataLossProtected`, and promotes the seed to `READY` via seed-restart reconciliation). The 5A
 state machine's `GENESIS` state and transition are defined and used by these stages. **What remains planned:**
-Stage 3C implements the reconstruction sweep scheduling (the bootstrap baseline fetch orchestration) and
-Stage 3D implements synchronization-completion `READY` promotion for replacement replicas that join an
-already-initialized cluster — distinct from one-time genesis — and 5C implements operator recovery. Stage 3B
-(deterministic bootstrap-source discovery and selection) is implemented (see below). The full `SYNCING` →
-`READY` reconstruction path for replacement replicas is **not yet complete** (Milestone 5B, Stages 3C–3D;
-Milestone 5C).
+Stage 3C.2 implements the reconstruction sweep scheduling (retry coordination) and Stage 3C.3 implements the
+initial catch-up; Stage 3D implements synchronization-completion `READY` promotion for replacement replicas that
+join an already-initialized cluster — distinct from one-time genesis — and 5C implements operator recovery.
+Stage 3B (deterministic bootstrap-source discovery and selection) and Stage 3C.1 (bounded, caller-driven bootstrap
+sweep and progress accounting: the `BootstrapSweep` that composes multiple Stage 2 `FetchBootstrapBaseline` page
+transfers into a bounded, resumable inventory sweep pinned to a fixed source and authoritative target, with 9
+typed outcomes, in-memory cursor progression, and concurrent-execution busy-rejection) are implemented (see
+below). The full `SYNCING` → `READY` reconstruction path for replacement replicas is **not yet complete**
+(Milestone 5B, Stages 3C.2-3C.3 and 3D; Milestone 5C).
 
 ## Milestone 5B — Authoritative metadata and initial synchronization (partially implemented)
 
@@ -643,7 +650,7 @@ by the client (it is set whenever `requestPurpose != ""` in `doRequest`), but it
 serving-side check (lifecycle disabled → all checks pass). This preserves the M4 anti-entropy behavior
 for a 7A cluster that has no authoritative epoch.
 
-### Remaining Stage 3 requirements (3A and 3B implemented; 3C–3D not yet implemented)
+### Remaining Stage 3 requirements (3A, 3B, and 3C.1 implemented; 3C.2–3C.3 and 3D not yet implemented)
 
 Milestone 5B, Stage 3A (implemented, locally tested, committed `e4d09f6`) provides the **authorized joining and
 durable binding foundation** with a final authorization guard:
@@ -710,7 +717,7 @@ durable binding foundation** with a final authorization guard:
   Stage 3A, but a valid `DEGRADED` recovery remains allowed. `SetSyncingForTest` is a test-only
   method (the production path for entering SYNCING is `AuthorizeJoin`).
 
-Milestone 5B, Stage 3B (implemented, locally tested, uncommitted) provides **deterministic bootstrap-source
+Milestone 5B, Stage 3B (implemented, committed `ab0ba37`, locally tested) provides **deterministic bootstrap-source
 discovery and selection**: the `BootstrapSourceSelector` selects an eligible, authenticated bootstrap-source
 candidate from the current discovery membership. It is used by (a) an unbound replica preparing to call
 `AuthorizeJoin`, (b) a replica with an incomplete, matching join binding resuming joining, and (c) an
@@ -748,24 +755,44 @@ authorized `SYNCING` replica seeking a bootstrap source. The selector:
   must pass the complete `AuthorizeJoin` authorization sequence (or the Stage 2 bootstrap-fetch
   authorization for a `SYNCING` replica) before any operation is performed.
 
-Milestone 5B, Stages 3C–3D will implement the remaining bootstrap orchestration:
+Milestone 5B, Stages 3C.1-3D will implement the remaining bootstrap orchestration:
 
-- **Sweep scheduling** (3C) — the bootstrap baseline fetch is a single, bounded transfer (not the periodic
-  anti-entropy loop). Stage 3C defines when and how the sweep is scheduled (e.g., on transition to `SYNCING`,
-  with a bounded retry budget).
-- **Synchronization-completion READY promotion** (3D) — when the baseline is fully installed and initial
-  catch-up succeeds, the `SYNCING` replica transitions to `READY` (via `Controller.PromoteToReady`). This
-  is the only path to `READY` for a `SYNCING` replica.
-- **Complete sweep accounting** (3D) — the bootstrap sweep must track progress (per-peer cursor, completed
-  passes) and handle partial sweeps (page-budget exhaustion) correctly.
+- **Bounded bootstrap sweep and progress accounting** (3C.1, implemented) — the `BootstrapSweep` composes
+  multiple Stage 2 `FetchBootstrapBaseline` page transfers into a bounded, resumable inventory sweep pinned to
+  a fixed source and authoritative target. The sweep is caller-driven (the caller invokes `Execute` explicitly,
+  each time for a bounded slice of the sweep); it is NOT a background worker, NOT an automatic retry
+  scheduler (Stage 3C.2), NOT a synchronization-completion authority (Stage 3C.3), and NOT a `READY` promotion
+  mechanism (Stage 3D). Key properties: bounded execution (MaxPages 1-64, PageSize 1-1024, ExecutionBudget),
+  resumable (the exclusive inventory cursor advances only after a fully completed and authorized page),
+  pinned (the authoritative cluster/epoch target is fixed at sweep creation and revalidated at every
+  boundary), idempotent (the store's `ON CONFLICT DO NOTHING` insert makes repeated page attempts safe),
+  9 typed outcomes, in-memory cursor progression (no SQLite persistence), and concurrent-execution
+  busy-rejection. Record accounting is exactly-once: `FailedPages` is incremented exactly once per
+  failed page (including malformed results and progress-commit rejection), `Inserted` counts committed
+  inserts that were not rolled back, and the cursor/`PagesCompleted` are never advanced on a failure.
+  The progress commit uses `CommitUnderBootstrapAuthorization` to advance the cursor atomically
+  under the controller's bootstrap authorization read lock. Typed outcome classification distinguishes
+  caller cancellation (`OutcomeCancelled`) from derived execution-budget exhaustion
+  (`OutcomeExecutionBudgetExhausted`) via terminal-context precedence; an individual transport
+  request returning `context.DeadlineExceeded` or `context.Canceled` while both parent contexts are
+  live is a page failure, not budget exhaustion.
+- **Sweep scheduling and retry coordination** (3C.2, planned) — the bootstrap baseline fetch is a single,
+  bounded transfer (not the periodic anti-entropy loop). Stage 3C.2 defines when and how the sweep is
+  scheduled (e.g., on transition to `SYNCING`, with a bounded retry budget).
+- **Initial catch-up** (3C.3, planned) — after the baseline inventory pass completes, an initial
+  synchronization pass runs to catch up on messages written during the baseline transfer.
+- **Synchronization-completion READY promotion** (3D, planned) — when the baseline is fully installed and
+  initial catch-up succeeds, the `SYNCING` replica transitions to `READY` (via `Controller.PromoteToReady`).
+  This is the only path to `READY` for a `SYNCING` replica.
 
-**Milestone 5B is NOT complete.** Stages 0, 1A, 1B, 2, 3A, and 3B are implemented and locally tested (Stage 2
-provides the admission and transport-and-commit mechanism; Stage 3A provides the authorized joining and
-durable binding foundation with final guard, trusted observation boundary, and context-aware binding;
-Stage 3B provides the deterministic bootstrap-source discovery and selection); Stages 3C–3D provide the
-remaining orchestration (sweep scheduling, synchronization-completion `READY` promotion, sweep accounting)
-that uses it. The initial snapshot transfer orchestration (the `SYNCING` → `READY` promotion path) is the
-remaining work (Stages 3C–3D).
+**Milestone 5B is NOT complete.** Stages 0, 1A, 1B, 2, 3A, 3B, and 3C.1 are implemented and locally tested
+(Stage 2 provides the admission and transport-and-commit mechanism; Stage 3A provides the authorized joining
+and durable binding foundation with final guard, trusted observation boundary, and context-aware binding;
+Stage 3B provides the deterministic bootstrap-source discovery and selection; Stage 3C.1 provides the bounded,
+caller-driven bootstrap sweep and progress accounting); Stages 3C.2-3C.3 and 3D provide the remaining
+orchestration (retry coordination, initial catch-up, synchronization-completion `READY` promotion) that uses
+it. The initial snapshot transfer orchestration (the `SYNCING` → `READY` promotion path) is the remaining work
+(Stages 3C.2-3C.3 and 3D).
 
 ### Visual example: the bootstrap admission sequence
 
@@ -777,11 +804,12 @@ predicate) and *pinned* cluster/epoch context, the source's *dedicated* admissio
 (`CheckBootstrapSourceInbound`) applied per request for both the *inventory* page and the *bounded
 message batches*, the requester's *response-consumption* authorization and *envelope* validation,
 and the *guarded* *transactional* *install* (the guard is acquired and validated before the SQLite
-transaction and held through `COMMIT`). The requester *stays `SYNCING`*. The *Stages 3C–3D*
-orchestration (sweep scheduling, bounded retries, initial catch-up, synchronization-completion `READY`
+transaction and held through `COMMIT`). The requester *stays `SYNCING`*. The *Stages 3C.2–3C.3 and 3D*
+orchestration (retry coordination, initial catch-up, synchronization-completion `READY`
 promotion) is *not implemented* and is *labeled as such* in the diagram; source discovery and selection
-(Stages 3A–3B) are implemented. Long method names, the `X-GossipGrid-Request-Purpose`
-header, the lock-ordering details, and the Stages 3C–3D limitations are described in the prose below.
+(Stages 3A–3B) and the bounded bootstrap sweep (Stage 3C.1) are implemented. Long method names, the
+`X-GossipGrid-Request-Purpose` header, the lock-ordering details, and the Stages 3C.2-3C.3/3D limitations are
+described in the prose below.
 
 [View full-size SVG](diagrams/generated/concept-bootstrap-admission.svg) · [View PNG](diagrams/generated/concept-bootstrap-admission.png)
 
@@ -840,8 +868,9 @@ then `COMMIT` (the linearization point) with the guard still held; (7) the reque
 authorization guard, trusted source-observation boundary, binding provenance, context-aware
 binding, seed-restart privilege isolation) is implemented, locally tested, and committed
 (`e4d09f6`). Stage 3B (deterministic bootstrap-source discovery and selection) is implemented and
-locally tested (uncommitted pending operator review). Stages 3C–3D (sweep scheduling, catch-up
-orchestration, synchronization-completion `READY` promotion) are planned, not implemented. The
+locally tested (uncommitted pending operator review). Stage 3C.1 (bounded, caller-driven bootstrap
+sweep and progress accounting) is implemented and locally tested. Stages 3C.2–3C.3 (retry coordination,
+initial catch-up) and 3D (synchronization-completion `READY` promotion) are planned, not implemented. The
 bootstrap commit is not a promotion mechanism; there is no `PromoteToReady` method in the current
 code.
 
@@ -852,7 +881,7 @@ The rendered diagram is available as
 ## Joining an existing epoch
 
 **Stage 3A (implemented, locally tested, committed `e4d09f6`) and
-Stage 3B (implemented, locally tested, uncommitted pending operator review):**
+Stage 3B (implemented, locally tested, committed `ab0ba37`):**
 The authorization is
 implemented by `Controller.AuthorizeJoin` in the following steps: (1) pre-binding
 validation (no I/O, no locks: caller context live, lifecycle enabled, not stopped,
@@ -932,7 +961,7 @@ source observation expired. A separate regression covers the metadata-staleness
 gate. The observer is an explicitly trusted in-process dependency; the Go type is
 an engineering control, not a security boundary against an in-process attacker.
 
-**Stage 3B (implemented, locally tested, uncommitted):** The `BootstrapSourceSelector`
+**Stage 3B (implemented, locally tested, committed `ab0ba37`):** The `BootstrapSourceSelector`
 (`internal/lifecycle/bootstrap_source_selector.go`) provides the deterministic,
 authenticated mechanism that selects an eligible bootstrap-source candidate from
 the current discovery membership. It is the production mechanism by which:
@@ -995,9 +1024,11 @@ bootstrap fetch permitted); the selector can then select a bootstrap source for
 that `SYNCING` requester; and a fully-unsuccessful selection (all candidates
 ineligible) leaves the replica unbound and in `DISCOVERING`.
 
-The remaining steps (sweep, catch-up, `READY` promotion) are Stages 3C–3D (designed, not implemented). Stage 3B
-(deterministic bootstrap-source discovery and selection) is implemented and provides the mechanism by which a
-`SYNCING` replica or an unbound replica preparing to join selects an eligible, authenticated bootstrap source
+The remaining steps (retry coordination, catch-up, `READY` promotion) are Stages 3C.2–3C.3 and 3D
+(designed, not implemented). Stage 3B (deterministic bootstrap-source discovery and selection) and
+Stage 3C.1 (bounded, caller-driven bootstrap sweep and progress accounting) are implemented and
+provide the mechanism by which a `SYNCING` replica or an unbound replica preparing to join selects an
+eligible, authenticated bootstrap source
 from the current discovery membership.
 
 1. Transfer message IDs/records in bounded, deterministic pages. Preserve IDs, origin, timestamps; upsert
