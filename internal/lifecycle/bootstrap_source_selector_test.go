@@ -1089,6 +1089,15 @@ func TestSelector_CallerCancelledDuringObservation(t *testing.T) {
 	if result.Outcome != OutcomeCancelled {
 		t.Fatalf("expected OutcomeCancelled; got %s", result.Outcome)
 	}
+	// The cancellation linearized during an observation of gossipgrid-0: the
+	// result must carry the exact identity/address pair of that candidate as
+	// its LastAttempted position (the traversal was in progress, not idle).
+	if result.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set (cancellation occurred during an observation)")
+	}
+	if result.LastAttempted.PodIdentity != "gossipgrid-0" || result.LastAttempted.DialAddr != "gossipgrid-0.test.svc:8443" {
+		t.Fatalf("expected LastAttempted = gossipgrid-0 / gossipgrid-0.test.svc:8443; got %v", result.LastAttempted)
+	}
 }
 
 // TestSelector_MembershipChangedAfterObservation verifies that a DNS snapshot
@@ -1404,6 +1413,10 @@ func TestSelector_CancellationBeforeAnyObservation(t *testing.T) {
 	calls := obs.callList()
 	if len(calls) != 0 {
 		t.Fatalf("expected 0 observations; got %d", len(calls))
+	}
+	// No observation was attempted: the traversal position must be nil.
+	if result.LastAttempted != nil {
+		t.Fatalf("expected nil LastAttempted (no observation attempted); got %v", result.LastAttempted)
 	}
 }
 
@@ -2867,7 +2880,12 @@ func TestSelector_InternalDeadlineExhausted(t *testing.T) {
 	// fixed time; the SelectionBudget expiry is what drives the
 	// budget-exhausted outcome).
 	base := time.Unix(1000000, 0)
-	ctrlClock := func() time.Time { return base }
+	var baseClock sync.Mutex
+	ctrlClock := func() time.Time {
+		baseClock.Lock()
+		defer baseClock.Unlock()
+		return base
+	}
 
 	binding := &fakeBindingStoreWithMessages{}
 	src := NewFakeMetadataSource(finalizedMeta(), true)
@@ -2883,20 +2901,24 @@ func TestSelector_InternalDeadlineExhausted(t *testing.T) {
 	ctrl = ctrl.WithClock(ctrlClock)
 	t.Cleanup(func() { ctrl.Stop(context.Background()) })
 
+	// Two candidates in canonical order: gossipgrid-0 (observed first, its
+	// observation is in flight when the selector-owned deadline expires) and
+	// gossipgrid-2 (the next candidate a resumed selection must observe).
 	snap := DiscoverySnapshotView{
 		Peers: []DiscoveryPeerView{
 			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-2.test.svc", PodIdentity: "gossipgrid-2", Address: "gossipgrid-2.test.svc:8443"},
 		},
 		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-1", PodIdentity: "gossipgrid-1"},
-		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1", "gossipgrid-2"},
 		Stale:              false,
 		LastUpdated:        base,
 		Mode:               "dns",
 	}
 
 	// The observer blocks until the test unblocks it (or the context is
-	// cancelled). The SelectionBudget (100ms) expires while the observer
-	// is blocked, causing the selector's derived context to expire.
+	// cancelled). The SelectionBudget expires while the observer is
+	// blocked, causing the selector's derived context to expire.
 	blockCh := make(chan struct{})
 	obs := &blockingObserver{
 		result:  eligibleObs("gossipgrid-0", "READY"),
@@ -2913,6 +2935,80 @@ func TestSelector_InternalDeadlineExhausted(t *testing.T) {
 	// since the budget was exhausted, not the candidate set).
 	if result.Outcome != OutcomeBudgetExhausted {
 		t.Fatalf("expected OutcomeBudgetExhausted (selector deadline expired); got %s (rejections=%+v)", result.Outcome, result.Rejections)
+	}
+	// The deadline expired during the observation of gossipgrid-0: the
+	// result must carry the exact identity/address pair of that candidate
+	// as its LastAttempted position (the traversal was in progress, not
+	// idle, and the budget-exhausted outcome preserves the progress).
+	if result.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set (deadline expired during an observation)")
+	}
+	if result.LastAttempted.PodIdentity != "gossipgrid-0" || result.LastAttempted.DialAddr != "gossipgrid-0.test.svc:8443" {
+		t.Fatalf("expected LastAttempted = gossipgrid-0 / gossipgrid-0.test.svc:8443; got %v", result.LastAttempted)
+	}
+
+	// Demonstrate that a subsequent selection resuming from the returned
+	// position observes the NEXT candidate (gossipgrid-2), not the
+	// previously-attempted one (gossipgrid-0). The snapshot function must
+	// not be invoked concurrently by two selections, so the two calls are
+	// run sequentially.
+	//
+	// The resumption uses a fresh, real-time context (no artificial
+	// deadline) and a snapshot whose LastUpdated is well before the wall
+	// clock, so the observation is valid against the controller's fixed
+	// clock. The traversal position filters out gossipgrid-0, leaving
+	// only gossipgrid-2 to observe.
+	// The observation must be timestamped at the controller's fixed clock
+	// (base), not the real-time clock: the resumption controller shares the
+	// fixed clock, so a real-time observation would be stale and rejected
+	// as outside its bounded lifetime.
+	resumptionObs := &immediatelyValidObserver{
+		result: NewSourceObservationResult(
+			base,
+			MaxSourceObservationTTL,
+			RequestContext{ClusterID: testClusterID, EpochID: testEpochID},
+			"gossipgrid-2.test.svc",
+			"gossipgrid-2",
+			"READY",
+			testClusterID,
+			testEpochID,
+			true,
+			true,
+		),
+	}
+	resumptionSnap := func() DiscoverySnapshotView {
+		return DiscoverySnapshotView{
+			Peers: []DiscoveryPeerView{
+				{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+				{Hostname: "gossipgrid-2.test.svc", PodIdentity: "gossipgrid-2", Address: "gossipgrid-2.test.svc:8443"},
+			},
+			LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-1", PodIdentity: "gossipgrid-1"},
+			ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1", "gossipgrid-2"},
+			Stale:              false,
+			LastUpdated:        base,
+			Mode:               "dns",
+		}
+	}
+	resumptionSel := newTestSelector(t, testSelectorConfig(), resumptionSnap, resumptionObs, ctrl, "gossipgrid-1")
+	result2 := resumptionSel.SelectWithOptions(context.Background(), &SelectionOptions{
+		TraversalPosition: result.LastAttempted,
+	})
+	// The resumed selection observes the next candidate (gossipgrid-2) and
+	// selects it, never re-observing the previously-attempted candidate.
+	if result2.Outcome != OutcomeSelected {
+		t.Fatalf("expected OutcomeSelected on resumed selection; got %s (rejections=%+v)", result2.Outcome, result2.Rejections)
+	}
+	if result2.Candidate == nil {
+		t.Fatal("expected a selected candidate on resumed selection")
+	}
+	if result2.Candidate.PodIdentity != "gossipgrid-2" || result2.Candidate.DialAddr != "gossipgrid-2.test.svc:8443" {
+		t.Fatalf("expected resumed selection to observe gossipgrid-2; got %v", result2.Candidate)
+	}
+	if result2.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set on resumed selection")
+	}
+	if result2.LastAttempted.PodIdentity != "gossipgrid-2" || result2.LastAttempted.DialAddr != "gossipgrid-2.test.svc:8443" {
+		t.Fatalf("expected resumed LastAttempted = gossipgrid-2; got %v", result2.LastAttempted)
 	}
 }
 
@@ -3578,5 +3674,825 @@ func TestValidateSourceObservation_Valid(t *testing.T) {
 	err := validateSourceObservation(ctrl, obs, meta, target, "gossipgrid-0.test.svc")
 	if err != nil {
 		t.Fatalf("expected no error (valid observation); got %q", err)
+	}
+}
+
+// --- Selection options (Stage 3C.2: bounded retry coordination) ---
+
+// TestSelector_SameSourceReobservation_Present verifies that a same-source
+// re-observation with the exact candidate present in the membership observes
+// only that candidate and returns OutcomeSelected.
+func TestSelector_SameSourceReobservation_Present(t *testing.T) {
+	cfg := testSelectorConfig()
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-1.test.svc", PodIdentity: "gossipgrid-1", Address: "gossipgrid-1.test.svc:8443"},
+			{Hostname: "gossipgrid-2.test.svc", PodIdentity: "gossipgrid-2", Address: "gossipgrid-2.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-1", PodIdentity: "gossipgrid-1"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1", "gossipgrid-2"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-1", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			"gossipgrid-0.test.svc:8443": {result: eligibleObs("gossipgrid-0", "READY")},
+			"gossipgrid-2.test.svc:8443": {result: eligibleObs("gossipgrid-2", "READY")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-1")
+
+	// Re-observe the exact candidate gossipgrid-2. The ExpectedIdentity must
+	// match the authenticated peer identity (the hostname with the identity
+	// suffix), not the pod identity.
+	opts := &SelectionOptions{
+		SameSourceReobservation: true,
+		ExactCandidate: &Candidate{
+			PodIdentity:      "gossipgrid-2",
+			DialAddr:         "gossipgrid-2.test.svc:8443",
+			ExpectedIdentity: "gossipgrid-2.test.svc",
+		},
+	}
+	result := sel.SelectWithOptions(context.Background(), opts)
+	if result.Outcome != OutcomeSelected {
+		t.Fatalf("expected OutcomeSelected; got %s", result.Outcome)
+	}
+	if result.Candidate.PodIdentity != "gossipgrid-2" {
+		t.Fatalf("expected gossipgrid-2; got %s", result.Candidate.PodIdentity)
+	}
+	// The observer should have been called only once (for gossipgrid-2).
+	calls := obs.callList()
+	if len(calls) != 1 {
+		t.Errorf("expected 1 observation call; got %d (%v)", len(calls), calls)
+	}
+}
+
+// TestSelector_SameSourceReobservation_Absent verifies that a same-source
+// re-observation with the exact candidate NOT present in the membership
+// returns OutcomeMembershipChanged.
+func TestSelector_SameSourceReobservation_Absent(t *testing.T) {
+	cfg := testSelectorConfig()
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-1.test.svc", PodIdentity: "gossipgrid-1", Address: "gossipgrid-1.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-1", PodIdentity: "gossipgrid-1"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1", "gossipgrid-2"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-1", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			"gossipgrid-0.test.svc:8443": {result: eligibleObs("gossipgrid-0", "READY")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-1")
+
+	// Re-observe the exact candidate gossipgrid-2 (not in the membership).
+	opts := &SelectionOptions{
+		SameSourceReobservation: true,
+		ExactCandidate: &Candidate{
+			PodIdentity:      "gossipgrid-2",
+			DialAddr:         "gossipgrid-2.test.svc:8443",
+			ExpectedIdentity: "gossipgrid-2",
+		},
+	}
+	result := sel.SelectWithOptions(context.Background(), opts)
+	if result.Outcome != OutcomeMembershipChanged {
+		t.Fatalf("expected OutcomeMembershipChanged; got %s", result.Outcome)
+	}
+	// No observation calls should have been made.
+	calls := obs.callList()
+	if len(calls) != 0 {
+		t.Errorf("expected 0 observation calls; got %d (%v)", len(calls), calls)
+	}
+}
+
+// TestSelector_TraversalPosition_SkipsEarlier verifies that a traversal
+// position skips candidates at or before the position and selects the first
+// candidate after it.
+func TestSelector_TraversalPosition_SkipsEarlier(t *testing.T) {
+	cfg := testSelectorConfig()
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-1.test.svc", PodIdentity: "gossipgrid-1", Address: "gossipgrid-1.test.svc:8443"},
+			{Hostname: "gossipgrid-2.test.svc", PodIdentity: "gossipgrid-2", Address: "gossipgrid-2.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-1", PodIdentity: "gossipgrid-1"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1", "gossipgrid-2"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-1", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			"gossipgrid-0.test.svc:8443": {result: eligibleObs("gossipgrid-0", "READY")},
+			"gossipgrid-2.test.svc:8443": {result: eligibleObs("gossipgrid-2", "READY")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-1")
+
+	// Set the traversal position to gossipgrid-0 (the first candidate in
+	// lexicographic order). The selector should skip gossipgrid-0 and
+	// select gossipgrid-2 (gossipgrid-1 is excluded as local).
+	opts := &SelectionOptions{
+		TraversalPosition: &TraversalPosition{
+			PodIdentity: "gossipgrid-0",
+			DialAddr:    "gossipgrid-0.test.svc:8443",
+		},
+	}
+	result := sel.SelectWithOptions(context.Background(), opts)
+	if result.Outcome != OutcomeSelected {
+		t.Fatalf("expected OutcomeSelected; got %s", result.Outcome)
+	}
+	if result.Candidate.PodIdentity != "gossipgrid-2" {
+		t.Fatalf("expected gossipgrid-2 (skipping gossipgrid-0); got %s", result.Candidate.PodIdentity)
+	}
+}
+
+// TestSelector_TraversalPosition_AllSkipped verifies that when the traversal
+// position is at or beyond the last candidate, the selector returns
+// OutcomeNoCandidates (all candidates were skipped).
+func TestSelector_TraversalPosition_AllSkipped(t *testing.T) {
+	cfg := testSelectorConfig()
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-1.test.svc", PodIdentity: "gossipgrid-1", Address: "gossipgrid-1.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-1", PodIdentity: "gossipgrid-1"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-1", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			"gossipgrid-0.test.svc:8443": {result: eligibleObs("gossipgrid-0", "READY")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-1")
+
+	// Set the traversal position to gossipgrid-0 (the only non-local
+	// candidate). All candidates are at or before the position.
+	opts := &SelectionOptions{
+		TraversalPosition: &TraversalPosition{
+			PodIdentity: "gossipgrid-0",
+			DialAddr:    "gossipgrid-0.test.svc:8443",
+		},
+	}
+	result := sel.SelectWithOptions(context.Background(), opts)
+	if result.Outcome != OutcomeNoCandidates {
+		t.Fatalf("expected OutcomeNoCandidates; got %s", result.Outcome)
+	}
+}
+
+// TestSelector_ExcludeCandidate_SkipsExcluded verifies that an excluded
+// candidate is skipped and the next eligible candidate is selected.
+func TestSelector_ExcludeCandidate_SkipsExcluded(t *testing.T) {
+	cfg := testSelectorConfig()
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-1.test.svc", PodIdentity: "gossipgrid-1", Address: "gossipgrid-1.test.svc:8443"},
+			{Hostname: "gossipgrid-2.test.svc", PodIdentity: "gossipgrid-2", Address: "gossipgrid-2.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-1", PodIdentity: "gossipgrid-1"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1", "gossipgrid-2"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-1", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			"gossipgrid-0.test.svc:8443": {result: eligibleObs("gossipgrid-0", "READY")},
+			"gossipgrid-2.test.svc:8443": {result: eligibleObs("gossipgrid-2", "READY")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-1")
+
+	// Exclude gossipgrid-0 (the first candidate in lexicographic order).
+	opts := &SelectionOptions{
+		ExcludeCandidate: &Candidate{
+			PodIdentity:      "gossipgrid-0",
+			DialAddr:         "gossipgrid-0.test.svc:8443",
+			ExpectedIdentity: "gossipgrid-0",
+		},
+	}
+	result := sel.SelectWithOptions(context.Background(), opts)
+	if result.Outcome != OutcomeSelected {
+		t.Fatalf("expected OutcomeSelected; got %s", result.Outcome)
+	}
+	if result.Candidate.PodIdentity != "gossipgrid-2" {
+		t.Fatalf("expected gossipgrid-2 (excluding gossipgrid-0); got %s", result.Candidate.PodIdentity)
+	}
+	// The observer should NOT have been called for gossipgrid-0.
+	calls := obs.callList()
+	for _, c := range calls {
+		if strings.Contains(c, "gossipgrid-0") {
+			t.Errorf("observer should not have been called for excluded gossipgrid-0; calls=%v", calls)
+		}
+	}
+}
+
+// TestSelector_ExcludeCandidate_AllExcluded verifies that when all
+// non-local candidates are excluded, the selector returns OutcomeNoCandidates.
+func TestSelector_ExcludeCandidate_AllExcluded(t *testing.T) {
+	cfg := testSelectorConfig()
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-1.test.svc", PodIdentity: "gossipgrid-1", Address: "gossipgrid-1.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-1", PodIdentity: "gossipgrid-1"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-1", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			"gossipgrid-0.test.svc:8443": {result: eligibleObs("gossipgrid-0", "READY")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-1")
+
+	// Exclude gossipgrid-0 (the only non-local candidate).
+	opts := &SelectionOptions{
+		ExcludeCandidate: &Candidate{
+			PodIdentity:      "gossipgrid-0",
+			DialAddr:         "gossipgrid-0.test.svc:8443",
+			ExpectedIdentity: "gossipgrid-0",
+		},
+	}
+	result := sel.SelectWithOptions(context.Background(), opts)
+	if result.Outcome != OutcomeNoCandidates {
+		t.Fatalf("expected OutcomeNoCandidates; got %s", result.Outcome)
+	}
+}
+
+// TestSelector_NilOptions_MatchesSelect verifies that SelectWithOptions(ctx, nil)
+// produces the same result as Select(ctx) (backward compatibility).
+func TestSelector_NilOptions_MatchesSelect(t *testing.T) {
+	cfg := testSelectorConfig()
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-1.test.svc", PodIdentity: "gossipgrid-1", Address: "gossipgrid-1.test.svc:8443"},
+			{Hostname: "gossipgrid-2.test.svc", PodIdentity: "gossipgrid-2", Address: "gossipgrid-2.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-1", PodIdentity: "gossipgrid-1"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1", "gossipgrid-2"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-1", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			"gossipgrid-0.test.svc:8443": {result: eligibleObs("gossipgrid-0", "READY")},
+			"gossipgrid-2.test.svc:8443": {result: eligibleObs("gossipgrid-2", "READY")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-1")
+
+	result1 := sel.Select(context.Background())
+	result2 := sel.SelectWithOptions(context.Background(), nil)
+	if result1.Outcome != result2.Outcome {
+		t.Errorf("Select and SelectWithOptions(nil) disagree: %s vs %s", result1.Outcome, result2.Outcome)
+	}
+	if result1.Candidate != nil && result2.Candidate != nil {
+		if result1.Candidate.PodIdentity != result2.Candidate.PodIdentity {
+			t.Errorf("Select and SelectWithOptions(nil) selected different candidates: %s vs %s", result1.Candidate.PodIdentity, result2.Candidate.PodIdentity)
+		}
+	}
+}
+
+// --- Stage 3C.2: Authenticated Selector Correctness regressions ---
+
+// TestSelector_ExactCandidate_TrustedIdentity verifies that a same-source
+// re-observation uses the trusted discovery-derived certificate identity, not
+// the caller-provided ExpectedIdentity. The test supplies a deliberately
+// incorrect ExpectedIdentity in the ExactCandidate and verifies that the
+// actual observer receives the trusted identity (derived from the pod
+// identity and the selector's identity suffix).
+func TestSelector_ExactCandidate_TrustedIdentity(t *testing.T) {
+	cfg := testSelectorConfig()
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-1.test.svc", PodIdentity: "gossipgrid-1", Address: "gossipgrid-1.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-1", PodIdentity: "gossipgrid-1"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-1", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			"gossipgrid-0.test.svc:8443": {result: eligibleObs("gossipgrid-0", "READY")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-1")
+
+	// Supply a deliberately INCORRECT ExpectedIdentity. The trusted
+	// discovery-derived identity for gossipgrid-0 with suffix "test.svc" is
+	// "gossipgrid-0.test.svc". The caller provides "gossipgrid-0.WRONG.svc".
+	// If the selector incorrectly uses the caller's candidate, the observer
+	// would receive "gossipgrid-0.WRONG.svc" and the observation would fail
+	// the peer-identity agreement check. With the fix, the observer receives
+	// the trusted identity "gossipgrid-0.test.svc" and the observation passes.
+	opts := &SelectionOptions{
+		SameSourceReobservation: true,
+		ExactCandidate: &Candidate{
+			PodIdentity:      "gossipgrid-0",
+			DialAddr:         "gossipgrid-0.test.svc:8443",
+			ExpectedIdentity: "gossipgrid-0.WRONG.svc", // deliberately incorrect
+		},
+	}
+	result := sel.SelectWithOptions(context.Background(), opts)
+
+	// The selection must succeed: the trusted identity is used, not the
+	// caller's incorrect one.
+	if result.Outcome != OutcomeSelected {
+		t.Fatalf("expected OutcomeSelected (trusted identity used); got %s", result.Outcome)
+	}
+	// The selected candidate must carry the trusted discovery-derived
+	// identity, not the caller's incorrect ExpectedIdentity.
+	if result.Candidate == nil {
+		t.Fatal("expected non-nil candidate")
+	}
+	if result.Candidate.ExpectedIdentity != "gossipgrid-0.test.svc" {
+		t.Fatalf("expected trusted identity %q; got %q (caller's incorrect identity was used)",
+			"gossipgrid-0.test.svc", result.Candidate.ExpectedIdentity)
+	}
+	// The observation must reflect the trusted identity (peerIdentity field
+	// of the observation must match the trusted identity, not the caller's).
+	if result.Observation == nil {
+		t.Fatal("expected non-nil observation")
+	}
+	if result.Observation.PeerIdentity() != "gossipgrid-0.test.svc" {
+		t.Fatalf("expected observation peer identity %q; got %q",
+			"gossipgrid-0.test.svc", result.Observation.PeerIdentity())
+	}
+	// The observer was called exactly once (only the exact candidate
+	// observed).
+	calls := obs.callList()
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 observation call; got %d (%v)", len(calls), calls)
+	}
+}
+
+// TestSelector_MaxCandidates_TraversalProgress verifies that a candidate
+// beyond MaxCandidates becomes reachable through successive selection calls
+// using the returned traversal progress. The test uses MaxCandidates=1 with
+// 3 candidates. The first selection observes only the first candidate
+// (budget-exhausted with LastAttempted set). The second selection, using the
+// returned LastAttempted as TraversalPosition, observes the second candidate.
+// The third selection observes the third (final) candidate.
+func TestSelector_MaxCandidates_TraversalProgress(t *testing.T) {
+	cfg := testSelectorConfig()
+	cfg.MaxCandidates = 1
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-1.test.svc", PodIdentity: "gossipgrid-1", Address: "gossipgrid-1.test.svc:8443"},
+			{Hostname: "gossipgrid-2.test.svc", PodIdentity: "gossipgrid-2", Address: "gossipgrid-2.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-3", PodIdentity: "gossipgrid-3"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1", "gossipgrid-2", "gossipgrid-3"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-3", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			// All candidates fail: the test verifies traversal progress,
+			// not eligibility.
+			"gossipgrid-0.test.svc:8443": {err: errors.New("unreachable")},
+			"gossipgrid-1.test.svc:8443": {err: errors.New("unreachable")},
+			"gossipgrid-2.test.svc:8443": {err: errors.New("unreachable")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-3")
+
+	// First selection: observes only gossipgrid-0 (MaxCandidates=1).
+	result1 := sel.Select(context.Background())
+	if result1.Outcome != OutcomeBudgetExhausted {
+		t.Fatalf("expected OutcomeBudgetExhausted; got %s", result1.Outcome)
+	}
+	if result1.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set (traversal progress)")
+	}
+	if result1.LastAttempted.PodIdentity != "gossipgrid-0" || result1.LastAttempted.DialAddr != "gossipgrid-0.test.svc:8443" {
+		t.Fatalf("expected LastAttempted = gossipgrid-0; got %v", result1.LastAttempted)
+	}
+	// Only gossipgrid-0 was observed.
+	calls := obs.callList()
+	if len(calls) != 1 || calls[0] != "gossipgrid-0.test.svc:8443" {
+		t.Fatalf("expected only gossipgrid-0 observed; got %v", calls)
+	}
+
+	// Second selection: continue from gossipgrid-0 (observe gossipgrid-1).
+	result2 := sel.SelectWithOptions(context.Background(), &SelectionOptions{
+		TraversalPosition: result1.LastAttempted,
+	})
+	if result2.Outcome != OutcomeBudgetExhausted {
+		t.Fatalf("expected OutcomeBudgetExhausted; got %s", result2.Outcome)
+	}
+	if result2.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set (traversal progress)")
+	}
+	if result2.LastAttempted.PodIdentity != "gossipgrid-1" || result2.LastAttempted.DialAddr != "gossipgrid-1.test.svc:8443" {
+		t.Fatalf("expected LastAttempted = gossipgrid-1; got %v", result2.LastAttempted)
+	}
+	// gossipgrid-1 was observed (gossipgrid-0 was skipped by the traversal
+	// position).
+	calls = obs.callList()
+	if len(calls) != 2 || calls[1] != "gossipgrid-1.test.svc:8443" {
+		t.Fatalf("expected gossipgrid-1 observed second; got %v", calls)
+	}
+
+	// Third selection: continue from gossipgrid-1 (observe gossipgrid-2).
+	result3 := sel.SelectWithOptions(context.Background(), &SelectionOptions{
+		TraversalPosition: result2.LastAttempted,
+	})
+	if result3.Outcome != OutcomeNoEligibleSource {
+		t.Fatalf("expected OutcomeNoEligibleSource (traversal complete); got %s", result3.Outcome)
+	}
+	if result3.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set (traversal progress)")
+	}
+	if result3.LastAttempted.PodIdentity != "gossipgrid-2" || result3.LastAttempted.DialAddr != "gossipgrid-2.test.svc:8443" {
+		t.Fatalf("expected LastAttempted = gossipgrid-2; got %v", result3.LastAttempted)
+	}
+	// gossipgrid-2 was observed (the final candidate).
+	calls = obs.callList()
+	if len(calls) != 3 || calls[2] != "gossipgrid-2.test.svc:8443" {
+		t.Fatalf("expected gossipgrid-2 observed third; got %v", calls)
+	}
+}
+
+// TestSelector_BudgetExhausted_PreservesLastAttempted verifies that when
+// the MaxCandidates limit is reached while additional usable candidates
+// remain, the OutcomeBudgetExhausted result preserves the LastAttempted
+// position (the last candidate actually observed). The test uses
+// MaxCandidates=1 with 2 candidates. All candidates fail (the test
+// verifies LastAttempted tracking, not eligibility). The result is
+// OutcomeBudgetExhausted with LastAttempted set to the first (and only
+// attempted) candidate. The next selection, using the returned
+// LastAttempted as TraversalPosition, observes the second candidate and
+// returns OutcomeNoEligibleSource (traversal complete) with
+// LastAttempted set to the second candidate.
+func TestSelector_BudgetExhausted_PreservesLastAttempted(t *testing.T) {
+	cfg := testSelectorConfig()
+	cfg.MaxCandidates = 1
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-1.test.svc", PodIdentity: "gossipgrid-1", Address: "gossipgrid-1.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-2", PodIdentity: "gossipgrid-2"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1", "gossipgrid-2"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-2", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			// All candidates fail: the test verifies LastAttempted
+			// tracking on the budget-exhausted path, not eligibility.
+			"gossipgrid-0.test.svc:8443": {err: errors.New("unreachable")},
+			"gossipgrid-1.test.svc:8443": {err: errors.New("unreachable")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-2")
+
+	// First selection: observes gossipgrid-0 (MaxCandidates=1, all fail).
+	// The candidate-attempt limit is reached while gossipgrid-1 remains
+	// unobserved: OutcomeBudgetExhausted (truncated traversal).
+	result1 := sel.Select(context.Background())
+	if result1.Outcome != OutcomeBudgetExhausted {
+		t.Fatalf("expected OutcomeBudgetExhausted (MaxCandidates limit reached); got %s", result1.Outcome)
+	}
+	// The last attempted position must be the first candidate (the only
+	// candidate observed in this selection).
+	if result1.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set (observation was attempted)")
+	}
+	if result1.LastAttempted.PodIdentity != "gossipgrid-0" || result1.LastAttempted.DialAddr != "gossipgrid-0.test.svc:8443" {
+		t.Fatalf("expected LastAttempted = gossipgrid-0; got %v", result1.LastAttempted)
+	}
+	// Only gossipgrid-0 was observed (gossipgrid-1 was not attempted).
+	calls := obs.callList()
+	if len(calls) != 1 || calls[0] != "gossipgrid-0.test.svc:8443" {
+		t.Fatalf("expected only gossipgrid-0 observed; got %v", calls)
+	}
+
+	// Second selection: continue from gossipgrid-0 (observe gossipgrid-1,
+	// the final candidate). The traversal is complete (no candidates remain):
+	// OutcomeNoEligibleSource.
+	result2 := sel.SelectWithOptions(context.Background(), &SelectionOptions{
+		TraversalPosition: result1.LastAttempted,
+	})
+	if result2.Outcome != OutcomeNoEligibleSource {
+		t.Fatalf("expected OutcomeNoEligibleSource (traversal complete); got %s", result2.Outcome)
+	}
+	// The last attempted position must be the second (final) candidate.
+	if result2.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set (observation was attempted)")
+	}
+	if result2.LastAttempted.PodIdentity != "gossipgrid-1" || result2.LastAttempted.DialAddr != "gossipgrid-1.test.svc:8443" {
+		t.Fatalf("expected LastAttempted = gossipgrid-1 (final candidate); got %v", result2.LastAttempted)
+	}
+	// gossipgrid-1 was observed (the 2nd candidate, not re-observed from
+	// the first selection).
+	calls = obs.callList()
+	if len(calls) != 2 || calls[1] != "gossipgrid-1.test.svc:8443" {
+		t.Fatalf("expected gossipgrid-1 observed in second selection; got %v", calls)
+	}
+}
+
+// TestSelector_Resumption_StartsAfterLastAttempted verifies that resumption
+// starts strictly after the returned traversal position. The test uses
+// MaxCandidates=1 and a failed first observation. The second selection, using
+// the returned LastAttempted as TraversalPosition, must NOT re-observe the
+// first candidate (it starts strictly after it).
+func TestSelector_Resumption_StartsAfterLastAttempted(t *testing.T) {
+	cfg := testSelectorConfig()
+	cfg.MaxCandidates = 1
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-1.test.svc", PodIdentity: "gossipgrid-1", Address: "gossipgrid-1.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-2", PodIdentity: "gossipgrid-2"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1", "gossipgrid-2"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-2", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			"gossipgrid-0.test.svc:8443": {err: errors.New("connection refused")},
+			"gossipgrid-1.test.svc:8443": {result: eligibleObs("gossipgrid-1", "READY")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-2")
+
+	// First selection: observes gossipgrid-0 (fails), budget-exhausted.
+	result1 := sel.Select(context.Background())
+	if result1.Outcome != OutcomeBudgetExhausted {
+		t.Fatalf("expected OutcomeBudgetExhausted; got %s", result1.Outcome)
+	}
+	if result1.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set")
+	}
+
+	// Second selection: resume from gossipgrid-0. The traversal must start
+	// STRICTLY AFTER gossipgrid-0 (gossipgrid-0 must NOT be re-observed).
+	obs.calls = nil // reset call list for the second selection
+	result2 := sel.SelectWithOptions(context.Background(), &SelectionOptions{
+		TraversalPosition: result1.LastAttempted,
+	})
+	if result2.Outcome != OutcomeSelected {
+		t.Fatalf("expected OutcomeSelected (gossipgrid-1 after resumption); got %s", result2.Outcome)
+	}
+	if result2.Candidate == nil || result2.Candidate.PodIdentity != "gossipgrid-1" {
+		t.Fatalf("expected gossipgrid-1 selected after resumption; got %v", result2.Candidate)
+	}
+	// The observer must have been called only for gossipgrid-1 (NOT for
+	// gossipgrid-0, which was the last attempted position and must be
+	// strictly skipped).
+	calls := obs.callList()
+	if len(calls) != 1 || calls[0] != "gossipgrid-1.test.svc:8443" {
+		t.Fatalf("expected only gossipgrid-1 observed after resumption (gossipgrid-0 strictly skipped); got %v", calls)
+	}
+}
+
+// TestSelector_EndOfCandidates_Vs_TruncatedTraversal verifies that reaching
+// the end of the candidate set (OutcomeNoEligibleSource) is distinguishable
+// from a truncated traversal (OutcomeBudgetExhausted). The test uses
+// MaxCandidates=2 with 3 candidates. The first selection observes 2 candidates
+// (budget-exhausted: truncated). The second selection, continuing from the
+// returned position, observes the 3rd and final candidate (no-eligible-source:
+// complete traversal).
+func TestSelector_EndOfCandidates_Vs_TruncatedTraversal(t *testing.T) {
+	cfg := testSelectorConfig()
+	cfg.MaxCandidates = 2
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+			{Hostname: "gossipgrid-1.test.svc", PodIdentity: "gossipgrid-1", Address: "gossipgrid-1.test.svc:8443"},
+			{Hostname: "gossipgrid-2.test.svc", PodIdentity: "gossipgrid-2", Address: "gossipgrid-2.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-3", PodIdentity: "gossipgrid-3"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1", "gossipgrid-2", "gossipgrid-3"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-3", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			// All candidates fail: the test verifies the distinction between
+			// truncated and complete traversal, not eligibility.
+			"gossipgrid-0.test.svc:8443": {err: errors.New("unreachable")},
+			"gossipgrid-1.test.svc:8443": {err: errors.New("unreachable")},
+			"gossipgrid-2.test.svc:8443": {err: errors.New("unreachable")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-3")
+
+	// First selection: observes gossipgrid-0 and gossipgrid-1 (MaxCandidates=2).
+	// The traversal is TRUNCATED (gossipgrid-2 remains unobserved).
+	result1 := sel.Select(context.Background())
+	if result1.Outcome != OutcomeBudgetExhausted {
+		t.Fatalf("expected OutcomeBudgetExhausted (truncated traversal); got %s", result1.Outcome)
+	}
+	if result1.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set")
+	}
+	// The rejection list should have 2 entries (2 candidates attempted).
+	if len(result1.Rejections) != 2 {
+		t.Fatalf("expected 2 rejections; got %d", len(result1.Rejections))
+	}
+	calls := obs.callList()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 observations; got %d (%v)", len(calls), calls)
+	}
+
+	// Second selection: continue from gossipgrid-1 (observe gossipgrid-2, the
+	// final candidate). The traversal is COMPLETE (no candidates remain).
+	result2 := sel.SelectWithOptions(context.Background(), &SelectionOptions{
+		TraversalPosition: result1.LastAttempted,
+	})
+	if result2.Outcome != OutcomeNoEligibleSource {
+		t.Fatalf("expected OutcomeNoEligibleSource (complete traversal); got %s", result2.Outcome)
+	}
+	if result2.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set")
+	}
+	// The rejection list should have 1 entry (1 candidate attempted).
+	if len(result2.Rejections) != 1 {
+		t.Fatalf("expected 1 rejection; got %d", len(result2.Rejections))
+	}
+	// The observer was called for gossipgrid-2 (the 3rd candidate, not
+	// re-observed from the first selection).
+	calls = obs.callList()
+	if len(calls) != 3 || calls[2] != "gossipgrid-2.test.svc:8443" {
+		t.Fatalf("expected gossipgrid-2 observed in second selection; got %v", calls)
+	}
+}
+
+// TestSelector_DistinctAddressesForSamePodID verifies that different
+// addresses for the same PodID remain distinct candidates in the traversal.
+// The test uses MaxCandidates=1 with a single pod (gossipgrid-0) having two
+// distinct addresses. The first selection observes the first address
+// (budget-exhausted). The second selection, continuing from the returned
+// position, observes the second address. Both are distinct candidates (not
+// collapsed by deduplication).
+func TestSelector_DistinctAddressesForSamePodID(t *testing.T) {
+	cfg := testSelectorConfig()
+	cfg.MaxCandidates = 1
+
+	snap := DiscoverySnapshotView{
+		Peers: []DiscoveryPeerView{
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:9443"},
+			{Hostname: "gossipgrid-0.test.svc", PodIdentity: "gossipgrid-0", Address: "gossipgrid-0.test.svc:8443"},
+		},
+		LocalNode:          &DiscoveryPeerView{Hostname: "gossipgrid-1", PodIdentity: "gossipgrid-1"},
+		ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1"},
+		Stale:              false,
+		LastUpdated:        time.Now(),
+		Mode:               "static",
+	}
+
+	ctrl := newTestSelectorController(t, "gossipgrid-1", finalizedMeta())
+	obs := &testSnapshotObserver{
+		results: map[string]struct {
+			result SourceObservationResult
+			err    error
+		}{
+			// Both addresses fail: the test verifies that both are observed
+			// as distinct candidates.
+			"gossipgrid-0.test.svc:8443": {err: errors.New("unreachable")},
+			"gossipgrid-0.test.svc:9443": {err: errors.New("unreachable")},
+		},
+	}
+	sel := newTestSelector(t, cfg, func() DiscoverySnapshotView { return snap }, obs, ctrl, "gossipgrid-1")
+
+	// First selection: observes the first candidate (gossipgrid-0, 8443 —
+	// lexicographically first address). Budget-exhausted (MaxCandidates=1).
+	result1 := sel.Select(context.Background())
+	if result1.Outcome != OutcomeBudgetExhausted {
+		t.Fatalf("expected OutcomeBudgetExhausted; got %s", result1.Outcome)
+	}
+	if result1.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set")
+	}
+	if result1.LastAttempted.PodIdentity != "gossipgrid-0" || result1.LastAttempted.DialAddr != "gossipgrid-0.test.svc:8443" {
+		t.Fatalf("expected LastAttempted = gossipgrid-0:8443; got %v", result1.LastAttempted)
+	}
+	calls := obs.callList()
+	if len(calls) != 1 || calls[0] != "gossipgrid-0.test.svc:8443" {
+		t.Fatalf("expected only gossipgrid-0:8443 observed; got %v", calls)
+	}
+
+	// Second selection: continue from gossipgrid-0:8443. The traversal must
+	// observe the SECOND address (gossipgrid-0:9443) as a distinct candidate.
+	result2 := sel.SelectWithOptions(context.Background(), &SelectionOptions{
+		TraversalPosition: result1.LastAttempted,
+	})
+	if result2.Outcome != OutcomeNoEligibleSource {
+		t.Fatalf("expected OutcomeNoEligibleSource (traversal complete); got %s", result2.Outcome)
+	}
+	if result2.LastAttempted == nil {
+		t.Fatal("expected LastAttempted to be set")
+	}
+	if result2.LastAttempted.PodIdentity != "gossipgrid-0" || result2.LastAttempted.DialAddr != "gossipgrid-0.test.svc:9443" {
+		t.Fatalf("expected LastAttempted = gossipgrid-0:9443 (distinct address); got %v", result2.LastAttempted)
+	}
+	// The observer was called for gossipgrid-0:9443 (the second distinct
+	// address, not a re-observation of the first).
+	calls = obs.callList()
+	if len(calls) != 2 || calls[1] != "gossipgrid-0.test.svc:9443" {
+		t.Fatalf("expected gossipgrid-0:9443 observed as distinct candidate; got %v", calls)
 	}
 }

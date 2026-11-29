@@ -63,7 +63,7 @@ func discoverySnapshotFor(seedAddr, seedPod string) lifecycle.DiscoverySnapshotF
 // deterministic discovery snapshot, the production peertls observer (real
 // mTLS), the join node's controller, and the join node's production peer
 // client (joinNode.client, with its lifecycle-aware providers).
-func newProductionSelector(t *testing.T, joinNode *lifecycleTestNode, seedAddr, seedPod string) *lifecycle.BootstrapSourceSelector {
+func newProductionSelector(t *testing.T, joinNode *lifecycleTestNode, seedAddr string) *lifecycle.BootstrapSourceSelector {
 	t.Helper()
 	cfg := lifecycle.SelectorConfig{
 		IdentitySuffix:    intSuffix,
@@ -74,7 +74,7 @@ func newProductionSelector(t *testing.T, joinNode *lifecycleTestNode, seedAddr, 
 	observer := peertls.NewBootstrapSourceObserver(joinNode.client)
 	sel, err := lifecycle.NewBootstrapSourceSelector(
 		cfg,
-		discoverySnapshotFor(seedAddr, seedPod),
+		discoverySnapshotFor(seedAddr, "gossipgrid-0"),
 		observer,
 		joinNode.ctrl,
 		joinNode.podID,
@@ -146,7 +146,7 @@ func TestBootstrapSweep_RealTLS_BoundedResumable(t *testing.T) {
 	}
 
 	// Step 2: Invoke the production BootstrapSourceSelector.
-	selector := newProductionSelector(t, joinNode, seedNode.peerAddr, "gossipgrid-0")
+	selector := newProductionSelector(t, joinNode, seedNode.peerAddr)
 	selResult := selector.Select(ctx)
 
 	// Step 3: Assert a successful, authenticated selection.
@@ -507,7 +507,7 @@ func TestBootstrapSweep_RealTLS_FailureAndResume(t *testing.T) {
 
 	// Select a source via the production selector (pre-join), then
 	// AuthorizeJoin.
-	selector := newProductionSelector(t, joinNode, seedNode.peerAddr, "gossipgrid-0")
+	selector := newProductionSelector(t, joinNode, seedNode.peerAddr)
 	selResult := selector.Select(ctx)
 	if selResult.Outcome != lifecycle.OutcomeSelected {
 		t.Fatalf("selector: expected OutcomeSelected; got %s (rejections=%v)", selResult.Outcome, selResult.Rejections)

@@ -127,6 +127,94 @@ func NewDiscoverySnapshotFunc(mgr *discovery.Manager) DiscoverySnapshotFunc {
 	}
 }
 
+// SelectionOptions is a narrow, optional set of preferences that a caller
+// (the Stage 3C.2 reconstruction coordinator) may supply to BootstrapSourceSelector
+// to perform a specific kind of selection:
+//
+//   - SameSourceReobservation: when true, the selector observes ONLY the
+//     candidate identified by ExactCandidate (a same-source re-observation
+//     before retrying a failed transfer). If the exact candidate is not
+//     present in the current membership, the selection returns
+//     OutcomeMembershipChanged (the candidate disappeared; the caller may
+//     fall back to a broader selection).
+//   - TraversalPosition: when non-nil, the selector continues its candidate
+//     traversal from the position AFTER this candidate (a bounded traversal
+//     position, not a full candidate history). This is the "continue beyond
+//     the previously attempted candidate" capability for the coordinator's
+//     failover decision. The position is a compact value (the last actually
+//     attempted candidate's identity/address pair); it is NOT a full
+//     candidate history.
+//   - ExcludeCandidate: when non-nil, the selector excludes the given
+//     candidate from its candidate list (a narrowly bounded exclusion of
+//     the currently exhausted candidate). The exclusion is applied AFTER
+//     the candidate list is built and sorted; it does not bypass any
+//     membership, identity, or eligibility check.
+//
+// The options are additive: they do NOT bypass any of the selector's
+// established checks (expected membership, local identity exclusion,
+// certificate identity derivation, fresh discovery requirements,
+// authenticated eligibility, original target validation, candidate
+// observation limits, final membership revalidation).
+//
+// The zero value (all fields nil/false) is equivalent to no options: the
+// selector behaves exactly as before (Select's existing contract).
+type SelectionOptions struct {
+	// SameSourceReobservation is true when the caller wants a same-source
+	// re-observation (only ExactCandidate is observed).
+	SameSourceReobservation bool
+
+	// ExactCandidate is the exact candidate to re-observe (set when
+	// SameSourceReobservation is true).
+	ExactCandidate *Candidate
+
+	// TraversalPosition is the compact traversal position (the last actually
+	// attempted candidate's identity/address pair). When set, the selector
+	// continues its traversal from the position AFTER this candidate.
+	TraversalPosition *TraversalPosition
+
+	// ExcludeCandidate is the narrowly bounded exclusion of the currently
+	// exhausted candidate (set when the caller wants to skip the exhausted
+	// candidate without a full candidate history).
+	ExcludeCandidate *Candidate
+}
+
+// TraversalPosition is a compact, deterministic traversal position in the
+// selector's canonical candidate ordering. It carries the canonical
+// identity/address pair of the last actually attempted candidate (the
+// position from which the next selection continues).
+//
+// The position is a value type (compact; no unbounded candidate history).
+// It is the minimal information the selector needs to continue a bounded
+// traversal without re-observing candidates that were already attempted.
+//
+// The canonical ordering is: by canonical replica identity (PodIdentity,
+// lexicographic), then by normalized dial address. The position's
+// PodIdentity and DialAddr are compared against the sorted candidate list
+// to find the continuation point.
+type TraversalPosition struct {
+	// PodIdentity is the canonical pod identity of the last attempted
+	// candidate.
+	PodIdentity string
+	// DialAddr is the normalized dial address of the last attempted
+	// candidate.
+	DialAddr string
+}
+
+// isBefore returns true when the candidate is strictly before the position
+// in the canonical ordering (by PodIdentity, then DialAddr).
+func (pos TraversalPosition) isBefore(cand Candidate) bool {
+	if cand.PodIdentity != pos.PodIdentity {
+		return cand.PodIdentity < pos.PodIdentity
+	}
+	return cand.DialAddr < pos.DialAddr
+}
+
+// isAt returns true when the candidate is at the position (the same
+// identity/address pair).
+func (pos TraversalPosition) isAt(cand Candidate) bool {
+	return cand.PodIdentity == pos.PodIdentity && cand.DialAddr == pos.DialAddr
+}
+
 // Candidate is a normalized, validated bootstrap-source candidate derived
 // from a single discovery snapshot. It carries the canonical replica
 // identity, the network dial address, and the expected authenticated
@@ -327,6 +415,23 @@ type SelectionResult struct {
 	// candidate (up to MaxCandidates entries). This is for diagnostics only;
 	// it does not affect the outcome.
 	Rejections []CandidateRejection
+
+	// LastAttempted identifies the last candidate for which an observation
+	// was actually attempted (set only when at least one observation was
+	// attempted). It carries the candidate's canonical identity/address pair,
+	// recorded immediately before the observation begins. It is preserved in
+	// successful, unsuccessful, cancelled, and budget-exhausted results.
+	//
+	// When OutcomeBudgetExhausted and LastAttempted is set, the traversal was
+	// incomplete: additional usable candidates remain (the exhaustion can
+	// result from either the MaxCandidates candidate-attempt limit or the
+	// selector-owned total deadline expiring during an observation). When
+	// OutcomeNoEligibleSource and LastAttempted is set, the traversal was
+	// completed: every usable candidate was attempted and rejected. A nil
+	// LastAttempted indicates no observation was attempted (e.g. a discovery
+	// or authorization outcome that precedes candidate observation, or a
+	// cancellation that linearized before any observation began).
+	LastAttempted *TraversalPosition
 }
 
 // BootstrapSourceSelector performs deterministic, bounded bootstrap-source
@@ -446,7 +551,34 @@ func NewBootstrapSourceSelector(
 //   - Candidate-attempt limit reached while additional usable candidates
 //     remain: OutcomeBudgetExhausted.
 //   - All usable candidates attempted and rejected: OutcomeNoEligibleSource.
+//
+// Select is equivalent to SelectWithOptions(ctx, nil): the zero-value options
+// (no same-source re-observation, no traversal position, no exclusion)
+// produce exactly the existing Select behavior.
 func (s *BootstrapSourceSelector) Select(ctx context.Context) SelectionResult {
+	return s.SelectWithOptions(ctx, nil)
+}
+
+// SelectWithOptions performs a single, bounded, deterministic bootstrap-source
+// selection attempt with the given SelectionOptions. The options are additive:
+// they do NOT bypass any of the selector's established checks (expected
+// membership, local identity exclusion, certificate identity derivation,
+// fresh discovery requirements, authenticated eligibility, original target
+// validation, candidate observation limits, final membership revalidation).
+//
+// The options:
+//   - SameSourceReobservation + ExactCandidate: observe ONLY the exact
+//     candidate (a same-source re-observation before retrying a failed
+//     transfer). If the exact candidate is not present in the current
+//     membership, the selection returns OutcomeMembershipChanged.
+//   - TraversalPosition: continue the candidate traversal from the position
+//     AFTER the given candidate (a bounded traversal position for the
+//     coordinator's failover decision).
+//   - ExcludeCandidate: exclude the given candidate from the candidate list
+//     (a narrowly bounded exclusion of the currently exhausted candidate).
+//
+// The deadline and cancellation semantics are identical to Select.
+func (s *BootstrapSourceSelector) SelectWithOptions(ctx context.Context, opts *SelectionOptions) SelectionResult {
 	// Preserve the original caller context separately from the derived
 	// selection context. The caller context is the sole authority for the
 	// OutcomeCancelled outcome; the selector-owned context (derived from the
@@ -456,11 +588,14 @@ func (s *BootstrapSourceSelector) Select(ctx context.Context) SelectionResult {
 	selectCtx, cancel := context.WithTimeout(callerCtx, s.cfg.SelectionBudget)
 	defer cancel()
 
-	// The pinned target (zero until established) and the bounded rejection
-	// record (nil until the first rejection) are declared up front so the
-	// terminal helper below can carry them into every outcome.
+	// The pinned target (zero until established), the bounded rejection
+	// record (nil until the first rejection), and the last-attempted
+	// traversal position (nil until the first observation is attempted)
+	// are declared up front so the terminal helper and the explicit
+	// returns can carry them into every outcome.
 	var target RequestContext
 	var rejections []CandidateRejection
+	var lastAttempted *TraversalPosition
 
 	// terminal returns the appropriate terminal outcome for the current
 	// context state, or nil when the selection may continue. The caller
@@ -470,10 +605,10 @@ func (s *BootstrapSourceSelector) Select(ctx context.Context) SelectionResult {
 	// cancellation is not conflated with an exhausted execution budget.
 	terminal := func() *SelectionResult {
 		if err := callerCtx.Err(); err != nil {
-			return &SelectionResult{Outcome: OutcomeCancelled, Target: target, Rejections: rejections}
+			return &SelectionResult{Outcome: OutcomeCancelled, Target: target, Rejections: rejections, LastAttempted: lastAttempted}
 		}
 		if selectCtx.Err() != nil {
-			return &SelectionResult{Outcome: OutcomeBudgetExhausted, Target: target, Rejections: rejections}
+			return &SelectionResult{Outcome: OutcomeBudgetExhausted, Target: target, Rejections: rejections, LastAttempted: lastAttempted}
 		}
 		return nil
 	}
@@ -516,6 +651,79 @@ func (s *BootstrapSourceSelector) Select(ctx context.Context) SelectionResult {
 
 	// 5. Build the candidate list.
 	candidates := s.buildCandidates(&snap)
+
+	// Apply the selection options (additive; they do not bypass any of the
+	// selector's established checks).
+	if opts != nil {
+		// SameSourceReobservation: observe ONLY the exact candidate. If the
+		// exact candidate is not present in the current membership, the
+		// selection returns OutcomeMembershipChanged (the candidate
+		// disappeared; the caller may fall back to a broader selection).
+		if opts.SameSourceReobservation && opts.ExactCandidate != nil {
+			exact := *opts.ExactCandidate
+			var matched *Candidate
+			for i, c := range candidates {
+				if c.PodIdentity == exact.PodIdentity && c.DialAddr == exact.DialAddr {
+					matched = &candidates[i]
+					break
+				}
+			}
+			if matched == nil {
+				// The exact candidate is not present in the current
+				// membership: a membership change.
+				if term := terminal(); term != nil {
+					return *term
+				}
+				return SelectionResult{
+					Outcome:    OutcomeMembershipChanged,
+					Target:     target,
+					Rejections: []CandidateRejection{{Candidate: exact, Reason: "exact candidate not present in current membership"}},
+				}
+			}
+			// Only observe the trusted discovery-derived candidate (NOT the
+			// caller-provided exact candidate, whose ExpectedIdentity may be
+			// incorrect). The trusted candidate's ExpectedIdentity is derived
+			// from the discovery snapshot and the selector's identity suffix,
+			// so the authenticated observation's peer identity is validated
+			// against the certificate identity actually presented by the peer,
+			// not against a possibly-stale or incorrect caller-supplied value.
+			candidates = []Candidate{*matched}
+		} else {
+			// TraversalPosition: continue the candidate traversal from the
+			// position AFTER the given candidate. The position is a compact
+			// value (the last actually attempted candidate's identity/address
+			// pair); it is NOT a full candidate history.
+			if opts.TraversalPosition != nil {
+				pos := *opts.TraversalPosition
+				var filtered []Candidate
+				for _, c := range candidates {
+					// Skip candidates at or before the position (the
+					// position is the last actually attempted candidate;
+					// we continue AFTER it).
+					if pos.isAt(c) || pos.isBefore(c) {
+						continue
+					}
+					filtered = append(filtered, c)
+				}
+				candidates = filtered
+			}
+			// ExcludeCandidate: exclude the given candidate from the
+			// candidate list (a narrowly bounded exclusion of the currently
+			// exhausted candidate).
+			if opts.ExcludeCandidate != nil {
+				excl := *opts.ExcludeCandidate
+				var filtered []Candidate
+				for _, c := range candidates {
+					if c.PodIdentity == excl.PodIdentity && c.DialAddr == excl.DialAddr {
+						continue
+					}
+					filtered = append(filtered, c)
+				}
+				candidates = filtered
+			}
+		}
+	}
+
 	if len(candidates) == 0 {
 		if term := terminal(); term != nil {
 			return *term
@@ -543,6 +751,15 @@ func (s *BootstrapSourceSelector) Select(ctx context.Context) SelectionResult {
 		if term := terminal(); term != nil {
 			return *term
 		}
+
+		// Record the traversal position immediately BEFORE the observation
+		// begins. This position is preserved in the result for all outcomes
+		// where this observation was attempted (success, failure,
+		// cancellation, budget exhaustion). Candidates that were never
+		// observed (e.g. skipped by a terminal check) do not advance the
+		// position.
+		pos := TraversalPosition{PodIdentity: cand.PodIdentity, DialAddr: cand.DialAddr}
+		lastAttempted = &pos
 
 		// Per-candidate observation (the observation budget is applied
 		// inside observeCandidate, derived from the selector context).
@@ -600,9 +817,10 @@ func (s *BootstrapSourceSelector) Select(ctx context.Context) SelectionResult {
 			// The authorization changed or became unavailable: a terminal
 			// outcome (the original pinned authority no longer holds).
 			return SelectionResult{
-				Outcome:    OutcomeAuthorizationChanged,
-				Target:     target,
-				Rejections: rejections,
+				Outcome:       OutcomeAuthorizationChanged,
+				Target:        target,
+				Rejections:    rejections,
+				LastAttempted: lastAttempted,
 			}
 		case errors.Is(reErr, errMembershipChanged):
 			// Membership changed (the candidate was removed or invalidated
@@ -610,9 +828,10 @@ func (s *BootstrapSourceSelector) Select(ctx context.Context) SelectionResult {
 			// terminal outcome (the membership changed; the candidate can
 			// no longer be confirmed as present).
 			return SelectionResult{
-				Outcome:    OutcomeMembershipChanged,
-				Target:     target,
-				Rejections: rejections,
+				Outcome:       OutcomeMembershipChanged,
+				Target:        target,
+				Rejections:    rejections,
+				LastAttempted: lastAttempted,
 			}
 		case errors.Is(reErr, errBindingReadFailed):
 			// A binding-read error during final revalidation: a local
@@ -624,9 +843,10 @@ func (s *BootstrapSourceSelector) Select(ctx context.Context) SelectionResult {
 				Reason:    reErr.Error(),
 			})
 			return SelectionResult{
-				Outcome:    OutcomeAuthorizationUnavailable,
-				Target:     target,
-				Rejections: rejections,
+				Outcome:       OutcomeAuthorizationUnavailable,
+				Target:        target,
+				Rejections:    rejections,
+				LastAttempted: lastAttempted,
 			}
 		default:
 			// An unexpected error: reject this candidate and continue when
@@ -659,11 +879,12 @@ func (s *BootstrapSourceSelector) Select(ctx context.Context) SelectionResult {
 		obsCopy := obs
 		candCopy := cand
 		return SelectionResult{
-			Outcome:     OutcomeSelected,
-			Candidate:   &candCopy,
-			Observation: &obsCopy,
-			Target:      target,
-			Rejections:  rejections,
+			Outcome:       OutcomeSelected,
+			Candidate:     &candCopy,
+			Observation:   &obsCopy,
+			Target:        target,
+			Rejections:    rejections,
+			LastAttempted: lastAttempted,
 		}
 	}
 
@@ -675,18 +896,23 @@ func (s *BootstrapSourceSelector) Select(ctx context.Context) SelectionResult {
 	if len(candidates) < totalCandidates {
 		// The candidate-attempt limit was reached while additional usable
 		// candidates remain: the execution budget (the attempt limit) is
-		// exhausted, not the candidate set.
+		// exhausted, not the candidate set. The traversal is incomplete
+		// (LastAttempted is set, indicating the last attempted candidate).
 		return SelectionResult{
-			Outcome:    OutcomeBudgetExhausted,
-			Target:     target,
-			Rejections: rejections,
+			Outcome:       OutcomeBudgetExhausted,
+			Target:        target,
+			Rejections:    rejections,
+			LastAttempted: lastAttempted,
 		}
 	}
-	// Every usable candidate was genuinely attempted and rejected.
+	// Every usable candidate was genuinely attempted and rejected. The
+	// traversal is complete (LastAttempted identifies the last attempted
+	// candidate; no additional usable candidates remain).
 	return SelectionResult{
-		Outcome:    OutcomeNoEligibleSource,
-		Target:     target,
-		Rejections: rejections,
+		Outcome:       OutcomeNoEligibleSource,
+		Target:        target,
+		Rejections:    rejections,
+		LastAttempted: lastAttempted,
 	}
 }
 

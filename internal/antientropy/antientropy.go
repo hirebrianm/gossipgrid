@@ -762,9 +762,14 @@ func (e *Engine) commitUnderGuardedCallback(expected lifecycle.RequestContext, g
 		return nil
 	}
 	if invoked.Load() {
-		// The callback was invoked and returned an error: an ordinary page
-		// failure. Preserve the error through normal wrapping (no sentinel).
-		return fmt.Errorf("commit under guarded callback: %w", err)
+		// The callback was invoked and returned an error: a local store
+		// operation failure. Wrap the error with the local-store sentinel
+		// so the classifier can distinguish it from a remote transport
+		// failure (a context deadline or cancellation that reached a remote
+		// operation is NOT a local store failure). The original store
+		// error is preserved through the wrapping chain (recoverable with
+		// errors.Is and errors.As).
+		return fmt.Errorf("%w: %w", errBootstrapLocalStore, err)
 	}
 	// The guard rejected the commit BEFORE the callback was executed: a typed
 	// authorization failure. Wrap the guard's error with the
@@ -1205,9 +1210,18 @@ func (e *Engine) processBootstrapPage(ctx context.Context, p *sweepAuthorization
 	// FindMissingIDs is a local DB operation (no network); the page-level
 	// parent context bounds it (the caller's ctx may independently cancel
 	// the whole page).
+	//
+	// The error is wrapped with the typed errBootstrapLocalStore sentinel
+	// so the failure-origin classifier distinguishes a LOCAL store failure
+	// from a remote transport failure (Milestone 5B, Stage 3C.2, section 5).
+	// Without this, a local SQLite context.DeadlineExceeded or
+	// context.Canceled would be classified as a retryable remote transport
+	// failure, driving an incorrect same-source retry or alternative-source
+	// selection. The original underlying store error is preserved through
+	// the wrapping chain (recoverable with errors.Is and errors.As).
 	missing, err := e.localStore.FindMissingIDs(ctx, page.IDs)
 	if err != nil {
-		res.Error = fmt.Errorf("diffing bootstrap inventory against local store: %w", err)
+		res.Error = fmt.Errorf("%w: diffing bootstrap inventory against local store: %w", errBootstrapLocalStore, err)
 		return res
 	}
 	res.Missing = append(res.Missing, missing...)
@@ -1367,9 +1381,13 @@ func (e *Engine) processBootstrapPage(ctx context.Context, p *sweepAuthorization
 		if len(insertRes.Conflict) > 0 {
 			// An immutable content conflict: the batch is rolled back (no
 			// records in this batch persisted) and the page is failed
-			// (unresolved conflict). The local row is preserved.
+			// (unresolved conflict). The local row is preserved. The
+			// conflict is carried through the BootstrapPageResult.Conflict
+			// field (a typed signal) and the original store
+			// ErrDuplicateIDConflict is preserved through the wrapping
+			// chain so the classifier can recover the typed signal.
 			res.Conflict = append(res.Conflict, insertRes.Conflict...)
-			res.Error = fmt.Errorf("unresolved conflict on bootstrap batch (local row preserved): %v", insertRes.Conflict)
+			res.Error = fmt.Errorf("%w: unresolved conflict on bootstrap batch (local row preserved): %v", errBootstrapImmutableConflict, insertRes.Conflict)
 			return res
 		}
 	}
@@ -1445,6 +1463,30 @@ func (e *Engine) admissionOK(ctx context.Context) error {
 var (
 	errBootstrapAuthUnavailable = errors.New("lifecycle bootstrap admission: requester is not authorized to fetch (not SYNCING, unbound, stale, invalid, stopped, or epoch/cluster mismatch)")
 	errBootstrapAuthChanged     = errors.New("lifecycle bootstrap admission: epoch changed at the boundary")
+	// errBootstrapLocalStore is the typed sentinel for a local SQLite or
+	// local store operation failure (I/O, connection, transaction). It is
+	// supplied by the engine's commitUnderGuardedCallback adapter when the
+	// callback (the guarded transaction) IS invoked and returns an error.
+	// The original store error is preserved through wrapping so the caller
+	// can inspect it with errors.Is and errors.As. A local store failure
+	// is NOT a remote transport failure; the coordinator must not fail
+	// over to a different remote source as a remedy.
+	errBootstrapLocalStore = errors.New("bootstrap: local store operation failed")
+	// errBootstrapImmutableConflict is the typed sentinel for an
+	// immutable-content conflict (a duplicate ID with different content).
+	// It is supplied by the engine when the guarded transaction reports a
+	// non-empty Conflict slice (the batch was rolled back and the local row
+	// is preserved). The original store.ErrDuplicateIDConflict is preserved
+	// through wrapping so the classifier can recover the typed signal.
+	errBootstrapImmutableConflict = errors.New("bootstrap: immutable-content conflict")
+	// errBootstrapInvalidInput is the typed sentinel for an invalid internal
+	// input (a malformed timestamp, a nil page response, or a page
+	// consistency violation detected by the sweep). It is supplied by the
+	// engine when the guarded transaction reports an invalid-input store
+	// sentinel (e.g. ErrInvalidID, ErrNilMessage, ErrMissingTimestamp) or
+	// when the engine detects a nil page response. The coordinator must
+	// stop safely (no retry of invalid configuration).
+	errBootstrapInvalidInput = errors.New("bootstrap: invalid internal input")
 )
 
 // authErrorClass is a narrow, typed classification of a bootstrap
@@ -1488,10 +1530,44 @@ const (
 // callback was invoked. When the guard rejects BEFORE the callback runs, the
 // adapter wraps the guard's error with errBootstrapAuthUnavailable (a typed
 // authorization failure). When the callback IS invoked and returns an error
-// (an ordinary store or SQLite failure), the adapter preserves the error
-// through normal wrapping WITHOUT a sentinel (classified as authErrNone, i.e.
-// an ordinary page failure). This is the actual production path: the sweep
-// does NOT rely on a fake guard returning a pre-injected sentinel.
+// (an ordinary store or SQLite failure), the adapter wraps the error with
+// errBootstrapLocalStore (a typed local-store failure sentinel) while
+// preserving the original error through normal wrapping so the caller can
+// inspect it with errors.Is and errors.As. This is the actual production
+// path: the sweep and coordinator do NOT rely on a fake guard returning a
+// pre-injected sentinel.
+//
+// The typed failure-origin sentinels (Milestone 5B, Stage 3C.2, section 5)
+// distinguish the conditions the coordinator must treat differently without
+// parsing error strings. They are introduced at the actual shared
+// processBootstrapPage boundaries and the commit-guard callback adapter:
+//
+//   - errBootstrapLocalStore: a local SQLite or local store operation failed
+//     (I/O, connection, transaction). The original store error is preserved
+//     through wrapping. A local store failure is NOT a remote transport
+//     failure; the coordinator must not fail over to a different remote
+//     source as a remedy.
+//
+//   - errBootstrapImmutableConflict: an immutable-content conflict (a
+//     duplicate ID with different content). The local row is preserved and
+//     the batch was rolled back. The conflict is carried through the
+//     BootstrapPageResult.Conflict field (a typed signal) and, when the
+//     engine constructs the page result's error, the original store
+//     ErrDuplicateIDConflict is preserved through wrapping so the
+//     classifier can recover the typed signal.
+//
+//   - errBootstrapInvalidInput: an invalid internal input (a malformed
+//     timestamp, a nil page response, or a page consistency violation
+//     detected by the sweep). The coordinator must stop safely (no retry
+//     of invalid configuration).
+//
+// The remote transport, HTTP response, and protocol/integrity failure
+// boundaries are supplied by the peertls client's typed errors
+// (peertls.PeerHTTPStatusError, peertls.PeerBlockedError,
+// peertls.PeerAckError) which are preserved through the normal wrapping
+// chain; the classifier recognizes them via errors.As without any engine
+// re-wrapping (the engine wraps them with a plain context message, not a
+// typed sentinel, so the original peertls error remains inspectable).
 func classifyAuthError(err error) authErrorClass {
 	if err == nil {
 		return authErrNone

@@ -12,12 +12,13 @@ finalization), and 2 (bootstrap replication admission,
 authenticated source eligibility — committed `e4d09f6`), 3B (deterministic bootstrap-source discovery and
 selection — committed `ab0ba37`), and 3C.1 (bounded, caller-driven bootstrap sweep and progress
 accounting: the `BootstrapSweep` that composes multiple Stage 2 `FetchBootstrapBaseline` page transfers into a
-bounded, resumable inventory sweep pinned to a fixed source and authoritative target — uncommitted pending
-operator review) are implemented and locally tested (not yet cluster-verified); Stages 3C.2 (retry
-coordination), 3C.3 (initial catch-up), 3D (synchronization-completion `READY` promotion), and 3E
-(end-to-end Kubernetes reconstruction verification) are designed but not implemented.
+bounded, resumable inventory sweep pinned to a fixed source and authoritative target — committed `3b40409`,
+CI-validated), and Stage 3C.2 (bounded retry coordination, exponential backoff, and authenticated
+source failover via `ReconstructionCoordinator` — uncommitted pending operator review) are implemented and
+locally tested (not yet cluster-verified); Stages 3C.3 (initial catch-up), 3D (synchronization-completion
+`READY` promotion), and 3E (end-to-end Kubernetes reconstruction verification) are designed but not implemented.
 Milestone 5C (operator recovery/reset authorization, catastrophic data-loss handling) is **designed but not
-implemented**. The recovery protocol described below is the **target design** that 5B Stages 3C.2-3E and 5C
+implemented**. The recovery protocol described below is the **target design** that 5B Stages 3C.3-3E and 5C
 will implement.
 
 ## Why this matters
@@ -29,9 +30,10 @@ Recovery of *availability* is not recovery of *lost data*.
 Milestone 5A (implemented 2026-11-21) adds the lifecycle state machine, durable epoch binding, epoch fencing, and
 fail-closed admission that underpin the recovery model described below. The Kubernetes metadata provider (5B
 Stage 0) is implemented and inactive; the bootstrap replication admission (5B Stage 2), authorized joining and
-durable binding provenance (5B Stage 3A), deterministic bootstrap-source discovery and selection (5B Stage 3B), and
-bounded, caller-driven bootstrap sweep and progress accounting (5B Stage 3C.1) are implemented and locally tested;
-retry coordination and initial catch-up (5B Stages 3C.2–3C.3), `READY` promotion (5B Stage 3D), end-to-end
+durable binding provenance (5B Stage 3A), deterministic bootstrap-source discovery and selection (5B Stage 3B),
+bounded, caller-driven bootstrap sweep and progress accounting (5B Stage 3C.1), and bounded retry
+coordination, exponential backoff, and authenticated source failover (5B Stage 3C.2) are implemented and locally
+tested; initial catch-up (5B Stage 3C.3), `READY` promotion (5B Stage 3D), end-to-end
 Kubernetes reconstruction verification (5B Stage 3E), and operator recovery/reset (5C) are
 designed but not yet implemented. A replaced pod does **not** automatically bind its local metadata or
 reconstruct from a peer: with no durable binding, fresh initialized metadata only moves the replica to
@@ -81,9 +83,12 @@ behind each transition are:
   `BootstrapSourceSelector` (Stage 3B) picks an eligible, authenticated bootstrap
   source from the current discovery membership; selecting one does not move the
   replica between states. A source's absence alone does not cause a recovery
-  lockout — `SYNCING → DISCOVERING` is the retry path (Stage 3C.2, planned), and
-  `RECOVERY_REQUIRED` is reached only on a *confirmed* lockout, not on temporary
-  metadata unavailability.
+  lockout — `SYNCING → DISCOVERING` is a *planned* state transition (for the
+  automatic production retry orchestration in Stage 3C.3+; Stage 3C.2 is
+  caller-driven and does not transition the lifecycle state; the retry is
+  performed by the coordinator re-executing the sweep, not by a state change),
+  and `RECOVERY_REQUIRED` is reached only on a *confirmed* lockout, not on
+  temporary metadata unavailability.
 - **Genesis-seed restoration** (`DISCOVERING → READY`, Stage 1B) requires
   recognized genesis provenance, a matching durable binding, and complete
   authoritative finalization.
@@ -95,7 +100,12 @@ behind each transition are:
   lockout merely because cluster/epoch IDs match, and a new epoch alone cannot
   clear a conflicting durable binding.
 - **`SYNCING → READY`** (synchronization complete) is Stage 3D, planned — not
-  automatic; the retry orchestration (`SYNCING → DISCOVERING`) is Stage 3C.2, planned.
+  automatic; the `SYNCING → DISCOVERING` state transition (for the automatic
+  production retry orchestration) is Stage 3C.3+, planned. Stage 3C.2
+  (`ReconstructionCoordinator`) is caller-driven and does not transition the
+  lifecycle state; it performs retry by re-executing the sweep (same-source
+  retry with preserved cursor, or different-source replacement with empty
+  cursor) within the `SYNCING` state.
 - **`READY` and `DEGRADED` are readiness-eligible states**, but actual HTTP
   readiness (`/readyz`) also requires the applicable authorization and
   initial-sync gates; `RECOVERY_REQUIRED` returns 503.
@@ -224,9 +234,9 @@ reconstruction workflow: the three parts are independent examples.
   metadata and no durable binding, the replica enters `DISCOVERING` — no binding is created, no source is
   selected, no READY promotion. A matching authoritative observation can permit re-evaluation to
   `DISCOVERING`; an unchanged, revoked genesis-authorization observation does not. Authorized joining is
-  **Stage 3A (implemented)** and **Stage 3C.1 (implemented)**; the full reconstruction orchestration (retry
-  coordination, catch-up,
-  `READY` promotion) is **Stages 3C.2–3C.3 and 3D (planned)**.
+  **Stage 3A (implemented)**, **Stage 3C.1 (implemented)**, and **Stage 3C.2 (implemented)**; the full
+  reconstruction orchestration (catch-up,
+  `READY` promotion) is **Stages 3C.3 and 3D (planned)**.
 - **Independent Stage 2 example (implemented, explicit prerequisites).** This assumes a caller-supplied
   eligible source and all required authorization prerequisites: the requester is already durably bound and
   `SYNCING`, the source is `READY` or `DEGRADED`, and the cluster and epoch match. The two private bootstrap
@@ -343,15 +353,17 @@ testbed intentionally provides.
   admission fails closed. The provider is not yet cluster-verified.
 - No automatic genesis: a fresh replica with no binding cannot automatically initialize an empty epoch.
   *(5B Stages 1A and 1B already implement operator-controlled genesis authorization and finalization.
-  Stages 3C.2–3C.3 and 3D add reconstruction orchestration and controlled READY promotion; 5C adds operator recovery.)*
+  Stage 3C.2 (implemented) adds bounded retry coordination and authenticated source failover; Stages 3C.3
+  and 3D add initial catch-up and controlled READY promotion; 5C adds operator recovery.)*
 - No automatic epoch reset: a `RECOVERY_REQUIRED` replica cannot automatically return to `READY`; operator
   intervention is required. *(5C adds the explicit operator recovery procedure.)*
 - No snapshot transfer orchestration: the initial data baseline (the path from `SYNCING` to `READY`) is not yet
   implemented as a scheduled sweep; `SetReady` is provided for test purposes. The transport-and-commit mechanism
   (`FetchBootstrapBaseline`) is implemented, committed, and locally tested in 5B Stage 2; authorized joining
   (Stage 3A), deterministic bootstrap-source discovery and selection (Stage 3B), and the bounded, caller-driven
-  bootstrap sweep and progress accounting (Stage 3C.1) are also implemented and locally tested. *(Stages 3C.2-3C.3
-  and 3D add retry coordination, initial catch-up, and
+  bootstrap sweep and progress accounting (Stage 3C.1), and bounded retry coordination with source failover
+  (Stage 3C.2) are also implemented and locally tested. *(Stages 3C.3
+  and 3D add initial catch-up and
   synchronization-completion `READY` promotion.)*
 - 5A alone does **not** make GossipGrid safe for catastrophic cluster recovery. It provides the fencing and
   admission framework; the full recovery protocol requires the 5B metadata provider (wired into the running

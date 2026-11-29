@@ -27,13 +27,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -70,6 +73,192 @@ const maxMessageOriginBytes = 253
 // JSON punctuation) gives ~32768 bytes as the conservative per-record bound.
 // A batch of 8 such records is ~256 KiB, within the response limit.
 const maxSyncMessageWireBytes = 32768
+
+// PeerTransportError is returned by Client methods when a transient, remote
+// network-level failure occurs during an authenticated peer request. It
+// carries typed evidence that the failure originated from an established
+// remote transport operation (dial, DNS resolution, connection reset,
+// request-local timeout, or HTTP 5xx at the transport level). It is distinct
+// from PeerBlockedError (local authorization) and PeerAckError (protocol
+// defect on a successful response).
+//
+// The underlying error is preserved through wrapping (%w), so the original
+// cause is inspectable via errors.Is and errors.As. The error is NOT
+// constructed by parsing error strings; it is set at the actual transport
+// boundary when client.Do returns a recognized network-level error.
+//
+// A context cancellation or deadline alone, WITHOUT established
+// remote-operation origin, is NOT wrapped in PeerTransportError (it is
+// insufficient evidence of a retryable remote failure).
+type PeerTransportError struct {
+	identity string
+	reason   string
+	cause    error
+}
+
+func (e *PeerTransportError) Error() string {
+	return fmt.Sprintf("peer %s transport failure: %s: %v", e.identity, e.reason, e.cause)
+}
+
+// Unwrap returns the underlying network error.
+func (e *PeerTransportError) Unwrap() error { return e.cause }
+
+// NewPeerTransportError returns a PeerTransportError for the given peer
+// identity, reason, and underlying network error. It is exported so callers
+// and tests can construct the typed error without a real network exchange.
+func NewPeerTransportError(identity, reason string, cause error) *PeerTransportError {
+	return &PeerTransportError{identity: identity, reason: reason, cause: cause}
+}
+
+// isTransientNetworkError reports whether err is a recognized transient,
+// remote network-level error (dial, DNS, connection reset, or a request-local
+// read timeout at the remote I/O boundary). It does NOT match TLS
+// certificate verification errors, peer-identity authorization failures,
+// context cancellation without established remote-operation origin, or other
+// non-network errors.
+//
+// The check uses errors.Is with the standard library's typed error sentinels
+// (syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.ETIMEDOUT,
+// context.DeadlineExceeded) and, for a request-local read timeout, a
+// request-origin guard (a *url.Error or *net.OpError establishing that the
+// timeout was returned by an actual remote I/O operation, not a local
+// operation deadline). TLS certificate verification failures and
+// ErrPeerIdentityRejected are explicitly excluded before any network match:
+// they are nonretryable integrity/protocol failures (see
+// isTLSVerificationError), not transient network failures.
+func isTransientNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	// Explicitly exclude TLS certificate-verification and peer-identity
+	// failures before accepting any network match. A cert verification error
+	// (x509) or a GossipGrid identity authorization rejection
+	// (ErrPeerIdentityRejected) is NOT a transient network failure: it is a
+	// nonretryable integrity/protocol failure. If the error chain contains
+	// one, it must not be classified as transport (it is classified as
+	// protocol/integrity by the failure classifier).
+	if isTLSVerificationError(err) {
+		return false
+	}
+	// Connection refusal: the remote endpoint is not accepting connections.
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	// Connection reset: the remote peer closed the connection unexpectedly.
+	if errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	// Network timeout: the operation timed out at the network layer.
+	if errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	// A request-local timeout at the remote I/O boundary. A
+	// context.DeadlineExceeded is a request-local read timeout (and hence a
+	// retryable remote transport failure) only when it was returned by an
+	// actual remote I/O operation, which is established by a *url.Error or
+	// *net.OpError wrapper. A bare context.DeadlineExceeded WITHOUT such a
+	// wrapper is NOT a transient network error (it may be a local operation
+	// timeout, not a remote transport failure).
+	if errors.Is(err, context.DeadlineExceeded) {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return true
+		}
+		var opErr *net.OpError
+		return errors.As(err, &opErr)
+	}
+	// Not a recognized temporary network condition.
+	return false
+}
+
+// isTLSVerificationError reports whether the error chain contains a TLS
+// certificate-verification or peer-identity authorization failure. These are
+// NOT transient network failures: they are nonretryable integrity/protocol
+// failures that must be preserved and classified explicitly.
+//
+// The detection uses errors.As with VALUE-form targets (the standard
+// library's typed error types), because the common x509 verification errors
+// (UnknownAuthorityError, CertificateInvalidError, HostnameError) are returned
+// as values, not pointers. It also matches ErrPeerIdentityRejected (the
+// GossipGrid peer-identity authorization sentinel, a value-form errors.New
+// sentinel) so a wrong-certificate-identity failure is classified explicitly
+// rather than falling through to an unknown category.
+//
+// The exported IsTLSVerificationError wraps this detection for use by other
+// packages (the bootstrap failure classifier) so the typed hostname-error,
+// unknown-authority, and certificate-invalid detection is shared rather than
+// duplicated.
+func isTLSVerificationError(err error) bool {
+	return IsTLSVerificationError(err)
+}
+
+// IsTLSVerificationError reports whether err's chain contains a TLS
+// certificate-verification or peer-identity authorization failure. The
+// detection covers:
+//
+//   - x509.UnknownAuthorityError (a chain signed by an untrusted CA);
+//   - x509.CertificateInvalidError (a malformed or invalidly-issued
+//     certificate in the chain);
+//   - x509.HostnameError (the certificate is valid but its name does not
+//     match the requested identity — the standard library's hostname
+//     verification, which runs before any custom VerifyPeerCertificate
+//     check);
+//   - ErrPeerIdentityRejected (the GossipGrid peer-identity authorization
+//     sentinel: the certificate verified but does not carry the expected
+//     peer identity).
+//
+// A nil error is not a verification failure. The detection uses
+// errors.As with VALUE-form targets for the x509 types (the standard library
+// returns them as values, not pointers) and errors.Is for the
+// ErrPeerIdentityRejected sentinel.
+func IsTLSVerificationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuth) {
+		return true
+	}
+	var certInvalid x509.CertificateInvalidError
+	if errors.As(err, &certInvalid) {
+		return true
+	}
+	var hostnameErr x509.HostnameError
+	if errors.As(err, &hostnameErr) {
+		return true
+	}
+	return errors.Is(err, ErrPeerIdentityRejected)
+}
+
+// isRequestLocalReadTimeout reports whether err is the request-local
+// per-request timeout (context.DeadlineExceeded) returned directly by a
+// response-body read, without a *url.Error or *net.OpError wrapper.
+//
+// The standard library returns a request-local read timeout as a bare
+// context.DeadlineExceeded when the response body read (io.ReadAll over the
+// connection) exceeds the client's per-request timeout. Unlike a dial-level
+// deadline (which is wrapped in a *url.Error / *net.OpError establishing
+// remote origin), a bare context.DeadlineExceeded from a response-body read
+// still represents a remote I/O boundary: the request was accepted (headers
+// received) and the peer stalled sending the body. At this remote I/O
+// boundary it must be classified as a PeerTransportError (a transient remote
+// network failure), not fall through to an unknown category. The parent
+// operation context is not the cause here: the request-local deadline expired
+// first.
+func isRequestLocalReadTimeout(err error) bool {
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	// If the deadline is wrapped in a *url.Error or *net.OpError, it has
+	// already been classified as a transient network error by
+	// isTransientNetworkError; avoid double-classifying here.
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return false
+	}
+	var opErr *net.OpError
+	return !errors.As(err, &opErr)
+}
 
 // PeerHTTPStatusError is returned by Client.SendMessage (and GetStatus) when a
 // peer responds with a non-success HTTP status. The exact status code is
@@ -712,6 +901,20 @@ func (c *Client) doRequest(ctx context.Context, method, path, dialAddr, expected
 		// leaking idle TLS connections. The transport is discarded after
 		// this call, so any idle connections would otherwise be abandoned.
 		client.Transport.(*http.Transport).CloseIdleConnections()
+		// Establish typed remote-transport origin evidence at the actual
+		// bootstrap transport boundary. A recognized transient network-level
+		// failure (dial, DNS, connection reset, request-local timeout) is
+		// wrapped in PeerTransportError so the failure classifier can
+		// distinguish a retryable remote transport failure from a local
+		// operation timeout or a TLS certificate verification failure.
+		// A TLS certificate verification error (x509) or a context
+		// cancellation without established remote-operation origin is NOT
+		// wrapped (it is not evidence of a retryable remote failure).
+		if isTransientNetworkError(err) {
+			return nil, 0, nil, lifecycle.RequestContext{},
+				fmt.Errorf("requesting peer %s at %s: %w", expectedIdentity, dialAddr,
+					NewPeerTransportError(expectedIdentity, "network", err))
+		}
 		return nil, 0, nil, lifecycle.RequestContext{}, fmt.Errorf("requesting peer %s at %s: %w", expectedIdentity, dialAddr, err)
 	}
 	// The close error is ignored: after the response body is read (or the
@@ -731,6 +934,16 @@ func (c *Client) doRequest(ctx context.Context, method, path, dialAddr, expected
 	lr := io.LimitReader(resp.Body, responseLimit+1)
 	respBody, err := io.ReadAll(lr)
 	if err != nil {
+		// A recognized transient remote network I/O error while reading the
+		// response body (connection reset, network timeout) receives the same
+		// transport-origin classification as a request-level network error.
+		// Malformed JSON, oversized responses, and other protocol failures
+		// are NOT classified as transport errors.
+		if isTransientNetworkError(err) || isRequestLocalReadTimeout(err) {
+			return nil, resp.StatusCode, nil, reqCtx,
+				fmt.Errorf("reading peer response body from %s at %s: %w", expectedIdentity, dialAddr,
+					NewPeerTransportError(expectedIdentity, "network", err))
+		}
 		return nil, resp.StatusCode, nil, reqCtx, fmt.Errorf("reading peer response body: %w", err)
 	}
 	if int64(len(respBody)) > responseLimit {

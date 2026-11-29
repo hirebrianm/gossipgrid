@@ -21,9 +21,11 @@ password rotation, fault tolerance) are pending. The M5A lifecycle functionality
 1B (operator-authorized genesis finalization), and 2 (bootstrap replication admission) are implemented,
 committed, and locally tested (not yet cluster-verified); Stage 3A (authorized joining, durable binding
 provenance, authenticated source eligibility — committed `e4d09f6`), Stage 3B (deterministic
-bootstrap-source discovery and selection — committed `ab0ba37`), and Stage 3C.1 (bounded,
-caller-driven bootstrap sweep and progress accounting — uncommitted pending operator review) are implemented and
-locally tested (not yet cluster-verified); Stages 3C.2 (retry coordination), 3C.3 (initial catch-up), 3D
+bootstrap-source discovery and selection — committed `ab0ba37`), Stage 3C.1 (bounded,
+caller-driven bootstrap sweep and progress accounting — committed `3b40409`, CI-validated), and Stage 3C.2
+(bounded retry coordination, exponential backoff, and authenticated source failover via
+`ReconstructionCoordinator` — uncommitted pending operator review) are implemented and
+locally tested (not yet cluster-verified); Stages 3C.3 (initial catch-up), 3D
 (synchronization-completion `READY` promotion), and 3E (end-to-end Kubernetes reconstruction verification) are
 designed but not implemented. The operator recovery procedure (5C) is **designed but not implemented**.
 
@@ -233,7 +235,8 @@ integration tests (all run under the FIPS build and the race detector):
 - **No automatic genesis or reset.** 5A does not implement automatic cluster initialization, automatic epoch reset,
   or operator reset endpoints. A fresh replica with no binding cannot automatically become ready. A
   `RECOVERY_REQUIRED` replica cannot automatically return to `READY`. Operator-controlled one-time genesis is
-  implemented in 5B Stages 1A and 1B; automatic reconstruction orchestration is 5B Stages 3C.2–3C.3 and 3D.
+  implemented in 5B Stages 1A and 1B; bounded retry coordination and source failover is implemented in
+  5B Stage 3C.2; initial catch-up and automatic `READY` promotion orchestration remain 5B Stages 3C.3 and 3D.
 - **Commit authorization (lock-order guarantee).** The anti-entropy cursor commit
   (`Controller.CommitUnderAuthorization`) evaluates the complete authorization decision — ready state,
   not stopped, fresh valid metadata with `Initialized=true`, and a matching durable binding with no
