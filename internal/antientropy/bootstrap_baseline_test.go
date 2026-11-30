@@ -91,9 +91,41 @@ type bootstrapAuthSourceFake struct {
 	mu         sync.Mutex
 	authorized bool
 	ctx        lifecycle.RequestContext
+	// blockOn, when non-nil, blocks BootstrapAuthorizationSnapshot on the
+	// channel (simulating a long-running authorization snapshot operation,
+	// e.g. a controller lock). The test sets this to block the operation and
+	// closes the channel to release it.
+	blockOn chan struct{}
+	// blockOnCallN, when > 0, blocks BootstrapAuthorizationSnapshot only on
+	// the Nth call (1-indexed) on blockCh. The test pre-arms this before
+	// starting the orchestrator goroutine so a specific call (e.g. the
+	// post-guard revalidation) deterministically blocks while the earlier
+	// calls pass. reachedCh signals when the Nth call actually reaches the
+	// block (so the test can cancel the caller context while blocked).
+	blockOnCallN int
+	blockCh      chan struct{}
+	reachedCh    chan struct{}
+	callCount    int
 }
 
 func (s *bootstrapAuthSourceFake) BootstrapAuthorizationSnapshot() (lifecycle.RequestContext, bool, error) {
+	s.mu.Lock()
+	ch := s.blockOn
+	blockCh := s.blockCh
+	reachedCh := s.reachedCh
+	var shouldBlock bool
+	if s.blockOnCallN > 0 {
+		s.callCount++
+		shouldBlock = s.callCount == s.blockOnCallN
+	}
+	s.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+	if shouldBlock && blockCh != nil {
+		close(reachedCh)
+		<-blockCh
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.authorized {

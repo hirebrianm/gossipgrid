@@ -215,8 +215,8 @@ func TestReconstructionCoordinator_3Replica_PartialFailover(t *testing.T) {
 	// A deterministic created timestamp derived from a single test-start
 	// instant (so the fixture does not age out unexpectedly).
 	createdAt := time.Now()
-	authIDs := genSourceIDs(0, 200) // ordinals 1..200, ascending
-	authRecords := genSourceRecords(authIDs, "gossipgrid-0", "body", createdAt)
+	authIDs := genSourceIDs(200) // ordinals 1..200, ascending
+	authRecords := genSourceRecords(authIDs, createdAt)
 
 	// --- Distribution across the two source databases ---
 	// Source A (gossipgrid-0): even ordinal positions 2,4,6,...,128
@@ -886,12 +886,12 @@ func TestReconstructionCoordinator_3Replica_Failover(t *testing.T) {
 	}
 }
 
-// genSourceIDs returns n canonical UUIDv7 IDs (deterministic, ascending) for a
-// given base offset. The IDs are "019a0000-0000-7000-0000-<12-digit offset>".
-func genSourceIDs(offset, n int) []string {
+// genSourceIDs returns n canonical UUIDv7 IDs (deterministic, ascending):
+// "019a0000-0000-7000-0000-<12-digit ordinal>" for ordinals 1..n.
+func genSourceIDs(n int) []string {
 	ids := make([]string, 0, n)
 	for i := 0; i < n; i++ {
-		ids = append(ids, fmt.Sprintf("019a0000-0000-7000-0000-%012d", offset+i+1))
+		ids = append(ids, fmt.Sprintf("019a0000-0000-7000-0000-%012d", i+1))
 	}
 	return ids
 }
@@ -901,13 +901,13 @@ func genSourceIDs(offset, n int) []string {
 // records are genuinely identical (the same immutable fields) when inserted
 // into different source stores, enabling the overlapping-record
 // idempotency and recovery assertions.
-func genSourceRecords(ids []string, origin, bodyPrefix string, createdAt time.Time) []store.Message {
+func genSourceRecords(ids []string, createdAt time.Time) []store.Message {
 	recs := make([]store.Message, 0, len(ids))
 	for i, id := range ids {
 		recs = append(recs, store.Message{
 			ID:        id,
-			Body:      fmt.Sprintf("%s-%d", bodyPrefix, i),
-			Origin:    origin,
+			Body:      fmt.Sprintf("body-%d", i),
+			Origin:    "gossipgrid-0",
 			CreatedAt: createdAt,
 		})
 	}

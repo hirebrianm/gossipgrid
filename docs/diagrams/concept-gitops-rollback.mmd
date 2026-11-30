@@ -6,7 +6,7 @@ flowchart TB
   DATA -->|Surviving source| SURV(["Retained records survive"])
   DATA -->|Unknown| UNKNOWN("Investigate availability")
   DATA -->|"Confirmed loss (verified)"| LOST(["Complete authoritative loss"])
-  SURV -.->|Stages 3C.1–3C.2 implemented; 3C.3 + 3D planned| REBUILD("Reconstruction (Stages 3C.1–3C.2 implemented; 3C.3 + 3D planned)")
+  SURV -.->|Stages 3C.1–3C.3 implemented; 3D planned| REBUILD("Reconstruction (Stages 3C.1–3C.3 implemented; 3D planned)")
   UNKNOWN --> WAIT("No loss conclusion")
   LOST -.->|M5C, planned| RECOVERY("Operator recovery (M5C, planned)")
 
@@ -16,7 +16,7 @@ flowchart TB
   class SURV recover
   class UNKNOWN new
   class LOST lost
-  class REBUILD planned
+  class REBUILD recover
   class WAIT new
   class RECOVERY planned
   linkStyle default stroke-width:1.8px

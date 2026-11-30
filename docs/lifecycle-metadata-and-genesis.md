@@ -28,8 +28,9 @@ that composes multiple Stage 2 `FetchBootstrapBaseline` page transfers into a bo
 inventory sweep pinned to a fixed source and authoritative target, with 9 typed outcomes,
 in-memory cursor progression, and concurrent-execution busy-rejection), and Stage 3C.2 (bounded retry
 coordination, exponential backoff, and authenticated source failover via `ReconstructionCoordinator`)
-are implemented and locally tested; Stages 3C.3 (initial catch-up) and 3D
-(synchronization-completion `READY` promotion) are designed but not implemented.
+are implemented and locally tested; Stage 3C.3 (the caller-driven initial catch-up and completion
+evidence via `CatchUpOrchestrator`) is implemented, locally tested, and not yet cluster-verified;
+Stage 3D (synchronization-completion `READY` promotion) is designed but not implemented.
 
 This document supersedes the `Milestone 5B` and `Milestone 5C` sections of
 [architecture.md](architecture.md) where the two disagree. For a learning-oriented walkthrough of
@@ -1245,8 +1246,11 @@ through the migration).
 - Automatic source discovery or selection (Stage 3B, implemented).
 - Bounded bootstrap sweep and progress accounting (Stage 3C.1, implemented).
 - Bounded retry coordination, backoff, and authenticated source failover (`ReconstructionCoordinator`; Stage 3C.2, implemented).
-- Synchronization-completion `READY` promotion from `SYNCING` (Stage 3D).
-- Production orchestration worker.
+- The initial catch-up and completion evidence (`CatchUpOrchestrator`; Stage 3C.3, implemented,
+  locally tested, not yet cluster-verified).
+- Synchronization-completion `READY` promotion from `SYNCING` (Stage 3D, planned).
+- Production orchestration worker (automatic, background scheduling of the catch-up; the Stage
+  3C.3 catch-up is caller-driven and has no background worker).
 - M5C operator recovery.
 - K8s metadata-schema or RBAC changes.
 - Helm chart or CI changes.

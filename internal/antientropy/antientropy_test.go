@@ -81,16 +81,21 @@ func (f *fakePeerSource) setValid(valid bool) {
 
 // fakeInventoryClient implements InventoryClient.
 type fakeInventoryClient struct {
-	mu    sync.Mutex
-	inv   map[string][]string // peer key -> all IDs
-	err   error
-	calls int
+	mu        sync.Mutex
+	inv       map[string][]string // peer key -> all IDs
+	err       error
+	calls     int
+	callDelay time.Duration // optional per-call delay (for execution-budget tests)
 }
 
 func (f *fakeInventoryClient) FetchInventoryPage(ctx context.Context, dialAddr, expectedIdentity, after string, limit int) (*peertls.InventoryPageResponse, error) {
 	f.mu.Lock()
 	f.calls++
+	delay := f.callDelay
 	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
