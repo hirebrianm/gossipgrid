@@ -17,16 +17,16 @@ flowchart TB
   end
 
   P3("Self-promotion to READY: not authorized by Stage 2")
-  P4("Controlled READY promotion via Stage 3D orchestration (planned)")
+  P4("Controlled READY promotion via Stage 3D orchestration (implemented)")
 
   S --> MAY
   S --> MAYNOT
   S -. "not authorized by Stage 2" .-> P3
-  P3 -. "planned (Stage 3D)" .-> P4
+  P3 -. "3D implemented" .-> P4
 
   class S state
   class M1,M2 may
   class N1,N2,N3,N4,N5 maynot
   class P3 planned
-  class P4 planned
+  class P4 ready
   linkStyle default stroke-width:1.8px

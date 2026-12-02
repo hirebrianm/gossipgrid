@@ -227,6 +227,7 @@ func run() (retErr error) {
 	var peerMgr *peertls.Manager
 	var peerSrv *peertls.PeerServer
 	var lifeCtrl *lifecycle.Controller
+	var lifeRegistrar *lifecycle.ReconstructionSessionRegistrar // non-nil only when the controller is constructed via NewControllerWithPromotionSession
 	if cfg.PeerTLSEnabled {
 		peerCfg, perr := buildPeerTLSConfig(cfg)
 		if perr != nil {
@@ -312,8 +313,28 @@ func run() (retErr error) {
 				SeedIdentity: cfg.GenesisSeedIdentity,
 				Enabled:      true,
 			}
-			lifeCtrl = lifecycle.NewController(lcCfg, machine, metadataSource, st, logger)
-			// Defer the controller shutdown on every exit path.
+			// Milestone 5B Stage 3D: construct the controller via
+			// NewControllerWithPromotionSession so it carries the restricted
+			// ReconstructionSessionRegistrar. The registrar is retained
+			// privately by the reconstruction worker (and is never exposed
+			// through the controller, engine, web API, or diagnostic
+			// interfaces).
+			//
+			// The registrar is constructed for ALL replicas, including the
+			// designated seed. The seed's identity alone does not grant
+			// genesis privileges nor prevent ordinary reconstruction: a
+			// replacement seed (empty, unbound database in a finalized epoch)
+			// follows the actual AuthorizeJoin path, exactly like any other
+			// join-provenance replica. The original seed (genesis-provenance
+			// binding) is handled by the genesis-entry loop and the
+			// seed-restart reconciliation; AuthorizeJoin rejects
+			// genesis-provenance bindings, so the worker's join attempt
+			// fails closed for the original seed.
+			lifeCtrl, lifeRegistrar = lifecycle.NewControllerWithPromotionSession(lcCfg, machine, metadataSource, st, logger)
+			// Defer the controller shutdown on every exit path. The
+			// reconstruction worker is stopped BEFORE the controller (see the
+			// worker's deferred shutdown below), so the controller's stop is
+			// last in the shutdown ordering.
 			defer func() {
 				shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 				defer cancel()
@@ -798,6 +819,153 @@ func run() (retErr error) {
 			slog.Int("workers", cfg.AntiEntropyWorkers),
 			slog.Duration("request_timeout", cfg.AntiEntropyRequestTimeout),
 		)
+
+		// Milestone 5B Stage 3D: production reconstruction worker.
+		// The worker is created only when:
+		//   - lifecycle is enabled (lifeCtrl != nil);
+		//   - anti-entropy is enabled (aEngine != nil, the worker needs the
+		//     engine for bootstrap sweeps);
+		//   - peer mTLS is enabled (peerMgr != nil, the worker needs the
+		//     observer);
+		//   - the controller has a reconstruction-session registrar
+		//     (lifeRegistrar != nil, set when the controller is constructed
+		//     via NewControllerWithPromotionSession).
+		//
+		// The registrar is constructed for BOTH non-seed replicas AND the
+		// designated seed. The seed's identity alone does not grant genesis
+		// privileges nor prevent ordinary reconstruction: a replacement seed
+		// (empty, unbound database in a finalized epoch) follows the actual
+		// AuthorizeJoin, baseline, catch-up, and controlled READY promotion
+		// path, exactly like any other join-provenance replica. The
+		// original seed (genesis-provenance binding, or pending-genesis
+		// authorization) is handled by the genesis-entry loop and the
+		// seed-restart reconciliation; AuthorizeJoin rejects
+		// genesis-provenance bindings, so the worker's join attempt fails
+		// closed for the original seed.
+		//
+		// The worker is started after the anti-entropy engine is up (the
+		// engine's bootstrap dependencies are configured by wireBootstrapEngine
+		// above) and before the wait-for-signal loop. The worker is cancelled
+		// and joined during shutdown BEFORE the engine, controller, peer
+		// manager, and store are closed (the deferred shutdown ordering is
+		// LIFO: the worker's defer is added AFTER the engine's defer, so it
+		// runs BEFORE the engine's defer on return).
+		if lifeCtrl != nil && aEngine != nil && peerMgr != nil && lifeRegistrar != nil {
+			// Build the production bootstrap-source selector for the worker.
+			// The selector uses the discovery manager's snapshot, the
+			// production observer (peertls observer using the real mTLS peer
+			// client), and the controller (which supplies the authorization
+			// target). The identity suffix is the configured peer identity
+			// suffix (the same one used for certificate derivation).
+			selCfg := lifecycle.SelectorConfig{
+				IdentitySuffix:    cfg.PeerIdentitySuffix,
+				MaxCandidates:     4,
+				SelectionBudget:   30 * time.Second,
+				ObservationBudget: 10 * time.Second,
+			}
+			sel, selErr := lifecycle.NewBootstrapSourceSelector(
+				selCfg,
+				lifecycle.NewDiscoverySnapshotFunc(discMgr),
+				peertls.NewBootstrapSourceObserver(peerClient),
+				lifeCtrl,
+				cfg.NodeID,
+			)
+			if selErr != nil {
+				return fmt.Errorf("building reconstruction worker selector: %w", selErr)
+			}
+
+			// Build the worker configuration with conservative bounded
+			// production defaults. The coordinator configuration is derived
+			// from the existing anti-entropy configuration (the same sweep
+			// parameters the engine uses), with the additional coordination
+			// parameters (retry delays, backoff, execution budget).
+			coordCfg := antientropy.ReconstructionCoordinatorConfig{
+				MaxActions:                      5,
+				TotalExecutionBudget:            60 * time.Second,
+				MaxConsecutiveFailuresPerSource: 3,
+				InitialRetryDelay:               1 * time.Second,
+				MaxRetryDelay:                   30 * time.Second,
+				NoSourceBackoffDelay:            5 * time.Second,
+				MaxNoSourceBackoffDelay:         60 * time.Second,
+				ZeroProgressPacingDelay:         5 * time.Second,
+				SweepConfig: antientropy.BootstrapSweepConfig{
+					MaxPages:        cfg.AntiEntropyMaxPagesPerPeer,
+					PageSize:        cfg.AntiEntropyPageSize,
+					ExecutionBudget: 30 * time.Second,
+				},
+			}
+
+			wCfg := lifecycle.WorkerConfig{
+				MetadataPollInterval:    30 * time.Second,
+				NodeID:                  cfg.NodeID,
+				JoinBackoffDelay:        5 * time.Second,
+				MaxJoinBackoffDelay:     60 * time.Second,
+				NoSourceBackoffDelay:    5 * time.Second,
+				MaxNoSourceBackoffDelay: 60 * time.Second,
+				TotalExecutionBudget:    60 * time.Second,
+				Coordinator:             &coordinatorConfigAdapter{inner: coordCfg},
+				SessionID:               fmt.Sprintf("recon-%s", cfg.NodeID),
+				PacingDelay:             5 * time.Second,
+				MaxTraversalRounds:      8,
+			}
+			wDeps := lifecycle.WorkerDeps{
+				Controller:          lifeCtrl,
+				Registrar:           lifeRegistrar,
+				Selector:            sel,
+				Observer:            peertls.NewBootstrapSourceObserver(peerClient),
+				Logger:              logger,
+				Clock:               time.Now,
+				DiscoverySnapshotFn: lifecycle.NewDiscoverySnapshotFunc(discMgr),
+				OrchestratorFactory: NewReconstructionOrchestratorFactory(aEngine),
+			}
+			reconWorker, wErr := lifecycle.NewReconstructionWorker(wCfg, wDeps)
+			if wErr != nil {
+				return fmt.Errorf("creating reconstruction worker: %w", wErr)
+			}
+			// Defer the worker shutdown on every exit path. The worker's
+			// deferred shutdown runs BEFORE the engine's deferred shutdown
+			// (LIFO ordering), so the worker is cancelled and joined before
+			// the engine, controller, peer manager, and store are closed.
+			//
+			// The shutdown is bounded by cfg.ShutdownTimeout (bounded
+			// graceful-wait reporting is preserved). If the worker does not
+			// exit within the bound, Stop reports the timeout (it is not
+			// mistaken for successful termination); the timeout is preserved
+			// in the application shutdown result (retErr) so the caller sees
+			// that the worker did not actually terminate. A timeout does not
+			// silently permit the dependency teardown to proceed as if the
+			// worker had exited: the deferred function is ordered before the
+			// engine/controller/peer/store teardowns (LIFO), so the worker's
+			// stop (and its bounded wait) always precedes those teardowns.
+			defer func() {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+				defer cancel()
+				if err := reconWorker.Stop(shutdownCtx); err != nil {
+					// A shutdown timeout (or other Stop failure) is reported
+					// and preserved in the application shutdown result. Do
+					// not treat it as a successful termination.
+					logger.Warn("reconstruction worker shutdown did not complete within the bounded wait",
+						slog.Any("error", err))
+					retErr = errors.Join(retErr, err)
+					// After reporting and preserving the timeout, wait for
+					// ACTUAL worker termination before returning from this
+					// deferred function. This deferred shutdown runs BEFORE
+					// the engine, controller, peer manager, and store
+					// teardowns (LIFO ordering); waiting here guarantees none
+					// of those dependency teardowns occur while the worker
+					// remains active. (A Stop that returned nil has already
+					// observed termination, so the wait below is a no-op.)
+					<-reconWorker.Done()
+					logger.Warn("reconstruction worker terminated after shutdown timeout; dependency teardown proceeding",
+						slog.String("node", cfg.NodeID))
+				}
+			}()
+			reconWorker.Start(ctx)
+			logger.Info("reconstruction worker started",
+				slog.String("node", cfg.NodeID),
+				slog.String("session", wCfg.SessionID),
+			)
+		}
 	}
 
 	// Wait for a startup failure or a signal.

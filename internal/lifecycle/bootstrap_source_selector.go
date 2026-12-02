@@ -462,6 +462,20 @@ type BootstrapSourceSelector struct {
 	localNodeID string
 }
 
+// Controller returns the controller instance this selector is bound to (the
+// controller that supplies the authorization target for source selection).
+// It is a narrow, concrete pointer-identity accessor used by the
+// reconstruction orchestration (Stage 3D, section 1) to verify that the
+// selector's actual controller matches the controller that the registered
+// session belongs to. The returned pointer is immutable for the selector's
+// lifetime (set once at construction, never mutated).
+func (s *BootstrapSourceSelector) Controller() *Controller {
+	if s == nil {
+		return nil
+	}
+	return s.ctrl
+}
+
 // NewBootstrapSourceSelector creates a BootstrapSourceSelector. The snapshot
 // function must be non-nil (it supplies the discovery snapshot); the observer
 // must be non-nil (it performs the authenticated source observation); the

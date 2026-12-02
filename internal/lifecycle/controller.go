@@ -122,6 +122,19 @@ type Controller struct {
 	stopCh      chan struct{}
 	done        chan struct{}
 	doneOnce    sync.Once
+
+	// activeSession is the current active reconstruction session registered
+	// on the controller (Stage 3D). It is set by the
+	// ReconstructionSessionRegistrar's Register method and is protected by
+	// c.mu. A nil value means no session is registered (the promotion is
+	// rejected for any nonempty capability session ID). It is not
+	// obtainable through any public Controller accessor.
+	//
+	// The session carries its own capability (s.capability), set by the
+	// session handle's Complete method. When a new session is registered,
+	// the previous session's capability is invalidated (retired) atomically
+	// under c.mu.
+	activeSession *reconstructionSession
 }
 
 // NewController creates a Controller. The metadata source and binding store
@@ -245,6 +258,17 @@ func (c *Controller) evaluateMetadata(ctx context.Context) {
 		c.authGen++
 	}
 	c.authorityState = "fresh"
+	// Permanently invalidate the active reconstruction session when the
+	// newly accepted cluster/epoch differs from the session's pinned target
+	// (Stage 3D, section 2). This is a CONFIRMED target change: the
+	// metadata was just read and passed validation above, so it is a fresh,
+	// valid observation — not a temporary unavailability, invalid
+	// metadata, or a stale observation. The check and invalidation are
+	// performed under c.mu (preserving the controller-to-session lock
+	// ordering c.mu → s.mu), so a worker that later re-reads the
+	// authorization cannot mistakenly resume the invalidated session even
+	// if the original authority returns before its next iteration.
+	c.invalidateSessionOnTargetChangeLocked(&meta)
 	c.mu.Unlock()
 
 	// Re-evaluate the lifecycle state based on the new metadata. The c.mu
@@ -257,6 +281,72 @@ func (c *Controller) evaluateMetadata(ctx context.Context) {
 	// reconciles STARTING → DISCOVERING when needed before promoting
 	// (see promoteFromGenesis).
 	c.reevaluateState(&meta)
+}
+
+// invalidateSessionOnTargetChangeLocked permanently invalidates the active
+// reconstruction session when the given cluster/epoch target differs from the
+// session's pinned target. It must be called with c.mu held (the
+// controller-to-session lock ordering c.mu → s.mu is preserved: the session
+// mutex is acquired at the innermost position).
+//
+// Only a confirmed, different target invalidates the session. A temporary
+// metadata unavailability (handleMetadataError), invalid metadata
+// (meta.Validate failure), or a stale observation must NOT be mistaken for a
+// confirmed target change: those paths do not call this method. The target
+// passed here is a metadata value that has just passed validation (a fresh,
+// valid authoritative observation).
+//
+// Restoring metadata must not revive a previously invalidated session: the
+// invalidation is latched in the session's capability state (toInvalidated
+// never transitions back), and re-evaluation does not re-register a session.
+func (c *Controller) invalidateSessionOnTargetChangeLocked(target *ClusterMetadata) {
+	if c.activeSession == nil || target == nil {
+		return
+	}
+	if c.activeSession.target.ClusterID == target.ClusterID && c.activeSession.target.EpochID == target.EpochID {
+		return
+	}
+	c.logger.Warn("reconstruction session permanently invalidated: authoritative target changed",
+		slog.String("session", c.activeSession.diagID),
+		slog.String("pinned_cluster", c.activeSession.target.ClusterID),
+		slog.String("pinned_epoch", c.activeSession.target.EpochID),
+		slog.String("new_cluster", target.ClusterID),
+		slog.String("new_epoch", target.EpochID),
+	)
+	c.activeSession.toInvalidated()
+}
+
+// invalidateActiveSessionLocked permanently invalidates the active
+// reconstruction session (regardless of the current target). It must be
+// called with c.mu held (c.mu → s.mu lock ordering). It is used when entering
+// a terminal recovery condition (RECOVERY_REQUIRED): the active reconstruction
+// authority must not survive a terminal recovery lockout.
+func (c *Controller) invalidateActiveSessionLocked() {
+	if c.activeSession == nil {
+		return
+	}
+	c.logger.Warn("reconstruction session invalidated: terminal recovery condition",
+		slog.String("session", c.activeSession.diagID),
+	)
+	c.activeSession.toInvalidated()
+}
+
+// IsSessionInvalidated reports whether the active reconstruction session
+// has been permanently invalidated. It is safe to call concurrently.
+// A permanently invalidated session is never revived: restoring the
+// original metadata does not un-invalidate it.
+func (c *Controller) IsSessionInvalidated() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.activeSession == nil {
+		return false
+	}
+	c.activeSession.mu.Lock()
+	defer c.activeSession.mu.Unlock()
+	if c.activeSession.capability == nil {
+		return false
+	}
+	return c.activeSession.capability.inner.state == sessionStateInvalidated
 }
 
 // handleMetadataError records a metadata read failure and updates the
@@ -416,6 +506,7 @@ func (c *Controller) reevaluateState(newMeta *ClusterMetadata) {
 	// revoked the authorization or the epoch was reset) is likewise
 	// revoked to RECOVERY_REQUIRED (no automatic reset; the local binding
 	// and database are preserved).
+	//
 	if currentState != RECOVERY_REQUIRED {
 		_ = c.transitionTo(RECOVERY_REQUIRED, fmt.Sprintf(
 			"epoch mismatch: local binding (cluster=%q, epoch=%q) vs metadata (cluster=%q, epoch=%q)",
@@ -1070,11 +1161,25 @@ func (c *Controller) finalizationComplete(meta *ClusterMetadata) bool {
 // coordinate with concurrent metadata updates (which take c.mu Lock) and to
 // ensure the transition and the commit are serialized.
 func (c *Controller) transitionTo(to State, reason string) error {
-	c.mu.RLock()
+	c.mu.Lock()
 	c.machine.mu.Lock()
 	err := c.machine.transitionLocked(to, reason)
 	c.machine.mu.Unlock()
-	c.mu.RUnlock()
+	// Stage 3D, section 2: entering a terminal recovery condition
+	// (RECOVERY_REQUIRED) invalidates the applicable active reconstruction
+	// authority. This centralizes the invalidation in the single transition
+	// path, so every RECOVERY_REQUIRED transition (the metadata worker's
+	// re-evaluation, an operator's SetRecoveryRequired, or any other path)
+	// invalidates the active session. The c.mu → s.mu lock ordering is
+	// preserved: c.mu is held (full lock) and the session mutex is acquired
+	// at the innermost position. Restoring metadata must not revive a
+	// previously invalidated session: the invalidation is latched in the
+	// session's capability state and re-evaluation does not re-register a
+	// session.
+	if err == nil && to == RECOVERY_REQUIRED {
+		c.invalidateActiveSessionLocked()
+	}
+	c.mu.Unlock()
 	if err != nil {
 		c.logger.Warn("lifecycle transition rejected",
 			slog.String("from", c.machine.State().String()),

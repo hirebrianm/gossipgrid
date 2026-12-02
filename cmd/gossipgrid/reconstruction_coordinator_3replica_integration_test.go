@@ -127,9 +127,15 @@ func newThreeReplicaTopology(t *testing.T) (*lifecycleTestNode, *lifecycleTestNo
 	})
 	source2.setMetadata(meta)
 
-	// Joining replica (gossipgrid-1): unbound, STARTING.
+	// Joining replica (gossipgrid-1): unbound, STARTING. Constructed through
+	// the production composition function (NewControllerWithPromotionSession)
+	// so the join node exposes a restricted ReconstructionSessionRegistrar.
+	// The registrar is used by the catch-up and promotion integration tests
+	// to register the reconstruction session and obtain the session handle
+	// (the production wiring path for the promotion capability).
 	joinNode := newLifecycleTestNode(t, ca, "gossipgrid-1", nodeTestOpts{
-		engines: true,
+		engines:              true,
+		withPromotionSession: true,
 	})
 	joinNode.setMetadata(meta)
 

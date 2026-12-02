@@ -4643,3 +4643,219 @@ func TestSweep_ValidatePageResult(t *testing.T) {
 		})
 	}
 }
+
+// --- Stage 3D section 2: focused engine binding regressions ---
+//
+// These unit tests exercise the engine's bootstrap dependency binding
+// contract (SetBootstrapBinding and the binding-gated dependency setters)
+// in isolation, using the actual production-wired controller as the bound
+// controller. They verify that an incompatible binding attempt returns an
+// explicit error, that admission replacement is prevented after binding, and
+// that source/guard substitution cannot alter the accepted dependency
+// configuration.
+
+// newBindingTestController creates a production-wired lifecycle controller in
+// the SYNCING state (join provenance, fresh initialized metadata, warmed
+// binding cache) suitable for use as the engine's bound controller. It mirrors
+// the lifecycle package's promotion test setup. The controller implements the
+// engine's BootstrapAuthorizationSource and BootstrapGuard interfaces.
+func newBindingTestController(t *testing.T) *lifecycle.Controller {
+	t.Helper()
+	meta := lifecycle.ClusterMetadata{
+		ClusterID:   "c1",
+		EpochID:     "e1",
+		Generation:  1,
+		Initialized: true,
+	}
+	binding := &lifecycle.DatabaseBinding{
+		ClusterID:  meta.ClusterID,
+		EpochID:    meta.EpochID,
+		Generation: meta.Generation,
+		CreatedAt:  time.Now(),
+		Provenance: lifecycle.ProvenanceJoin,
+	}
+	ctrl, _ := lifecycle.NewControllerWithPromotionSession(
+		lifecycle.Config{MetadataPollInterval: 100 * time.Millisecond, NodeID: "gossipgrid-1", Enabled: true},
+		lifecycle.NewMachine(nil),
+		lifecycle.NewFakeMetadataSourceUnavailable(),
+		&realBindingStore{},
+		nil,
+	)
+	ctrl.Machine().ForceTransitionForTest(lifecycle.SYNCING, "test: join authorized")
+	ctrl.SetAcceptedMetadataForTest(meta)
+	ctrl.SetBindingCacheForTest(binding)
+	return ctrl
+}
+
+// TestSetBootstrapBinding_IncompatibleAttempts verifies (Stage 3D, section 2)
+// that SetBootstrapBinding returns an explicit error for every incompatible
+// binding attempt, and that a compatible binding is established. The
+// regression covers: a nil controller, an unestablished engine (missing
+// dependencies), a source/guard mismatch, a missing admission dependency, and
+// a re-bind to a different controller after a valid binding.
+func TestSetBootstrapBinding_IncompatibleAttempts(t *testing.T) {
+	invClient := &fakeInventoryClient{}
+	fetcher := &fakeMessageFetcher{}
+	localStore := &fakeLocalStore{ids: make(map[string]bool)}
+
+	// Case 1: a nil controller is rejected.
+	eng1 := New(Config{Interval: time.Second, PageSize: 128, FetchBatchSize: 8, MaxPagesPerPeer: 4, Workers: 1, RequestTimeout: 5 * time.Second}, &fakePeerSource{valid: true}, invClient, fetcher, localStore, nil)
+	if err := eng1.SetBootstrapBinding(nil); err == nil {
+		t.Fatal("SetBootstrapBinding(nil): expected an error, got nil")
+	}
+	if _, err := eng1.captureSweepDependencies(); err == nil {
+		t.Fatal("unbound engine with no dependencies: captureSweepDependencies expected an error (missing dependencies), got nil")
+	}
+
+	// Case 2: a valid controller, but the engine has NO bootstrap
+	// dependencies wired (the actual source/guard/admission are all nil).
+	// The atomic validation must reject the binding.
+	ctrl := newBindingTestController(t)
+	eng2 := New(Config{Interval: time.Second, PageSize: 128, FetchBatchSize: 8, MaxPagesPerPeer: 4, Workers: 1, RequestTimeout: 5 * time.Second}, &fakePeerSource{valid: true}, invClient, fetcher, localStore, nil)
+	if err := eng2.SetBootstrapBinding(ctrl); err == nil {
+		t.Fatal("SetBootstrapBinding with missing dependencies: expected an error (actual source/guard are nil, not the controller), got nil")
+	}
+	// The binding is not established: the engine is still unbound.
+	if _, err := eng2.captureSweepDependencies(); err == nil {
+		t.Error("unbound engine: captureSweepDependencies expected an error (no dependencies), got nil")
+	}
+
+	// Case 3: the engine's actual source and guard are a DIFFERENT
+	// controller than the expected one (a source/guard substitution attempt).
+	other := newBindingTestController(t)
+	eng3 := New(Config{Interval: time.Second, PageSize: 128, FetchBatchSize: 8, MaxPagesPerPeer: 4, Workers: 1, RequestTimeout: 5 * time.Second}, &fakePeerSource{valid: true}, invClient, fetcher, localStore, nil)
+	eng3.SetBootstrapAdmissionCheck(func(context.Context) error { return nil })
+	eng3.SetBootstrapAuthorizationSource(other) // actual source = other
+	eng3.SetBootstrapGuard(other)               // actual guard = other
+	if err := eng3.SetBootstrapBinding(ctrl); err == nil {
+		t.Fatal("SetBootstrapBinding with a different actual source/guard: expected an error (actual dependencies are a different controller), got nil")
+	}
+	// The binding is not established: the engine is still unbound (no
+	// binding validation is performed on capture; the unbound capture of the
+	// present dependencies succeeds). This confirms the rejected binding did
+	// NOT validate the mismatched bundle as if it were bound.
+	if _, err := eng3.captureSweepDependencies(); err != nil {
+		t.Errorf("case 3: unbound engine with present dependencies: captureSweepDependencies expected success (unbound capture), got %v", err)
+	}
+
+	// Case 4: the engine's actual source/guard are the expected controller,
+	// but the bootstrap admission dependency is MISSING. The atomic
+	// validation must reject the binding (the admission dependency is
+	// required).
+	eng4 := New(Config{Interval: time.Second, PageSize: 128, FetchBatchSize: 8, MaxPagesPerPeer: 4, Workers: 1, RequestTimeout: 5 * time.Second}, &fakePeerSource{valid: true}, invClient, fetcher, localStore, nil)
+	eng4.SetBootstrapAuthorizationSource(ctrl)
+	eng4.SetBootstrapGuard(ctrl)
+	// No SetBootstrapAdmissionCheck: the admission dependency is nil.
+	if err := eng4.SetBootstrapBinding(ctrl); err == nil {
+		t.Fatal("SetBootstrapBinding with a missing admission dependency: expected an error, got nil")
+	}
+
+	// Case 5: a VALID binding (all three dependencies wired to the expected
+	// controller). The binding is established with no error, and the capture
+	// validates the bound bundle successfully.
+	eng5 := New(Config{Interval: time.Second, PageSize: 128, FetchBatchSize: 8, MaxPagesPerPeer: 4, Workers: 1, RequestTimeout: 5 * time.Second}, &fakePeerSource{valid: true}, invClient, fetcher, localStore, nil)
+	eng5.SetBootstrapAdmissionCheck(func(context.Context) error { return nil })
+	eng5.SetBootstrapAuthorizationSource(ctrl)
+	eng5.SetBootstrapGuard(ctrl)
+	if err := eng5.SetBootstrapBinding(ctrl); err != nil {
+		t.Fatalf("SetBootstrapBinding with a compatible binding: expected success, got %v", err)
+	}
+	deps, err := eng5.captureSweepDependencies()
+	if err != nil {
+		t.Fatalf("captureSweepDependencies after a valid binding: expected success, got %v", err)
+	}
+	if deps.authSource != ctrl || deps.bootstrapGuard != ctrl {
+		t.Errorf("bound bundle: expected the bound controller for source and guard, got src=%p guard=%p (ctrl=%p)", deps.authSource, deps.bootstrapGuard, ctrl)
+	}
+
+	// Case 6: a re-bind to a DIFFERENT controller after a valid binding is
+	// rejected explicitly (the original binding remains in use).
+	if err := eng5.SetBootstrapBinding(other); err == nil {
+		t.Fatal("re-bind to a different controller: expected an error, got nil")
+	}
+	// A re-entrant call (the same controller) is accepted (idempotent).
+	if err := eng5.SetBootstrapBinding(ctrl); err != nil {
+		t.Fatalf("re-entrant re-bind (same controller): expected idempotent success, got %v", err)
+	}
+}
+
+// TestSetBootstrapBinding_SourceGuardSubstitutionRejected verifies (Stage 3D,
+// section 2) that after a valid binding is established, attempts to substitute
+// the authorization source or guard with a different controller are rejected
+// (the binding-gated setters are no-ops for an incompatible value): the
+// accepted dependency configuration (the bound controller) remains in use and
+// the capture validates successfully.
+func TestSetBootstrapBinding_SourceGuardSubstitutionRejected(t *testing.T) {
+	invClient := &fakeInventoryClient{}
+	fetcher := &fakeMessageFetcher{}
+	localStore := &fakeLocalStore{ids: make(map[string]bool)}
+	ctrl := newBindingTestController(t)
+	other := newBindingTestController(t)
+
+	eng := New(Config{Interval: time.Second, PageSize: 128, FetchBatchSize: 8, MaxPagesPerPeer: 4, Workers: 1, RequestTimeout: 5 * time.Second}, &fakePeerSource{valid: true}, invClient, fetcher, localStore, nil)
+	eng.SetBootstrapAdmissionCheck(func(context.Context) error { return nil })
+	eng.SetBootstrapAuthorizationSource(ctrl)
+	eng.SetBootstrapGuard(ctrl)
+	if err := eng.SetBootstrapBinding(ctrl); err != nil {
+		t.Fatalf("SetBootstrapBinding: %v", err)
+	}
+
+	// Substitution attempt: replace the source and guard with the other
+	// controller. Both are rejected (no-ops).
+	eng.SetBootstrapAuthorizationSource(other)
+	eng.SetBootstrapGuard(other)
+
+	// The accepted dependency configuration is unchanged (the bound
+	// controller remains in use).
+	if src := eng.BootstrapAuthorizationSource(); src != ctrl {
+		t.Errorf("substitution of source: expected the bound controller (%p) to remain in use, got %p", ctrl, src)
+	}
+	if guard := eng.BootstrapGuard(); guard != ctrl {
+		t.Errorf("substitution of guard: expected the bound controller (%p) to remain in use, got %p", ctrl, guard)
+	}
+	// The capture validates the bound bundle successfully (no mismatch).
+	if _, err := eng.captureSweepDependencies(); err != nil {
+		t.Errorf("captureSweepDependencies after rejected substitution: expected success, got %v", err)
+	}
+}
+
+// TestSetBootstrapBinding_AdmissionReplacementPrevented verifies (Stage 3D,
+// section 2) that after a valid binding is established, an attempt to replace
+// the production-wired bootstrap admission dependency with a different check
+// is rejected (a no-op): the original admission check remains in use. A
+// closure is not comparable, so the binding's admission token is the presence
+// marker for the bound admission dependency.
+func TestSetBootstrapBinding_AdmissionReplacementPrevented(t *testing.T) {
+	invClient := &fakeInventoryClient{}
+	fetcher := &fakeMessageFetcher{}
+	localStore := &fakeLocalStore{ids: make(map[string]bool)}
+	ctrl := newBindingTestController(t)
+
+	originalAdmission := func(context.Context) error { return nil }
+	eng := New(Config{Interval: time.Second, PageSize: 128, FetchBatchSize: 8, MaxPagesPerPeer: 4, Workers: 1, RequestTimeout: 5 * time.Second}, &fakePeerSource{valid: true}, invClient, fetcher, localStore, nil)
+	eng.SetBootstrapAdmissionCheck(originalAdmission)
+	eng.SetBootstrapAuthorizationSource(ctrl)
+	eng.SetBootstrapGuard(ctrl)
+	if err := eng.SetBootstrapBinding(ctrl); err != nil {
+		t.Fatalf("SetBootstrapBinding: %v", err)
+	}
+
+	// Attempt to replace the admission dependency with a DIFFERENT check
+	// (a different function value; a different function pointer is not
+	// comparable, but the replacement is attempted anyway).
+	replacement := func(context.Context) error { return errors.New("replacement admission check") }
+	eng.SetBootstrapAdmissionCheck(replacement)
+
+	// The production-wired admission dependency must remain in use: the
+	// captured bundle's admission check is the ORIGINAL check, not the
+	// replacement. A closure is not comparable, so verify behaviorally:
+	// invoke the captured admission check and confirm it is the original
+	// (returns nil, not the replacement's error).
+	deps, err := eng.captureSweepDependencies()
+	if err != nil {
+		t.Fatalf("captureSweepDependencies: %v", err)
+	}
+	if got := deps.admissionCheck(context.Background()); got != nil {
+		t.Errorf("admission replacement: expected the original admission check (returns nil) to remain in use, got error %v", got)
+	}
+}

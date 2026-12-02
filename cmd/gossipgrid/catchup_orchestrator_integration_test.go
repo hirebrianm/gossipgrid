@@ -86,15 +86,44 @@ func newCatchupOrchestratorWithRecording(
 		t.Fatalf("NewBootstrapSourceSelector: %v", err)
 	}
 
+	// Wire the promotion session handle (Stage 3D) into the orchestrator's
+	// config. The join node was constructed through the production
+	// composition function (NewControllerWithPromotionSession), which returns
+	// a restricted ReconstructionSessionRegistrar. The test harness acts as
+	// the trusted composition root: it registers the reconstruction session
+	// and obtains the session handle. In production, the trusted composition
+	// root performs the same registration.
+	const sessionID = "session-int"
+	if joinNode.registrar == nil {
+		t.Fatal("join node was not constructed with a promotion session registrar (withPromotionSession must be true)")
+	}
+	target := lifecycle.RequestContext{
+		ClusterID: "c-3replica",
+		EpochID:   "e-3replica",
+	}
+	sess := joinNode.registrar.Register(joinNode.podID, sessionID, target)
+	if sess == nil {
+		t.Fatal("registrar.Register returned nil (invalid arguments)")
+	}
+	sessionHandle := sess.Handle()
+
 	var now time.Time
 	orch, err := antientropy.NewCatchUpOrchestrator(
 		antientropy.CatchUpOrchestratorConfig{
-			Coordinator: cfg,
-			Engine:      joinNode.aEngine,
-			Selector:    sel,
-			AuthSource:  joinNode.ctrl,
-			LocalNodeID: joinNode.podID,
-			SessionID:   "session-int",
+			Coordinator:   cfg,
+			Engine:        joinNode.aEngine,
+			Selector:      sel,
+			AuthSource:    joinNode.ctrl,
+			LocalNodeID:   joinNode.podID,
+			SessionID:     sessionID,
+			SessionHandle: sessionHandle,
+			// The concrete controller identity binds the session to the
+			// actual controller used by the orchestrator's reconstruction
+			// dependencies (Stage 3D, section 1). The join node's engine
+			// bootstrap dependencies (authorization source, guard) and the
+			// selector are all wired to joinNode.ctrl, so the identity is
+			// for joinNode.ctrl.
+			ControllerIdentity: lifecycle.NewControllerIdentity(joinNode.ctrl),
 		},
 	)
 	if err != nil {

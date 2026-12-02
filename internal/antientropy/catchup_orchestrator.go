@@ -74,6 +74,26 @@
 //     automatic recovery. It does NOT use the legacy InitialSyncTracker as
 //     proof of lifecycle-authorized reconstruction completion.
 //
+//   - Controller binding (Stage 3D, section 1): when promotion is enabled
+//     (SessionHandle is non-nil), the orchestrator establishes the concrete
+//     controller binding on the engine during trusted construction
+//     (SetBootstrapBinding, after the construction-time binding validation
+//     succeeds; a binding-establishment error is returned and the
+//     orchestrator is not created). Once established, the engine's bootstrap
+//     dependency setters (SetBootstrapGuard, SetBootstrapAuthorizationSource,
+//     SetBootstrapAdmissionCheck) reject incompatible values: a guard or
+//     source that is not the bound controller is explicitly rejected (the
+//     original dependency remains in use), and a different admission check
+//     cannot replace the production-wired one. The coherent dependency
+//     capture (captureSweepDependencies) validates the captured authorization
+//     source and guard against the bound controller (whenever a binding
+//     exists) under the engine's mutex before use, in both the bootstrap
+//     sweep and the guarded evidence publication. A dependency mismatch fails
+//     closed before inventory, fetch, installation, or evidence publication.
+//     The same validated bundle is used throughout the applicable execution:
+//     the guard used for CommitUnderBootstrapAuthorization is the captured
+//     bundle's guard.
+//
 // A completed catch-up pass establishes successful traversal and
 // reconciliation of the observed source inventory. It does NOT prove global
 // convergence, complete historical coverage, or the absence of concurrent
@@ -415,6 +435,44 @@ type CatchUpOrchestratorConfig struct {
 	// bounded, non-sensitive string; NOT an authorization token). It must
 	// be nonempty and must not exceed MaxSessionIDLen bytes.
 	SessionID string
+
+	// SessionHandle is the optional restricted reconstruction-session handle
+	// through which the orchestrator establishes completion and applies
+	// invalidation for the session-bound promotion capability (Stage 3D).
+	// It is nil when promotion is not wired (e.g. lifecycle is disabled or
+	// the production composition has not yet set it). When non-nil, the
+	// orchestrator's publishEvidence calls
+	// SessionHandle.Complete inside the CommitUnderBootstrapAuthorization
+	// callback, after the evidence and phase have been committed, and
+	// retains the returned capability privately. The capability is exposed
+	// through the CatchUpOrchestrator.PromotionCapability method.
+	//
+	// The handle is set by the trusted in-process composition (the
+	// production wiring or the test harness) during the orchestrator's
+	// construction, before the first Execute invocation. An ordinary caller
+	// holding only a *lifecycle.Controller reference has no path to set this
+	// field: the orchestrator is constructed by the trusted composition, and
+	// the handle is a concrete struct with private fields (not a
+	// caller-implemented interface), returned only by the
+	// reconstructionSession's Handle method, which is reachable only through
+	// the ReconstructionSessionRegistrar (itself returned only by
+	// NewControllerWithPromotionSession).
+	SessionHandle *lifecycle.PromotionSessionHandle
+
+	// ControllerIdentity is the concrete, process-local token that binds the
+	// session (SessionHandle) to the actual controller used by this
+	// orchestrator's reconstruction dependencies (Stage 3D, section 1). It
+	// is required when SessionHandle is non-nil (promotion is enabled): the
+	// orchestrator's construction verifies, by pointer identity, that the
+	// registered session belongs to the ACTUAL controller the bootstrap
+	// selector is wired to, that the engine's bootstrap authorization
+	// source is the controller, that the engine's bootstrap guard is the
+	// controller, and that the engine's bootstrap authorization source
+	// equals this config's AuthSource. A nil identity with a non-nil handle
+	// is rejected: a nil identity must not disable controller binding
+	// validation. It is nil (with a nil handle) when promotion is not wired
+	// (the non-promotion orchestration path is preserved).
+	ControllerIdentity *lifecycle.ControllerIdentity
 }
 
 // Validate checks the orchestrator configuration.
@@ -507,6 +565,31 @@ type CatchUpOrchestrator struct {
 	executing         bool
 	delegatedOutcome  ReconstructionCoordinatorOutcome
 	delegated         bool
+
+	// promotionCapability is the session-bound promotion capability minted
+	// at the guarded evidence-publication boundary (Stage 3D). It is nil
+	// until the evidence is published (and the issuer is non-nil). It is
+	// exposed through the PromotionCapability method. The capability is
+	// minted inside the CommitUnderBootstrapAuthorization callback, after
+	// the evidence and phase have been committed under valid local
+	// authorization. It is retained privately by the orchestrator; no
+	// caller can mint a capability without going through the orchestrator's
+	// actual baseline and catch-up execution.
+	promotionCapability *lifecycle.PromotionCapability
+
+	// completionRejected is latched when the session-bound promotion
+	// completion is PERMANENTLY rejected (Stage 3D, section 2: a
+	// permanently retired or invalidated session, or a consumed capability).
+	// When latched, subsequent Execute invocations do not repeatedly attempt
+	// evidence publication for the permanently retired session: the
+	// latched rejection (with its original typed error) is returned
+	// directly. A TEMPORARY rejection (context cancellation, deadline
+	// expiration, temporary authorization loss) does NOT latch this flag:
+	// the session remains resumable and a later valid invocation can
+	// complete the original session. The flag is set under o.mu in
+	// publishEvidence when Complete returns a permanent typed error
+	// (ErrPromotionSessionInvalidated or ErrPromotionAlreadyConsumed).
+	completionRejected bool
 }
 
 // NewCatchUpOrchestrator creates a new catch-up orchestrator from the trusted
@@ -555,12 +638,160 @@ func NewCatchUpOrchestrator(cfg CatchUpOrchestratorConfig) (*CatchUpOrchestrator
 		return nil, errors.New("orchestrator: baseline coordinator target is incomplete (fail-closed)")
 	}
 
-	return &CatchUpOrchestrator{
+	orch := &CatchUpOrchestrator{
 		cfg:           cfg,
 		target:        lifecycle.RequestContext{ClusterID: baselineSnap.ClusterID, EpochID: baselineSnap.EpochID},
 		baselineCoord: baseline,
 		phase:         PhaseBaseline,
-	}, nil
+	}
+
+	// Establish the concrete controller binding and claim one-time ownership
+	// (Stage 3D, section 1). When promotion is enabled (SessionHandle is
+	// non-nil), the concrete ControllerIdentity is REQUIRED: the orchestrator
+	// verifies, by pointer identity, that the registered session belongs to
+	// the actual controller used by this orchestrator's reconstruction
+	// dependencies (the bootstrap authorization source, the bootstrap commit
+	// guard, and the bootstrap-source selector). A nil identity with a
+	// non-nil handle is rejected — a nil identity must not disable controller
+	// identity validation. When promotion is not wired (handle is nil), the
+	// identity is not required and non-promotion orchestration is preserved.
+	//
+	// The validation uses concrete pointer-identity checks against the
+	// ACTUAL controller instance (not diagnostic identifiers): the session's
+	// controller, the selector's controller, the engine's bootstrap
+	// authorization source, the engine's bootstrap guard, and the
+	// orchestrator's configured AuthSource must all refer to the same
+	// *lifecycle.Controller instance. Two distinct controller instances with
+	// identical diagnostic identifiers (NodeID, cluster/epoch) are never
+	// considered equal: a session registered on controller A is rejected when
+	// the reconstruction dependencies are wired to controller B.
+	//
+	// The engine's dependency setters are mutable, so this validation is
+	// performed at construction (before claiming session ownership). In
+	// execution, the coherent dependency bundle (captureSweepDependencies)
+	// captures the engine's dependencies once under the engine's mutex and is
+	// used throughout the entire execution invocation, so a concurrent setter
+	// cannot substitute a different guard mid-execution: the guard used for
+	// guarded evidence publication is the same captured bundle's guard.
+	if cfg.SessionHandle != nil {
+		if err := validateReconstructionBinding(
+			cfg.ControllerIdentity,
+			cfg.Selector,
+			cfg.Engine,
+			cfg.AuthSource,
+		); err != nil {
+			return nil, fmt.Errorf("orchestrator: actual reconstruction dependency binding: %w", err)
+		}
+		// Establish the concrete controller binding on the engine (Stage 3D,
+		// section 1). The construction-time binding validation above has
+		// confirmed that the engine's actual bootstrap authorization source,
+		// bootstrap guard, and the selector's controller all match the
+		// expected controller. Setting the binding now:
+		//   - Atomically validates the engine's actual dependency bundle
+		//     (the authorization source, guard, and bootstrap admission
+		//     dependency) against the expected controller under the engine's
+		//     mutex, and returns an explicit error when the binding cannot
+		//     be established;
+		//   - Rejects subsequent incompatible dependency substitutions
+		//     (the engine's bootstrap setters explicitly reject a guard or
+		//     source that is not the bound controller, and prevent admission-
+		//     check replacement);
+		//   - Enables the coherent dependency capture
+		//     (captureSweepDependencies) to validate the captured
+		//     values against the bound controller before use, in both the
+		//     bootstrap sweep and the guarded evidence publication.
+		// The binding is set AFTER construction-time validation and BEFORE
+		// the session ownership claim: a rejected construction (a binding
+		// validation or establishment error) does not establish the binding
+		// and does not claim the session.
+		if err := cfg.Engine.SetBootstrapBinding(cfg.ControllerIdentity.Controller()); err != nil {
+			return nil, fmt.Errorf("orchestrator: engine bootstrap binding: %w", err)
+		}
+		if err := cfg.SessionHandle.ClaimOwnership(
+			orch,
+			cfg.ControllerIdentity,
+			cfg.LocalNodeID,
+			cfg.SessionID,
+			orch.target,
+		); err != nil {
+			return nil, fmt.Errorf("orchestrator: controller binding and session claim: %w", err)
+		}
+	}
+
+	return orch, nil
+}
+
+// validateReconstructionBinding verifies, by concrete pointer identity, that
+// the orchestrator's actual reconstruction dependencies are all wired to the
+// same controller instance that the registered session belongs to
+// (Stage 3D, section 1). It is called at orchestrator construction, BEFORE
+// the session ownership claim, when promotion is enabled.
+//
+// The checks (all pointer-identity; diagnostic identifiers are never
+// accepted as substitutes for controller identity):
+//
+//  1. The concrete ControllerIdentity is non-nil and its controller is
+//     non-nil (a nil identity cannot stand in for the actual controller
+//     binding; it is rejected).
+//
+//  2. The selector's privately retained controller (the controller that
+//     supplies the authorization target for source selection) is the same
+//     instance as the identity's controller.
+//
+//  3. The engine's current bootstrap authorization source is the same
+//     instance as the orchestrator's configured AuthSource (the source the
+//     coordinator uses to revalidate the original target).
+//
+//  4. The engine's current bootstrap authorization source is the same
+//     instance as the identity's controller (the production wiring: the
+//     controller IS the engine's bootstrap authorization source).
+//
+//  5. The engine's current bootstrap commit guard is the same instance as
+//     the identity's controller (the production wiring: the controller IS
+//     the engine's bootstrap guard).
+//
+// The engine's dependency setters are mutable, so these values are read at
+// construction. In execution, the coherent dependency bundle
+// (captureSweepDependencies) captures the engine's dependencies once under
+// the engine's mutex and is used throughout the entire execution invocation;
+// the guard used for guarded evidence publication is that captured bundle's
+// guard, so a concurrent setter cannot substitute a different, unchecked
+// guard mid-execution.
+//
+// A rejected construction does not claim the session: ClaimOwnership is
+// invoked only after this validation succeeds, so a mismatch leaves the
+// session unclaimed and the previous session (if any) unretired.
+func validateReconstructionBinding(
+	id *lifecycle.ControllerIdentity,
+	sel *lifecycle.BootstrapSourceSelector,
+	engine *Engine,
+	authSource ReconstructionCoordinatorAuthSource,
+) error {
+	if id == nil || id.Controller() == nil {
+		return fmt.Errorf("the concrete controller identity is missing (a nil identity must not disable controller binding validation)")
+	}
+	ctrl := id.Controller()
+	// 2. The selector's controller must match (concrete pointer identity).
+	if selCtrl := sel.Controller(); selCtrl != ctrl {
+		return fmt.Errorf("the bootstrap-source selector is wired to controller %p but the session is registered on controller %p (actual reconstruction dependency mismatch)", selCtrl, ctrl)
+	}
+	// 3. The engine's bootstrap authorization source must match the
+	// orchestrator's configured AuthSource.
+	if engSrc := engine.BootstrapAuthorizationSource(); engSrc != authSource {
+		return fmt.Errorf("the engine's bootstrap authorization source (%p) does not match the orchestrator's configured authorization source (%p) (actual reconstruction dependency mismatch)", engSrc, authSource)
+	}
+	// 4. The engine's bootstrap authorization source must be the controller
+	// (the production wiring: the controller implements
+	// BootstrapAuthorizationSnapshot).
+	if engSrc := engine.BootstrapAuthorizationSource(); engSrc != ctrl {
+		return fmt.Errorf("the engine's bootstrap authorization source (%p) is not the session's controller (%p) (actual reconstruction dependency mismatch)", engSrc, ctrl)
+	}
+	// 5. The engine's bootstrap guard must be the controller (the production
+	// wiring: the controller implements CommitUnderBootstrapAuthorization).
+	if engGuard := engine.BootstrapGuard(); engGuard != ctrl {
+		return fmt.Errorf("the engine's bootstrap guard (%p) is not the session's controller (%p) (actual reconstruction dependency mismatch)", engGuard, ctrl)
+	}
+	return nil
 }
 
 // SetClock sets the injectable clock for the backoff and pacing delays of
@@ -624,6 +855,13 @@ func (o *CatchUpOrchestrator) SetClock(clock coordinatorClock) {
 //   - PhaseCatchUpCompleted: revalidates the original authoritative target
 //     and re-presents the completion evidence (no additional transfer).
 //
+// A permanently rejected completion (a retired/invalidated session or a
+// consumed capability, latched in publishEvidence) gates the session at the
+// top of Execute: subsequent invocations return the latched rejection
+// (SessionOutcomeTargetInvalidated with the original typed error) without
+// re-entering the publication callback (no repeated evidence publication
+// for a permanently retired session).
+//
 // The method is resumable: a delegated phase that yields a resumable
 // outcome (budget exhaustion, waiting) preserves the session's progress for
 // the next invocation. A concurrent Execute invocation (while one is in
@@ -652,8 +890,9 @@ func (o *CatchUpOrchestrator) Execute(ctx context.Context) CatchUpSessionResult 
 		return o.result(SessionOutcomeCancelled, err)
 	}
 
-	// Check for terminal, invalidated, and concurrent-execution state (the
-	// latched conditions gate the session; no work is performed).
+	// Check for terminal, invalidated, completion-rejected, and
+	// concurrent-execution state (the latched conditions gate the session;
+	// no work is performed).
 	o.mu.Lock()
 	if o.invalidated {
 		invErr := o.invalidationError
@@ -672,6 +911,21 @@ func (o *CatchUpOrchestrator) Execute(ctx context.Context) CatchUpSessionResult 
 		}
 		o.mu.Unlock()
 		return o.result(termOutcome, termErr)
+	}
+	// A permanently rejected completion (a retired/invalidated session or a
+	// consumed capability, latched in publishEvidence) gates the session:
+	// do not repeatedly attempt evidence publication for a permanently
+	// retired session. The latched rejection (with its original typed error)
+	// is returned directly (a permanent completion rejection is not a
+	// temporary suspension: no retry will succeed because the session is
+	// permanently retired or the capability is latched consumed).
+	if o.completionRejected {
+		invErr := o.invalidationError
+		if invErr == nil {
+			invErr = errors.New("orchestrator: completion permanently rejected (the session is permanently retired or the capability is consumed; no further evidence publication is attempted)")
+		}
+		o.mu.Unlock()
+		return o.result(SessionOutcomeTargetInvalidated, invErr)
 	}
 	if o.executing {
 		o.mu.Unlock()
@@ -1270,7 +1524,26 @@ func (o *CatchUpOrchestrator) publishEvidence(ctx context.Context, execCtx conte
 	baselineSource := o.baselineCoord.Snapshot().ActiveSourcePodID
 	o.mu.Unlock()
 
-	// Capture the engine's bootstrap dependencies.
+	// Capture the engine's bootstrap dependencies (the Stage 3C.1
+	// dependency-capture mechanism, unified with Stage 3D section 1: a
+	// coherent, immutable bundle captured once under the engine's mutex,
+	// used throughout the entire publication invocation). A missing
+	// dependency is a fail-closed rejection (the session is suspended — a
+	// temporary condition; the guard can be restored and the publication
+	// retried). When the engine's bootstrap binding is established
+	// (promotion-enabled construction), the capture additionally validates
+	// the captured authorization source and guard against the bound
+	// controller by concrete pointer identity; a mismatch is a fail-closed
+	// rejection before any evidence publication. The same bundle is used for
+	// the guarded evidence publication: the guard used for
+	// CommitUnderBootstrapAuthorization is the captured bundle's guard, so
+	// a concurrent setter cannot substitute a different, unchecked guard
+	// mid-execution. A dependency that is PRESENT but incompatible (a
+	// different controller) is rejected by the binding-gated setters
+	// (SetBootstrapGuard / SetBootstrapAuthorizationSource /
+	// SetBootstrapAdmissionCheck are no-ops for an incompatible value when the
+	// binding is established), so the captured value is always the bound
+	// controller and cannot be an unchecked, incompatible instance.
 	deps, err := o.cfg.Engine.captureSweepDependencies()
 	if err != nil {
 		if r, done := terminalCheck(); done {
@@ -1280,6 +1553,10 @@ func (o *CatchUpOrchestrator) publishEvidence(ctx context.Context, execCtx conte
 	}
 
 	// Publish the evidence atomically under valid local authorization.
+	// The promotion capability (Stage 3D) is minted inside this callback,
+	// after the evidence and phase have been committed. The callback is
+	// short and in-memory; no network I/O, SQLite write, or coordinator
+	// execution is performed inside it.
 	committed := false
 	err = deps.bootstrapGuard.CommitUnderBootstrapAuthorization(o.target, func() error {
 		o.mu.Lock()
@@ -1299,6 +1576,81 @@ func (o *CatchUpOrchestrator) publishEvidence(ctx context.Context, execCtx conte
 			o.mu.Unlock()
 			return errors.New("orchestrator: evidence-publication callback invoked in an inapplicable phase")
 		}
+		// Establish the session-bound promotion capability (Stage 3D) at
+		// the guarded evidence-publication boundary, BEFORE assigning the
+		// evidence or advancing the phase (section 2: do not publish the
+		// completed phase before successful applicable completion). The
+		// capability is established only when the session handle is non-nil
+		// (promotion is wired). It is bound to the controller, the local
+		// replica, the session identity (pointer), and the original target.
+		// It is retained privately by the orchestrator; no caller can
+		// establish a capability without going through the orchestrator's
+		// actual baseline and catch-up execution.
+		//
+		// Completion uses the applicable bounded execution context
+		// (execCtx), not the caller context: the session completion
+		// operation must use the bounded execution context, and a
+		// cancellation or deadline expiration while awaiting the session
+		// mutex must prevent both new promotion authority and new
+		// completion evidence (Complete checks the context inside the
+		// session synchronization boundary, under the session mutex).
+		//
+		// A completion rejection (a cancelled or expired execution context,
+		// an invalidated or retired session, or a consumed capability) does
+		// NOT publish evidence or advance the phase: the callback returns
+		// the original rejection error and no new evidence is established.
+		// Previously valid historical evidence (o.evidence set by a prior
+		// successful publication) is preserved, but no new evidence is
+		// manufactured on a rejected publication. A temporarily rejected
+		// publication (a context cancellation or deadline expiration)
+		// remains resumable: a later valid invocation re-enters this
+		// callback and can complete the original session. A permanently
+		// rejected publication (an invalidated or retired session, or a
+		// consumed capability) latches the completion rejection: the
+		// orchestrator does not repeatedly attempt evidence publication for
+		// a permanently retired session (subsequent Execute invocations
+		// return the latched rejection without re-entering the callback).
+		if o.cfg.SessionHandle != nil && o.promotionCapability == nil {
+			capab, cerr := o.cfg.SessionHandle.Complete(execCtx)
+			if cerr != nil {
+				// Distinguish permanent from temporary rejection (Stage 3D,
+				// section 2): a permanently retired or invalidated session
+				// (ErrPromotionSessionInvalidated) or a consumed capability
+				// (ErrPromotionAlreadyConsumed) latches the completion
+				// rejection (the session never revives; no further evidence
+				// publication is attempted). A temporary rejection (a
+				// cancelled or expired execution context, a cancelled
+				// controller context) does NOT latch: the session remains
+				// resumable. The invalidation error is latched (preserved on
+				// subsequent Execute calls) alongside the completionRejected
+				// flag. The session is invalidated BEFORE the orchestrator's
+				// completionRejected flag is exposed (o.mu → s.mu lock order:
+				// the callback holds o.mu; Complete acquires s.mu; the
+				// session is already invalidated when Complete returns
+				// ErrPromotionSessionInvalidated, so no interval exists in
+				// which the orchestrator is completion-rejected but its
+				// promotion authority remains usable).
+				if errors.Is(cerr, lifecycle.ErrPromotionSessionInvalidated) || errors.Is(cerr, lifecycle.ErrPromotionAlreadyConsumed) {
+					o.completionRejected = true
+					o.invalidationError = fmt.Errorf("orchestrator: completion permanently rejected (the session is permanently retired or the capability is consumed): %w", cerr)
+				}
+				o.mu.Unlock()
+				return cerr
+			}
+			// Complete returned a non-nil capability (a successful
+			// pending-to-completed transition or a valid idempotent
+			// completion): assign it (the only path to usable promotion
+			// authority; a rejected completion returns nil).
+			o.promotionCapability = capab
+		}
+		// Assign the evidence and advance the phase ONLY after successful
+		// completion (or when promotion is not wired). The publication
+		// boundary is coherent: the guard (under the controller's and
+		// machine's read locks), the orchestration lock (o.mu), and the
+		// session lock (s.mu, held by Complete's session critical section
+		// for its duration) are the accepted lock ordering, and the
+		// evidence and phase are committed under the same guard
+		// invocation that established the capability.
 		o.evidence = &CatchUpCompletionEvidence{
 			ClusterID:           o.target.ClusterID,
 			EpochID:             o.target.EpochID,
@@ -1316,6 +1668,25 @@ func (o *CatchUpOrchestrator) publishEvidence(ctx context.Context, execCtx conte
 		return nil
 	})
 	if err != nil {
+		// Check the latched completion rejection (Stage 3D, section 2): the
+		// callback latches the completion rejection (completionRejected) when
+		// Complete returns a permanent rejection (ErrPromotionSessionInvalidated
+		// or ErrPromotionAlreadyConsumed). The latched rejection gates the
+		// session: subsequent Execute calls return the latched result
+		// (SessionOutcomeTargetInvalidated with the original typed error)
+		// without re-entering the callback. The latched result is returned
+		// directly (the original typed error is preserved; the session never
+		// revives).
+		o.mu.Lock()
+		if o.completionRejected {
+			invErr := o.invalidationError
+			if invErr == nil {
+				invErr = errors.New("orchestrator: completion permanently rejected (the session is permanently retired or the capability is consumed; no further evidence publication is attempted)")
+			}
+			o.mu.Unlock()
+			return o.result(SessionOutcomeTargetInvalidated, invErr)
+		}
+		o.mu.Unlock()
 		// Distinguish callback cancellation from pre-callback authorization
 		// rejection. Check the caller context first (cancellation dominates).
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1396,6 +1767,14 @@ func (o *CatchUpOrchestrator) suspendAndResult(err error) CatchUpSessionResult {
 func (o *CatchUpOrchestrator) invalidateAndResult(reqCtx lifecycle.RequestContext, suffix string) CatchUpSessionResult {
 	invErr := fmt.Errorf("orchestrator: current authorization %s/%s does not match original target %s/%s %s",
 		reqCtx.ClusterID, reqCtx.EpochID, o.target.ClusterID, o.target.EpochID, suffix)
+	// Invalidate the session-bound promotion capability (Stage 3D) BEFORE
+	// exposing the orchestrator's invalidated state. The session is
+	// invalidated first (o.mu → s.mu lock order), so no interval exists
+	// in which the orchestrator is invalidated but its promotion authority
+	// remains usable. The session critical section is short and in-memory.
+	if o.cfg.SessionHandle != nil {
+		o.cfg.SessionHandle.Invalidate()
+	}
 	o.mu.Lock()
 	o.invalidated = true
 	o.invalidationError = invErr
@@ -1414,6 +1793,12 @@ func (o *CatchUpOrchestrator) invalidateAndResult(reqCtx lifecycle.RequestContex
 // (preserved on subsequent Execute calls).
 func (o *CatchUpOrchestrator) invalidateDelegatedAndResult(err error, suffix string) CatchUpSessionResult {
 	invErr := fmt.Errorf("orchestrator: the delegated coordinator confirmed a different target %s: %w", suffix, err)
+	// Invalidate the session-bound promotion capability (Stage 3D) BEFORE
+	// exposing the orchestrator's invalidated state (same ordering as
+	// invalidateAndResult: session first, then orchestrator flag).
+	if o.cfg.SessionHandle != nil {
+		o.cfg.SessionHandle.Invalidate()
+	}
 	o.mu.Lock()
 	o.invalidated = true
 	o.invalidationError = invErr
@@ -1516,6 +1901,29 @@ func (o *CatchUpOrchestrator) Snapshot() CatchUpSessionProgress {
 		DelegatedOutcome: delegatedOutcome,
 		Evidence:         evidenceCopy,
 	}
+}
+
+// PromotionCapability returns the session-bound promotion capability minted
+// at the guarded evidence-publication boundary (Stage 3D). It returns nil
+// when the evidence has not yet been published or when no promotion issuer
+// was wired into the orchestrator's configuration.
+//
+// The capability is the ONLY proof of completion for the promotion boundary
+// (lifecycle.Controller.PromoteAfterCatchUp). It is bound to the controller,
+// the local replica, the session ID, and the original target. It is minted
+// only by the actual orchestrator at its evidence-publication boundary; no
+// caller can mint a capability without going through the orchestrator's
+// actual baseline and catch-up execution.
+//
+// The capability is concurrency-safe: its consumed, completed, and
+// invalidated flags are accessed via atomic operations or under the
+// controller's lock. The method itself is a simple pointer read (the
+// capability is set once, at the evidence-publication boundary, and is not
+// modified thereafter).
+func (o *CatchUpOrchestrator) PromotionCapability() *lifecycle.PromotionCapability {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.promotionCapability
 }
 
 // CatchUpSessionResult is the structured result of a single Execute

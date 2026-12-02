@@ -552,6 +552,32 @@ type Engine struct {
 	// (the default) disables the barrier; no call is made. The tracker is
 	// set before Start (via SetInitialSyncTracker) and is not mutated after.
 	initialSyncTracker *InitialSyncTracker
+
+	// bootstrapBinding is the concrete controller binding established during
+	// trusted promotion-enabled construction (Milestone 5B, Stage 3D, section
+	// 1). When non-nil, the bootstrap dependency setters (SetBootstrapGuard,
+	// SetBootstrapAuthorizationSource, SetBootstrapAdmissionCheck) reject
+	// incompatible values (a guard or source that is not the bound controller
+	// by concrete pointer identity, or a different admission check; the
+	// original dependency remains in use), and the coherent dependency capture
+	// (captureSweepDependencies) validates the captured authorization source
+	// and guard against the bound controller before use. A nil binding (the
+	// default) preserves the existing mutable-setter behavior (non-promotion
+	// and legacy paths).
+	bootstrapBinding *lifecycle.Controller
+
+	// bootstrapAdmissionToken is the presence marker for a production-wired
+	// bootstrap admission check (Stage 3D, section 2). It is set (to the
+	// package-level admissionToken sentinel) whenever a non-nil admission
+	// check is configured via SetBootstrapAdmissionCheck. When the bootstrap
+	// binding is established, SetBootstrapAdmissionCheck refuses to replace
+	// the production-wired check: the token's non-nil state is the marker
+	// that a bound admission dependency is in use. A closure is not
+	// comparable (Go functions can only be compared to nil), so this
+	// distinct sentinel pointer is the mechanism for "an admission check is
+	// already bound." A nil token (the default) means no admission check has
+	// been wired (lifecycle protection disabled).
+	bootstrapAdmissionToken *struct{}
 }
 
 // New creates an Engine with the given configuration and dependencies.
@@ -640,9 +666,22 @@ func (e *Engine) SetCommitGuard(guard CommitGuard) {
 // between the HTTP fetch and the local insert prevents installation. A nil
 // guard (lifecycle protection disabled) executes the insert directly (legacy
 // behavior preserved). Must be called before Start.
+//
+// When the engine's bootstrap binding is established (SetBootstrapBinding with
+// a non-nil controller, Stage 3D section 1), an incompatible guard (a value
+// that is not the bound *lifecycle.Controller by concrete pointer identity) is
+// explicitly rejected: the setter is a no-op (the original guard remains in
+// use). A compatible guard (the bound controller) is accepted.
 func (e *Engine) SetBootstrapGuard(guard BootstrapGuard) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.bootstrapBinding != nil && guard != e.bootstrapBinding {
+		// The binding is established: reject any value that is not the bound
+		// controller (concrete pointer identity; a concrete type assertion
+		// against an arbitrary interface implementation is avoided — only
+		// the bound controller's concrete pointer is accepted).
+		return
+	}
 	e.bootstrapGuard = guard
 }
 
@@ -659,10 +698,34 @@ func (e *Engine) SetBootstrapGuard(guard BootstrapGuard) {
 // The separation from SetAdmissionCheck is essential: a joining SYNCING replica
 // is authorized for bootstrap fetch but not for ordinary replication, so the
 // two admission paths must be independent.
+//
+// When the engine's bootstrap binding is established (SetBootstrapBinding with
+// a non-nil controller, Stage 3D section 1), admission-check replacement is
+// prevented: a different admission check cannot replace the production-wired
+// bootstrap admission dependency (a no-op; the original admission check
+// remains in use). Re-setting the exact same check value is a no-op (the
+// original remains in use). The admission decision is made by the
+// controller's admission guard at call time; the binding prevents the
+// production-wired check from being silently swapped out after trusted
+// construction.
 func (e *Engine) SetBootstrapAdmissionCheck(check func(ctx context.Context) error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.bootstrapBinding != nil && e.bootstrapAdmissionToken != nil {
+		// The binding is established and a production-wired admission check is
+		// already in use: reject any replacement (a no-op; the original
+		// remains in use). A closure is not comparable (Go functions can only
+		// be compared to nil), so the admission token (a non-nil pointer set
+		// when the production-wired check is first captured) is the presence
+		// marker for the bound admission dependency. Re-setting the same
+		// production-wired check is a no-op as well (the original remains in
+		// use). Setting nil (lifecycle protection disabled) is likewise
+		// rejected: the production-wired admission check must remain in use
+		// after trusted construction.
+		return
+	}
 	e.bootstrapAdmissionCheck = check
+	e.bootstrapAdmissionToken = admissionToken
 }
 
 // SetBootstrapAuthorizationSource configures the production-wired source of the
@@ -672,10 +735,55 @@ func (e *Engine) SetBootstrapAdmissionCheck(check func(ctx context.Context) erro
 // revalidates it at every boundary. A nil source (lifecycle protection
 // disabled) means no context is pinned or revalidated (legacy behavior). Must
 // be called before the bootstrap baseline fetch is used.
+//
+// When the engine's bootstrap binding is established (SetBootstrapBinding with
+// a non-nil controller, Stage 3D section 1), an incompatible source (a value
+// that is not the bound *lifecycle.Controller by concrete pointer identity) is
+// explicitly rejected: the setter is a no-op (the original source remains in
+// use). A compatible source (the bound controller) is accepted.
 func (e *Engine) SetBootstrapAuthorizationSource(src BootstrapAuthorizationSource) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.bootstrapBinding != nil && src != e.bootstrapBinding {
+		return
+	}
 	e.bootstrapAuthSource = src
+}
+
+// BootstrapAuthorizationSource returns the engine's current bootstrap
+// authorization source (a concrete pointer-identity accessor). It is a narrow
+// method used by the reconstruction orchestration (Stage 3D, section 1) to
+// verify that the engine's actual authorization source matches the
+// orchestrator's configured AuthSource. The engine's dependency setters are
+// mutable, so the orchestrator validates at construction and relies on the
+// immutable, coherent dependency bundle (captureSweepDependencies) for
+// in-execution coherence. The returned value is the current pointer; a
+// concurrent setter may replace it after this read.
+func (e *Engine) BootstrapAuthorizationSource() BootstrapAuthorizationSource {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.bootstrapAuthSource
+}
+
+// BootstrapGuard returns the engine's current bootstrap commit guard (a
+// concrete pointer-identity accessor). It is a narrow method used by the
+// reconstruction orchestration (Stage 3D, section 1) to verify that the
+// engine's actual bootstrap guard matches the guard used for guarded
+// evidence publication. The engine's dependency setters are mutable, so the
+// orchestrator validates at construction and relies on the immutable,
+// coherent dependency bundle (captureSweepDependencies) for in-execution
+// coherence. The returned value is the current pointer; a concurrent setter
+// may replace it after this read.
+func (e *Engine) BootstrapGuard() BootstrapGuard {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.bootstrapGuard
 }
 
 // sweepDependencies is the immutable, coherent dependency bundle for a single
@@ -701,14 +809,46 @@ type sweepDependencies struct {
 	bootstrapGuard BootstrapGuard
 }
 
+// admissionToken is the package-level sentinel pointer that marks that a
+// non-nil bootstrap admission check has been configured (Stage 3D, section
+// 2). It is assigned to Engine.bootstrapAdmissionToken whenever a non-nil
+// admission check is set via SetBootstrapAdmissionCheck. Its non-nil state (not
+// its identity) is the marker: when the bootstrap binding is established, a
+// non-nil token means the production-wired admission dependency is in use and
+// must not be replaced. A closure is not comparable (Go functions can only be
+// compared to nil), so this distinct sentinel pointer is the mechanism for
+// "an admission check is already bound."
+var admissionToken = new(struct{})
+
 // captureSweepDependencies captures the three bootstrap engine dependencies
 // into an immutable bundle under the engine's mutex (a single short critical
 // section) and fails closed when any dependency is missing. The strict sweep
-// path requires ALL THREE dependencies to be present; a missing dependency is
-// a fail-closed rejection (OutcomeInvalidInput) before any transfer work.
-// The bundle is used throughout the entire sweep execution invocation, so a
-// concurrent setter that changes a dependency after the capture cannot cause
-// the in-progress invocation to fall back to a legacy passthrough.
+// path (and the guarded evidence publication) requires ALL THREE dependencies
+// to be present; a missing dependency is a fail-closed rejection
+// (OutcomeInvalidInput) before any transfer work or evidence publication.
+// The bundle is used throughout the entire sweep execution invocation or the
+// guarded evidence publication, so a concurrent setter that changes a
+// dependency after the capture cannot cause the in-progress invocation to
+// fall back to a legacy passthrough.
+//
+// Binding validation (Milestone 5B, Stage 3D, section 1): whenever the engine's
+// bootstrap binding is established (bootstrapBinding is non-nil, set during
+// trusted promotion-enabled construction by SetBootstrapBinding), this capture
+// validates the actual authorization source and bootstrap guard against the
+// bound controller by concrete pointer identity BEFORE use: both must be the
+// bound controller (a nil value or a different pointer is rejected). The
+// admission check is a closure (not a pointer to the controller), so it is
+// validated for presence (non-nil) only: the admission decision is made by the
+// controller's admission guard at call time, and the closure's behavior is
+// governed by the controller's own state. A missing dependency or a binding
+// mismatch is a fail-closed rejection before any inventory, fetch,
+// installation, or evidence publication.
+//
+// When no binding exists (the non-promotion and legacy paths), this is the
+// accepted Stage 3C.1 unbound capture: a coherent, immutable bundle of the
+// three dependencies, captured once under the engine's mutex, used throughout
+// the entire sweep execution invocation, with no controller-binding
+// validation. Non-promotion behavior is preserved.
 func (e *Engine) captureSweepDependencies() (*sweepDependencies, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -721,11 +861,104 @@ func (e *Engine) captureSweepDependencies() (*sweepDependencies, error) {
 	if e.bootstrapGuard == nil {
 		return nil, errors.New("sweep: missing required bootstrap dependency: bootstrapGuard")
 	}
+	if e.bootstrapBinding != nil {
+		// The binding is established: validate the actual authorization
+		// source and bootstrap guard against the bound controller (concrete
+		// pointer identity; a different pointer or a nil value is rejected).
+		if e.bootstrapAuthSource != e.bootstrapBinding {
+			return nil, errors.New("sweep: bootstrap authorization source does not match the bound controller (dependency binding mismatch; fail-closed)")
+		}
+		if e.bootstrapGuard != e.bootstrapBinding {
+			return nil, errors.New("sweep: bootstrap guard does not match the bound controller (dependency binding mismatch; fail-closed)")
+		}
+	}
 	return &sweepDependencies{
 		admissionCheck: e.bootstrapAdmissionCheck,
 		authSource:     e.bootstrapAuthSource,
 		bootstrapGuard: e.bootstrapGuard,
 	}, nil
+}
+
+// SetBootstrapBinding establishes the concrete controller binding for the
+// engine's bootstrap dependencies (Milestone 5B, Stage 3D, section 1). It is
+// called during trusted promotion-enabled construction (the
+// CatchUpOrchestrator's constructor) AFTER the construction-time binding
+// validation (validateReconstructionBinding) has confirmed that the engine's
+// actual bootstrap authorization source, bootstrap guard, and the selector's
+// controller all match the expected controller.
+//
+// The method returns an explicit error when the binding cannot be
+// established: a nil ctrl is rejected (the binding is not established; the
+// non-promotion and legacy behavior is preserved), a second call with a
+// different controller is rejected (the original binding remains in use; the
+// binding is established once during trusted construction and is not
+// re-establishable to a different controller), and — critically — the
+// method ATOMICALLY validates the actual dependency bundle under the engine's
+// mutex before establishing the binding. The validation requires, for the
+// expected concrete controller:
+//
+//   - the engine's bootstrap authorization source to be the expected
+//     controller (concrete pointer identity);
+//   - the engine's bootstrap guard to be the expected controller (concrete
+//     pointer identity); and
+//   - the bootstrap admission dependency to be present (non-nil).
+//
+// The binding is established ONLY after this validation succeeds: a
+// validation failure returns an error, leaves the binding unestablished, and
+// changes no dependency. A re-entrant call (the same controller on an
+// already-established binding) is accepted and returns nil.
+//
+// Once established (ctrl is non-nil):
+//   - The bootstrap dependency setters (SetBootstrapGuard,
+//     SetBootstrapAuthorizationSource) reject incompatible values (a value
+//     that is not the bound controller by concrete pointer identity is
+//     explicitly rejected; the original dependency remains in use). A
+//     compatible value (the bound controller) is accepted.
+//   - Admission-check replacement is prevented: a different admission check
+//     cannot replace the production-wired bootstrap admission dependency
+//     after the binding is established (the original admission check remains
+//     in use; re-setting the same value is a no-op).
+//   - The coherent dependency capture (captureSweepDependencies)
+//     validates the captured values against the bound controller before use;
+//     a mismatch is a fail-closed rejection before any inventory, fetch,
+//     installation, or evidence publication.
+//
+// No caller-implemented interfaces are invoked under the engine's mutex: the
+// validation compares concrete pointers and a non-nil flag. The admission
+// dependency is a closure (not a pointer to the controller), so its
+// compatibility is validated for presence only; the admission decision is
+// made by the controller's admission guard at call time (the closure's
+// behavior is governed by the controller's own state, and the controller
+// context is checked at every boundary).
+func (e *Engine) SetBootstrapBinding(ctrl *lifecycle.Controller) error {
+	if ctrl == nil {
+		return errors.New("engine: bootstrap binding: the expected controller is nil (the binding cannot be established; the non-promotion behavior is preserved)")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.bootstrapBinding != nil {
+		// The binding is already established: reject a different controller
+		// explicitly (the original binding remains in use). The same
+		// controller (a re-entrant call) is accepted (idempotent).
+		if e.bootstrapBinding != ctrl {
+			return fmt.Errorf("engine: bootstrap binding: a different binding (%p) is already established; a re-bind to %p is rejected (the original binding remains in use)", e.bootstrapBinding, ctrl)
+		}
+		return nil
+	}
+	// Atomically validate the actual dependency bundle against the expected
+	// controller BEFORE establishing the binding (all pointer-identity and
+	// non-nil checks under e.mu; no caller-implemented interfaces invoked).
+	if e.bootstrapAuthSource != ctrl {
+		return fmt.Errorf("engine: bootstrap binding: the actual bootstrap authorization source (%p) is not the expected controller (%p); the binding is not established", e.bootstrapAuthSource, ctrl)
+	}
+	if e.bootstrapGuard != ctrl {
+		return fmt.Errorf("engine: bootstrap binding: the actual bootstrap guard (%p) is not the expected controller (%p); the binding is not established", e.bootstrapGuard, ctrl)
+	}
+	if e.bootstrapAdmissionCheck == nil {
+		return errors.New("engine: bootstrap binding: the bootstrap admission dependency is missing; the binding is not established")
+	}
+	e.bootstrapBinding = ctrl
+	return nil
 }
 
 // commitUnderGuardedCallback is the guarded-callback adapter that the engine

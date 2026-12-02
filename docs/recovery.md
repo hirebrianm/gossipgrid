@@ -7,21 +7,30 @@ document, see the [concept library](concepts/README.md).
 (2026-11-21, `v0.1.0-alpha.5`) is **implemented and locally tested** (the lifecycle state machine, durable
 epoch binding, epoch fencing, and fail-closed admission). Milestone 5B is **partially implemented**: Stages 0
 (read-only Kubernetes metadata provider), 1A (Kubernetes genesis grant), 1B (operator-authorized genesis
-finalization), and 2 (bootstrap replication admission,
-`FetchBootstrapBaseline` transport-and-commit), 3A (authorized joining, durable binding provenance,
+finalization), and 2 (bootstrap replication admission, backoff, and source failover via
+`ReconstructionCoordinator` — committed `203a933`), 3A (authorized joining, durable binding provenance,
 authenticated source eligibility — committed `e4d09f6`), 3B (deterministic bootstrap-source discovery and
-selection — committed `ab0ba37`), and 3C.1 (bounded, caller-driven bootstrap sweep and progress
-accounting: the `BootstrapSweep` that composes multiple Stage 2 `FetchBootstrapBaseline` page transfers into a
-bounded, resumable inventory sweep pinned to a fixed source and authoritative target — committed `3b40409`,
-CI-validated), Stage 3C.2 (bounded retry coordination, exponential backoff, and authenticated
-source failover via `ReconstructionCoordinator` — committed `203a933`, CI-validated), and Stage 3C.3
-(initial catch-up and completion evidence with private coordinator ownership and execution-context
-enforcement via `CatchUpOrchestrator` — implemented, locally tested) are implemented and locally tested (not yet
-cluster-verified); Stages 3D (synchronization-completion `READY` promotion) and 3E (end-to-end
-Kubernetes reconstruction verification) are designed but not implemented.
+selection — committed `ab0ba37`), 3C.1 (bounded, caller-driven bootstrap sweep — committed `3b40409`),
+3C.2 (bounded retry coordination, backoff, and authenticated source failover via `ReconstructionCoordinator`
+— committed `203a933`), and 3C.3 (initial catch-up and completion evidence via `CatchUpOrchestrator`
+— committed `1be7250`) are implemented, committed, and CI-validated (not yet cluster-verified). Stage 3D
+(synchronization-completion `READY` promotion: session-bound `PromotionCapability` claimed through a
+concrete `ControllerIdentity` binding and established via the restricted
+`PromotionSessionHandle.Complete` at the orchestrator's guarded evidence-publication boundary +
+`PromoteAfterCatchUp`; the production composition function
+`NewControllerWithPromotionSession` returns the controller and a restricted
+`ReconstructionSessionRegistrar`; `Register` validates against the controller's actual current
+bootstrap authority and rejects invalid registration without retiring the existing session; the
+caller context and the controller context are re-checked inside the session mutex immediately
+before the `SYNCING → READY` transition; no test-only minting functions)
+— the controlled promotion and the production orchestration worker
+(`ReconstructionWorker`) are implemented and locally tested (not yet cluster-verified).
+Stage 3E (end-to-end Kubernetes reconstruction verification) is designed but not implemented.
+
 Milestone 5C (operator recovery/reset authorization, catastrophic data-loss handling) is **designed but not
-implemented**. The recovery protocol described below is the **target design** that 5B Stages 3C.3-3E and 5C
-will implement.
+implemented**. The reconstruction workflow through Stage 3D is implemented and locally tested
+(not yet cluster-verified); Stage 3E (end-to-end Kubernetes verification) and Milestone 5C
+(operator recovery) remain planned.
 
 ## Why this matters
 
@@ -35,13 +44,21 @@ Stage 0) is implemented and inactive; the bootstrap replication admission (5B St
 durable binding provenance (5B Stage 3A), deterministic bootstrap-source discovery and selection (5B Stage 3B),
 bounded, caller-driven bootstrap sweep and progress accounting (5B Stage 3C.1), and bounded retry
 coordination, exponential backoff, and authenticated source failover (5B Stage 3C.2) are implemented and locally
-tested; initial catch-up and completion evidence (5B Stage 3C.3) are implemented and locally tested (not yet
-cluster-verified); `READY` promotion (5B Stage 3D), end-to-end Kubernetes reconstruction verification
-(5B Stage 3E), and operator recovery/reset (5C) are designed but not yet implemented. A replaced
-pod does **not** automatically bind its local metadata or reconstruct from a peer: with no
-durable binding, fresh initialized metadata only moves the replica to
-`DISCOVERING` (no binding is created), and a metadata read failure invalidates authority and fails closed without
-necessarily changing the lifecycle state.
+tested; initial catch-up and completion evidence (5B Stage 3C.3) are implemented, locally tested, and
+CI-validated (committed `1be7250`; not yet cluster-verified); controlled `READY` promotion (5B Stage 3D: session-bound
+`PromotionCapability` claimed through a concrete `ControllerIdentity` binding and established via the
+restricted `PromotionSessionHandle.Complete` at the orchestrator's guarded evidence-publication
+boundary; `Register` validates against the controller's actual current bootstrap authority; the
+production composition function `NewControllerWithPromotionSession` returns the controller and a
+restricted `ReconstructionSessionRegistrar`; no test-only minting functions) is implemented and
+locally tested (not yet cluster-verified); end-to-end Kubernetes reconstruction verification (5B Stage 3E) and
+operator recovery/reset (5C) are designed but not yet implemented.
+Metadata observation alone does not create a binding: with no durable binding, fresh initialized
+metadata only moves the replica to `DISCOVERING` (no binding is created), and a metadata read
+failure invalidates authority and fails closed without necessarily changing the lifecycle state.
+The production `ReconstructionWorker` selects an eligible authenticated source, invokes
+`AuthorizeJoin`, drives reconstruction and catch-up, and invokes controlled `READY` promotion.
+When the promotion authority is unavailable, the worker fails closed.
 
 ## Lifecycle state machine (Milestone 5A, implemented)
 
@@ -63,7 +80,7 @@ stateDiagram-v2
   DISCOVERING --> RECOVERY_REQUIRED: Confirmed authorization lockout
   GENESIS --> READY: Genesis finalized (1B)
   GENESIS --> RECOVERY_REQUIRED: Confirmed authorization lockout
-  SYNCING --> READY: Sync complete (3D, planned)
+  SYNCING --> READY: Sync complete (3D, implemented)
   SYNCING --> DISCOVERING: Retry orchestration (planned)
   SYNCING --> RECOVERY_REQUIRED: Binding mismatch
   READY --> DEGRADED: peer partition / sync failure
@@ -73,7 +90,8 @@ stateDiagram-v2
   RECOVERY_REQUIRED --> DISCOVERING: Matching authority restored
   note right of READY
       Legal transitions only; not all exercised in production code (3D
-      promotion is planned). READY and DEGRADED are readiness-eligible.
+      promotion implemented, locally tested; not cluster-verified).
+      READY and DEGRADED are readiness-eligible.
       M5C operator recovery (planned) re-enters DISCOVERING.
   end note
 ```
@@ -82,38 +100,45 @@ stateDiagram-v2
 transition labels short for readability; the authorization and lockout conditions
 behind each transition are:
 
-- **Stage 3B selection is advisory and does not change lifecycle state.** The
++ **Stage 3B selection is advisory and does not change lifecycle state.** The
   `BootstrapSourceSelector` (Stage 3B) picks an eligible, authenticated bootstrap
   source from the current discovery membership; selecting one does not move the
   replica between states. A source's absence alone does not cause a recovery
-  lockout — `SYNCING → DISCOVERING` is a *planned* state transition (for the
-  automatic production orchestration in Stage 3D; Stage 3C.2 and the caller-driven
+  lockout — `SYNCING → DISCOVERING` is a *planned* state transition (not implemented in the
+  production lifecycle; ordinary retry and failover remain within `SYNCING`; Stage 3C.2 and the caller-driven
   initial catch-up of Stage 3C.3 do not transition the lifecycle state; the retry
   is performed by the coordinator re-executing the sweep, not by a state change),
   and `RECOVERY_REQUIRED` is reached only on a *confirmed* lockout, not on
   temporary metadata unavailability.
-- **Genesis-seed restoration** (`DISCOVERING → READY`, Stage 1B) requires
++ **Genesis-seed restoration** (`DISCOVERING → READY`, Stage 1B) requires
   recognized genesis provenance, a matching durable binding, and complete
   authoritative finalization.
-- **Genesis finalization** (`GENESIS → READY`, Stage 1B) requires observation of
++ **Genesis finalization** (`GENESIS → READY`, Stage 1B) requires observation of
   the complete authoritative finalization; a confirmed genesis-authorization
   revocation (`GENESIS → RECOVERY_REQUIRED`) locks the replica out.
-- **Recovery re-evaluation** (`RECOVERY_REQUIRED → DISCOVERING`) requires
++ **Recovery re-evaluation** (`RECOVERY_REQUIRED → DISCOVERING`) requires
   matching restored authority. It must not clear a confirmed genesis-revocation
   lockout merely because cluster/epoch IDs match, and a new epoch alone cannot
   clear a conflicting durable binding.
-- **`SYNCING → READY`** (synchronization complete) is Stage 3D, planned — not
-  automatic; the `SYNCING → DISCOVERING` state transition (for the automatic
-  production retry orchestration) is Stage 3D, planned. Stage 3C.3
++ **`SYNCING → READY`** (synchronization complete) is Stage 3D — the
+  controlled promotion is implemented and locally tested (not yet
+  cluster-verified); the production orchestration worker
+  (`ReconstructionWorker`) is implemented and locally tested (not yet
+  cluster-verified). Ordinary retry and failover remain within `SYNCING`; the
+  `SYNCING → DISCOVERING` state transition is not part of the current 5A state
+  machine (it is shown as a dashed, labeled `planned` edge in the recovery
+  diagram and is not exercised in production code). Restoring matching
+  authority does **not** revive an invalidated reconstruction session.
+  Stage 3C.3
   provides the initial catch-up and completion evidence. Stage 3C.2
   (`ReconstructionCoordinator`) is caller-driven and does not transition the
   lifecycle state; it performs retry by re-executing the sweep (same-source
   retry with preserved cursor, or different-source replacement with empty
   cursor) within the `SYNCING` state.
-- **`READY` and `DEGRADED` are readiness-eligible states**, but actual HTTP
++ **`READY` and `DEGRADED` are readiness-eligible states**, but actual HTTP
   readiness (`/readyz`) also requires the applicable authorization and
   initial-sync gates; `RECOVERY_REQUIRED` returns 503.
-- **M5C operator-controlled recovery** (returning `RECOVERY_REQUIRED` to
++ **M5C operator-controlled recovery** (returning `RECOVERY_REQUIRED` to
   `DISCOVERING`) remains planned.
 
 ## Failure cases
@@ -167,35 +192,35 @@ improvement over treating `all currently reachable pods are empty` as a sufficie
 Milestone 5C adds the operator recovery/reset procedure that returns a `RECOVERY_REQUIRED` replica to `READY`.
 It is **explicit and operator-authorized**: there is **no automatic destructive reset by default**.
 
-- **Explicit operator recovery authorization.** A `RECOVERY_REQUIRED` replica returns to `READY` only after an
++ **Explicit operator recovery authorization.** A `RECOVERY_REQUIRED` replica returns to `READY` only after an
   explicit operator action. The exact mechanism (a dedicated API endpoint vs. a controlled Kubernetes job) is to
   be finalized in the 5C implementation. The RBAC scope is tightly restricted (get + update on the named
   ConfigMap only; no write access to arbitrary cluster resources).
-- **Catastrophic data-loss handling.** A reset is attempted only when every expected identity responds
++ **Catastrophic data-loss handling.** A reset is attempted only when every expected identity responds
   conclusively that all eligible data sources are gone **and** the control-plane metadata permits a reset. The
   preconditions are rechecked immediately before the atomic `resourceVersion` update. If any identity is
   unreachable or ambiguously initialized, the procedure **fails closed** and does not claim all data is lost.
-- **Epoch transitions and stale-data fencing.** A reset establishes a new epoch. Old-epoch replicas are
++ **Epoch transitions and stale-data fencing.** A reset establishes a new epoch. Old-epoch replicas are
   quarantined and never silently rejoin or inject messages into the new epoch. An old-epoch return requires
   explicit operator inspection. The epoch fencing protocol (M5A) prevents an old-epoch replica from reintroducing
   its data: a 409 epoch mismatch is permanent (no retry) and the data is not merged.
-- **Incident and recovery audit information.** A completed reset does not hide history: a persistent, dismissible
++ **Incident and recovery audit information.** A completed reset does not hide history: a persistent, dismissible
   incident banner reports the previous/current epoch, detection time, mode (manual/automatic), and an explicit
   message-loss warning. The ConfigMap records the reset cause and acknowledgment state. The incident remains
   visible in metadata and in structured logs after the service resumes.
-- **No automatic destructive reset by default.** The default safe policy is to **halt for operator
++ **No automatic destructive reset by default.** The default safe policy is to **halt for operator
   authorization**. An optional, explicitly configured automatic reset (a lab-only, opt-in policy with a
   prominently disclosed risk) is a later 5C enhancement, not the default.
 
 ## UX and operations
 
-- A completed reset does not hide history: a persistent, dismissible incident banner reports previous/current epoch,
++ A completed reset does not hide history: a persistent, dismissible incident banner reports previous/current epoch,
   detection time, mode (manual/automatic), and an explicit message-loss warning.
-- Status API and structured logs include epoch, readiness reason, reset cause, and acknowledgment state.
-- Diagnostics should remain available via direct port-forward when the public Service has no ready endpoints.
-- A safe test will deliberately delete all pods with ephemeral volumes, validate fail-closed behavior, then perform a
++ Status API and structured logs include epoch, readiness reason, reset cause, and acknowledgment state.
++ Diagnostics should remain available via direct port-forward when the public Service has no ready endpoints.
++ A safe test will deliberately delete all pods with ephemeral volumes, validate fail-closed behavior, then perform a
   manual reset and confirm the incident persists in metadata.
-- Later opt-in experiment: strict automatic reset gate with explicit operator-configured threshold, conditional
++ Later opt-in experiment: strict automatic reset gate with explicit operator-configured threshold, conditional
   control-plane update, and tests for partitions, racing resets, stale pods, and uncommitted messages.
 
 ## Epoch change behavior (Milestone 5A)
@@ -217,11 +242,11 @@ or inject old-epoch messages into a new one.
 
 A database that predates the lifecycle feature (no `local_metadata` row) is handled gracefully:
 
-- `GetBinding()` returns nil (no error) when no binding row exists.
-- The replica operates in `DISCOVERING` (if metadata is available) or fails closed.
-- No binding is automatically created; the operator must explicitly bind the database to a cluster epoch
++ `GetBinding()` returns nil (no error) when no binding row exists.
++ The replica operates in `DISCOVERING` (if metadata is available) or fails closed.
++ No binding is automatically created; the operator must explicitly bind the database to a cluster epoch
   (reserved for future milestones).
-- All existing Milestone 4 behavior is preserved when lifecycle protection is disabled (the default).
++ All existing Milestone 4 behavior is preserved when lifecycle protection is disabled (the default).
 
 ## Lifecycle recovery sequence (Milestone 5B/5C, designed)
 
@@ -230,7 +255,7 @@ retrieval example, and the two admission outcomes — is shown below (the author
 `lifecycle-recovery-sequence.mmd` source embedded natively). It is **not** a single implemented end-to-end
 reconstruction workflow: the three parts are independent examples.
 
-- **New pod, no binding (implemented).** A metadata read failure (missing or invalid) invalidates the
++ **New pod, no binding (implemented).** A metadata read failure (missing or invalid) invalidates the
   authoritative observation and fails closed; it does **not** necessarily change the lifecycle machine state.
   `RECOVERY_REQUIRED` is an authorization lockout that can result from a confirmed local-binding/metadata
   mismatch or a confirmed same-epoch genesis authorization revocation. Neither condition establishes
@@ -239,16 +264,15 @@ reconstruction workflow: the three parts are independent examples.
   selected, no READY promotion. A matching authoritative observation can permit re-evaluation to
   `DISCOVERING`; an unchanged, revoked genesis-authorization observation does not. Authorized joining is
   **Stage 3A (implemented)**, **Stage 3C.1 (implemented)**, and **Stage 3C.2 (implemented)**; the full
-  reconstruction orchestration (catch-up,
-  `READY` promotion) is **Stage 3D (planned)**; Stage 3C.3 provides the initial catch-up and
-  completion evidence.
-- **Independent Stage 2 example (implemented, explicit prerequisites).** This assumes a caller-supplied
+  reconstruction orchestration (catch-up, `READY` promotion) is **Stage 3D** (implemented and locally
+  tested; not yet cluster-verified); Stage 3C.3 provides the initial catch-up and completion evidence.
++ **Independent Stage 2 example (implemented, explicit prerequisites).** This assumes a caller-supplied
   eligible source and all required authorization prerequisites: the requester is already durably bound and
   `SYNCING`, the source is `READY` or `DEGRADED`, and the cluster and epoch match. The two private bootstrap
   retrieval endpoints are the inventory endpoint `GET /internal/sync/ids` and the bounded message-fetch
   endpoint `POST /internal/sync/messages`. The guarded installation leaves the replica in `SYNCING` (no
   automatic source selection, no automatic binding, no automatic READY promotion).
-- **Independent admission examples (implemented; not a temporal transition).** For well-formed epoch
++ **Independent admission examples (implemented; not a temporal transition).** For well-formed epoch
   headers, a `SYNCING` (unready) receiver rejects ordinary replication with **503** and an
   otherwise-authorized receiver with a mismatched epoch rejects with **409** (the epoch-fencing mechanism,
   M5A). Both preserve the no-merge guarantee: the peer's data is not merged into the receiver.
@@ -302,9 +326,9 @@ sequenceDiagram
 
 mTLS proves that a peer is an authorized workload within the trust domain. It does **not** prove:
 
-- That the peer's local database belongs to the same cluster epoch.
-- That the peer has not been replaced with a new pod carrying old-epoch data from an `emptyDir` volume.
-- That the cluster metadata has not changed to a new epoch since the peer last synchronized.
++ That the peer's local database belongs to the same cluster epoch.
++ That the peer has not been replaced with a new pod carrying old-epoch data from an `emptyDir` volume.
++ That the cluster metadata has not changed to a new epoch since the peer last synchronized.
 
 Epoch fencing (Milestone 5A) adds a second layer: even if a peer is mTLS-authorized, its data is not merged unless
 its epoch context matches the local binding. This is a **fencing** mechanism, not an authentication mechanism —
@@ -322,9 +346,9 @@ using a stale epoch.
 
 The epoch ID (a UUID or similar unique identifier) is **metadata**, not a credential. It is:
 
-- Visible in peer status responses and HTTP headers.
-- Not signed, not encrypted, not hashed.
-- Not a bearer token: possessing an epoch ID does not grant access to any resource.
++ Visible in peer status responses and HTTP headers.
++ Not signed, not encrypted, not hashed.
++ Not a bearer token: possessing an epoch ID does not grant access to any resource.
 
 Authorization is established by mTLS (client certificate) + identity policy (SAN, EKU, StatefulSet name). The epoch
 ID only determines whether the data from an authenticated peer is eligible for merging.
@@ -338,7 +362,7 @@ testbed intentionally provides.
 
 **Milestone 5A limitations (by design; 5B and 5C add the missing pieces):**
 
-- **Corrected failure-model boundary (2026-11-23).** A transient metadata/peer unavailability marks authority
++ **Corrected failure-model boundary (2026-11-23).** A transient metadata/peer unavailability marks authority
   `invalid` and fails closed (503) but does **not** enter `RECOVERY_REQUIRED` and records **no** data-loss
   incident. `RECOVERY_REQUIRED` is an authorization lockout that can result from a confirmed local-binding/
   metadata mismatch or a confirmed same-epoch genesis authorization revocation. Neither condition establishes
@@ -350,29 +374,39 @@ testbed intentionally provides.
   epoch and the legitimate restoration of the pending grant). The epoch is never silently reset. Confirmed
   catastrophic loss is handled **only** by 5C. See
   [lifecycle-metadata-and-genesis.md](lifecycle-metadata-and-genesis.md#4-transient-versus-catastrophic-metadata-failure).
-- The production Kubernetes metadata provider is implemented and wired into the application. It is opt-in and
++ The production Kubernetes metadata provider is implemented and wired into the application. It is opt-in and
   requires both lifecycle enforcement and Kubernetes metadata configuration to be enabled
   (`GOSSIPGRID_LIFECYCLE_ENABLED=true` and `GOSSIPGRID_LIFECYCLE_METADATA_KUBERNETES=true`); the default
   configuration does not activate it, in which case the controller uses a no-op source that always reports
   metadata unavailable. When lifecycle enforcement is enabled without an authoritative metadata source,
   admission fails closed. The provider is not yet cluster-verified.
-- No automatic genesis: a fresh replica with no binding cannot automatically initialize an empty epoch.
++ No automatic genesis: a fresh replica with no binding cannot automatically initialize an empty epoch.
   *(5B Stages 1A and 1B already implement operator-controlled genesis authorization and finalization.
   Stage 3C.2 (implemented) adds bounded retry coordination and authenticated source failover; Stage 3C.3
   (implemented) adds the caller-driven initial catch-up and completion evidence; Stage 3D adds the
-  controlled READY promotion; 5C adds operator recovery.)*
-- No automatic epoch reset: a `RECOVERY_REQUIRED` replica cannot automatically return to `READY`; operator
+  controlled READY promotion (session-bound `PromotionCapability` claimed through a concrete
+  `ControllerIdentity` binding and established via the restricted
+  `PromotionSessionHandle.Complete`; `Register` validates against the controller's actual current
+  bootstrap authority; the production composition function
+  `NewControllerWithPromotionSession` returns the controller and a restricted
+  `ReconstructionSessionRegistrar`; no test-only minting functions); 5C adds operator recovery.)*
++ No automatic epoch reset: a `RECOVERY_REQUIRED` replica cannot automatically return to `READY`; operator
   intervention is required. *(5C adds the explicit operator recovery procedure.)*
-- No snapshot transfer orchestration: the initial data baseline (the path from `SYNCING` to `READY`) is not yet
-  implemented as a scheduled sweep; `SetReady` is provided for test purposes. The transport-and-commit mechanism
++ No snapshot transfer orchestration in 5A alone: the initial data baseline (the path from `SYNCING` to `READY`)
+  is implemented in 5B Stages 3C–3D as a scheduled, caller-driven sweep. The transport-and-commit mechanism
   (`FetchBootstrapBaseline`) is implemented, committed, and locally tested in 5B Stage 2; authorized joining
   (Stage 3A), deterministic bootstrap-source discovery and selection (Stage 3B), and the bounded, caller-driven
   bootstrap sweep and progress accounting (Stage 3C.1), and bounded retry coordination with source failover
   (Stage 3C.2), and the caller-driven initial catch-up and completion evidence (Stage 3C.3, implemented,
   locally tested, not yet cluster-verified) are also implemented. *(Stage 3D adds the
-  synchronization-completion `READY` promotion; the production orchestration that schedules the catch-up
-  is Stage 3D.)*
-- 5A alone does **not** make GossipGrid safe for catastrophic cluster recovery. It provides the fencing and
+  synchronization-completion `READY` promotion (session-bound `PromotionCapability` claimed through a
+  concrete `ControllerIdentity` binding and established via the restricted
+  `PromotionSessionHandle.Complete`; `Register` validates against the controller's actual current
+  bootstrap authority; the production composition function
+  `NewControllerWithPromotionSession` returns the controller and a restricted
+  `ReconstructionSessionRegistrar`; no test-only minting functions); the production orchestration
+  worker that schedules the catch-up is Stage 3D (implemented, locally tested, not yet cluster-verified).)*
++ 5A alone does **not** make GossipGrid safe for catastrophic cluster recovery. It provides the fencing and
   admission framework; the full recovery protocol requires the 5B metadata provider (wired into the running
   application), retry coordination and catch-up orchestration, and the 5C operator recovery procedures.
 
@@ -389,13 +423,13 @@ metadata are not corrupted by the rollback.
 
 ### Preconditions
 
-- A 7B staging cluster (lifecycle enforcement enabled, `GOSSIPGRID_LIFECYCLE_ENABLED=true`) with all five
++ A 7B staging cluster (lifecycle enforcement enabled, `GOSSIPGRID_LIFECYCLE_ENABLED=true`) with all five
   replicas `READY`, a known authoritative `ClusterID`/`EpochID` in the ConfigMap
   `gossipgrid-cluster-metadata`, and a known message count (recorded before the experiment).
-- A 7A image (lifecycle disabled) published to the private GitLab registry and referenced by digest in
++ A 7A image (lifecycle disabled) published to the private GitLab registry and referenced by digest in
   the k8s-gitops repository (the Argo CD Application can roll back to it).
-- The Argo CD Application in the k8s-gitops repository is in `Healthy`/`Synced` state.
-- No in-flight writes (quiesce the public API for the duration of the experiment).
++ The Argo CD Application in the k8s-gitops repository is in `Healthy`/`Synced` state.
++ No in-flight writes (quiesce the public API for the duration of the experiment).
 
 ### Procedure
 
@@ -406,68 +440,68 @@ metadata are not corrupted by the rollback.
    (or the Helm `values-7b.yaml` image tag) to the 7A image digest. Commit and push. Argo CD reconciles
    the cluster to the 7A image. The StatefulSet performs a rolling update.
 3. **Observe the 7A transition.** As each 7B pod is replaced by a 7A pod:
-   - The new 7A pod starts with lifecycle disabled (`GOSSIPGRID_LIFECYCLE_ENABLED=false`).
-   - The 7A pod's `GET /internal/status` response has **no** lifecycle envelope headers (lifecycle
+   + The new 7A pod starts with lifecycle disabled (`GOSSIPGRID_LIFECYCLE_ENABLED=false`).
+   + The 7A pod's `GET /internal/status` response has **no** lifecycle envelope headers (lifecycle
      disabled → `setResponseEpochEnvelope` is not called).
-   - A 7B peer (still `READY`, lifecycle enabled) that attempts to sync from the new 7A pod **rejects**
+   + A 7B peer (still `READY`, lifecycle enabled) that attempts to sync from the new 7A pod **rejects**
      the 7A pod as a synchronization source (the lifecycle-enabled client validates the response envelope;
      a legacy peer without the envelope is rejected). This is the **expected** M5A behavior: a
      lifecycle-enabled replica does not ingest data from a peer that does not run the epoch-fencing
      protocol.
-   - The 7A pod does **not** attempt to read or modify the ConfigMap (the 7A build has no
+   + The 7A pod does **not** attempt to read or modify the ConfigMap (the 7A build has no
      `MetadataSource` wired; the lifecycle controller is not started).
 4. **Verify the 7A cluster is functional.** After all five pods are 7A:
-   - All five replicas are `READY` (lifecycle disabled → no lifecycle state; the readiness probe returns
+   + All five replicas are `READY` (lifecycle disabled → no lifecycle state; the readiness probe returns
      200).
-   - The public API accepts writes (no lifecycle gating).
-   - The message count from `GET /api/diagnostics` on each 7A pod is **zero** (the `emptyDir` was lost
+   + The public API accepts writes (no lifecycle gating).
+   + The message count from `GET /api/diagnostics` on each 7A pod is **zero** (the `emptyDir` was lost
      during the pod replacement; the 7A image does not import the 7B message set).
-   - The ConfigMap `gossipgrid-cluster-metadata` is **unchanged** (the 7A pods do not read or write it).
+   + The ConfigMap `gossipgrid-cluster-metadata` is **unchanged** (the 7A pods do not read or write it).
 5. **Roll forward to 7B (recovery).** Update the Argo CD Application to the 7B image digest. Argo CD
    reconciles. Each 7B pod:
-   - Starts with lifecycle enabled, reads the ConfigMap (the authoritative metadata is unchanged from
+   + Starts with lifecycle enabled, reads the ConfigMap (the authoritative metadata is unchanged from
      step 1), binds its `local_metadata` to the recorded `ClusterID`/`EpochID`.
-   - Enters `SYNCING` (no local data, the `emptyDir` was lost) and attempts to bootstrap from an eligible
+   + Enters `SYNCING` (no local data, the `emptyDir` was lost) and attempts to bootstrap from an eligible
      peer. **No eligible 7B source exists yet** (all peers are 7A or just-restarted 7B pods with empty
      `emptyDir`), so the pod stays in `SYNCING` or transitions to `RECOVERY_REQUIRED`.
-   - **This is the expected behavior for this experiment**: the rollback to 7A and the return to 7B does
+   + **This is the expected behavior for this experiment**: the rollback to 7A and the return to 7B does
      **not** restore the 7B message set (the data was in `emptyDir` and was lost). The cluster is
      **available** (replicas can accept new writes) but the **pre-rollback message set is lost**. This is
      the intended, documented behavior of the ephemeral-storage architecture.
 6. **Record the outcome.** Document:
-   - The ConfigMap state (should be unchanged from step 1).
-   - The message count on each 7B pod (expected: zero, or the count of messages written during the 7A
+   + The ConfigMap state (should be unchanged from step 1).
+   + The message count on each 7B pod (expected: zero, or the count of messages written during the 7A
      window if writes were not fully quiesced).
-   - The Argo CD Application history (rollback + forward).
-   - Any `RECOVERY_REQUIRED` replicas and the operator action required to return them to `READY`
+   + The Argo CD Application history (rollback + forward).
+   + Any `RECOVERY_REQUIRED` replicas and the operator action required to return them to `READY`
      (in this case: no data to recover; the operator can authorize a new epoch reset via 5C, or simply
      accept the empty cluster and continue).
 
 ### Expected results (the test is a pass if all of the following hold)
 
-- The rollback to 7A is **safe**: no crash, no corruption of the ConfigMap, no data written to the
++ The rollback to 7A is **safe**: no crash, no corruption of the ConfigMap, no data written to the
   ConfigMap by the 7A pods.
-- The 7A cluster is **functional**: all replicas ready, public API accepting writes.
-- The lifecycle-enabled 7B peers (during the rolling update) **reject** the 7A pods as synchronization
++ The 7A cluster is **functional**: all replicas ready, public API accepting writes.
++ The lifecycle-enabled 7B peers (during the rolling update) **reject** the 7A pods as synchronization
   sources (the M5A envelope validation works as designed).
-- The roll-forward to 7B does **not** restore the pre-rollback message set (the `emptyDir` data is
++ The roll-forward to 7B does **not** restore the pre-rollback message set (the `emptyDir` data is
   lost; this is the documented ephemeral-storage limitation).
-- The ConfigMap is **unchanged** throughout (the 7A pods do not interact with it; the 7B pods read it
++ The ConfigMap is **unchanged** throughout (the 7A pods do not interact with it; the 7B pods read it
   but do not modify it during the bootstrap attempt).
-- The Argo CD Application is in `Healthy`/`Synced` state after the forward.
++ The Argo CD Application is in `Healthy`/`Synced` state after the forward.
 
 ### What this experiment does NOT test
 
-- **Catastrophic data-loss recovery** (the 5C operator reset procedure). The experiment demonstrates
++ **Catastrophic data-loss recovery** (the 5C operator reset procedure). The experiment demonstrates
   that the rollback is safe and reversible, but the pre-rollback data is lost (the `emptyDir`
   architecture). The 5C procedure (operator-authorized epoch reset, incident audit) is a separate
   experiment in M9.
-- **Bootstrap from surviving 7B peers.** In this experiment, all pods are replaced during the rolling
++ **Bootstrap from surviving 7B peers.** In this experiment, all pods are replaced during the rolling
   update, so no 7B peer survives to serve a bootstrap baseline. A variant of this experiment (roll
   back only 2 of 5 pods, leaving 3 7B pods `READY`) would test the bootstrap path: the 2 replaced
   pods would enter `SYNCING` and bootstrap from the 3 surviving 7B peers. This variant is a
   **separate** M9 experiment.
-- **The 7A→7B migration procedure** (the operator-orchestrated export/import described in
++ **The 7A→7B migration procedure** (the operator-orchestrated export/import described in
   [lifecycle-metadata-and-genesis.md](lifecycle-metadata-and-genesis.md#6-migration-from-the-current-staging-7a--7b)).
   This rollback experiment is a **simpler** scenario (no export/import, just an image rollback); the
   full migration is a separate M9 experiment.
@@ -476,17 +510,17 @@ metadata are not corrupted by the rollback.
 
 This experiment is one of several planned M9 experiments:
 
-- **Pod loss and recovery** (delete 1 of 5 pods; verify the remaining 4 converge; verify the replaced
++ **Pod loss and recovery** (delete 1 of 5 pods; verify the remaining 4 converge; verify the replaced
   pod joins via bootstrap or stays unready).
-- **Partition and reconnection** (network-impair one pod; verify the others remain responsive; reconnect
++ **Partition and reconnection** (network-impair one pod; verify the others remain responsive; reconnect
   and verify convergence).
-- **Full-pod-loss and fail-closed** (delete all 5 pods; verify no replica claims genesis; verify the
++ **Full-pod-loss and fail-closed** (delete all 5 pods; verify no replica claims genesis; verify the
   ConfigMap is intact; perform a 5C operator reset).
-- **GitOps rollback** (this experiment: roll back the image via Argo CD; verify the rollback is safe
++ **GitOps rollback** (this experiment: roll back the image via Argo CD; verify the rollback is safe
   and the ConfigMap is unchanged).
-- **Live certificate rotation** (rotate the workload CA; verify new connections use the new certs
++ **Live certificate rotation** (rotate the workload CA; verify new connections use the new certs
   without pod restarts).
-- **Metrics and FIPS profile verification** (collect gossip/anti-entropy metrics; verify the FIPS
++ **Metrics and FIPS profile verification** (collect gossip/anti-entropy metrics; verify the FIPS
   module is enabled at runtime).
 
 All M9 experiments are **planned, not performed** as of this document. They will be executed when

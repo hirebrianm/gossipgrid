@@ -28,9 +28,18 @@ that composes multiple Stage 2 `FetchBootstrapBaseline` page transfers into a bo
 inventory sweep pinned to a fixed source and authoritative target, with 9 typed outcomes,
 in-memory cursor progression, and concurrent-execution busy-rejection), and Stage 3C.2 (bounded retry
 coordination, exponential backoff, and authenticated source failover via `ReconstructionCoordinator`)
-are implemented and locally tested; Stage 3C.3 (the caller-driven initial catch-up and completion
-evidence via `CatchUpOrchestrator`) is implemented, locally tested, and not yet cluster-verified;
-Stage 3D (synchronization-completion `READY` promotion) is designed but not implemented.
+are implemented, committed, and CI-validated; Stage 3C.3 (the caller-driven initial catch-up and
+completion evidence via `CatchUpOrchestrator`) is implemented, committed, and CI-validated
+(`1be7250`); Stage 3D (synchronization-completion `READY` promotion: the session-bound
+`PromotionCapability` one-shot capability minted by the real `CatchUpOrchestrator` at its guarded
+evidence-publication boundary and the `PromoteAfterCatchUp` atomic promotion boundary) — the
+controlled promotion is implemented and locally tested (not yet cluster-verified); the production
+orchestration worker (`ReconstructionWorker`: a single context-owned goroutine driving authorized
+join and reconstruction through the actual `AuthorizeJoin`, `CatchUpOrchestrator`, and
+`PromoteAfterCatchUp` paths with a cancellable timer, bounded backoff, a retained orchestrator,
+and fail-closed behavior on terminal conditions) is implemented and locally tested (not yet
+cluster-verified); Stage 3E (end-to-end Kubernetes reconstruction verification) is designed but
+not implemented.
 
 This document supersedes the `Milestone 5B` and `Milestone 5C` sections of
 [architecture.md](architecture.md) where the two disagree. For a learning-oriented walkthrough of
@@ -1247,10 +1256,12 @@ through the migration).
 - Bounded bootstrap sweep and progress accounting (Stage 3C.1, implemented).
 - Bounded retry coordination, backoff, and authenticated source failover (`ReconstructionCoordinator`; Stage 3C.2, implemented).
 - The initial catch-up and completion evidence (`CatchUpOrchestrator`; Stage 3C.3, implemented,
-  locally tested, not yet cluster-verified).
-- Synchronization-completion `READY` promotion from `SYNCING` (Stage 3D, planned).
-- Production orchestration worker (automatic, background scheduling of the catch-up; the Stage
-  3C.3 catch-up is caller-driven and has no background worker).
+  committed, and CI-validated).
+- Synchronization-completion `READY` promotion from `SYNCING` (Stage 3D, implemented and
+  locally tested; see [Stage 3D — controlled READY promotion](#stage-3d--controlled-ready-promotion)).
+- Production orchestration worker (`ReconstructionWorker`: automatic, background scheduling
+  of the catch-up and `READY` promotion; implemented and locally tested; not yet
+  cluster-verified).
 - M5C operator recovery.
 - K8s metadata-schema or RBAC changes.
 - Helm chart or CI changes.
@@ -1457,3 +1468,512 @@ Stage 3C.2 orchestration layer (`ReconstructionCoordinator`) can act on without 
   ineligible-but-authenticated peer.
 
 All tests are deterministic and run under `go test` and `go test -race` as part of `make qa`.
+
+## Stage 3D — controlled READY promotion
+
+### Design
+
+Stage 3D implements the controlled promotion boundary: the mechanism by which a
+join-provenance `SYNCING` replica is promoted to `READY` after its baseline and
+catch-up reconstruction have been established as complete by the actual local
+`CatchUpOrchestrator` (Stage 3C.3).
+
+The promotion is **not** performed by `SetReady` (which requires genesis
+provenance for initial promotion) or by an automatic background worker. It is
+an explicit, gated, process-local operation: `PromoteAfterCatchUp`, which
+requires a session-bound `PromotionCapability` minted by the actual
+`CatchUpOrchestrator` at its guarded evidence-publication boundary.
+
+### PromotionCapability
+
+The `PromotionCapability` (in `internal/lifecycle/promotion_authority.go`) is a
+**process-local, one-shot, session-bound capability** that authorizes a single
+`SYNCING → READY` promotion for a join-provenance replica. It is the only
+mechanism by which a join-provenance `SYNCING` replica may be promoted to
+`READY` after catch-up completion.
+
+**Trust boundary (accurate, limited claim):** this is an in-process, Go-level
+protection against accidental or unauthorized use of ordinary APIs. It is **not**
+a claim of protection against arbitrary malicious Go code that controls trusted
+process internals (which could, for example, call unexported methods from within
+the lifecycle package or forge a capability via reflection). The protection
+rests on:
+
+- The capability struct (`promotionCapabilityInner`) is private to the
+  lifecycle package. No external package can construct a `*PromotionCapability`
+  directly.
+- The only establishment path is the restricted
+  `PromotionSessionHandle.Complete` method, called by the
+  `CatchUpOrchestrator` at its guarded evidence-publication boundary (inside
+  the `CommitUnderBootstrapAuthorization` callback), after actual baseline and
+  catch-up execution. No test-only minting function or test build tag is used:
+  the integration tests use the genuine production composition API
+  (`NewControllerWithPromotionSession` + `ReconstructionSessionRegistrar`).
+- A caller holding only a `*lifecycle.Controller` reference has **no exported
+  method** to establish completion or mint a capability. The
+  `ReconstructionSessionRegistrar` is returned only by
+  `NewControllerWithPromotionSession` and is not obtainable through any
+  `Controller` accessor.
+- There is **no** exported `NewPromotionAuthority` or equivalent method on the
+  controller. There is **no** caller-supplied orchestrator view, diagnostic
+  snapshot, or completion boolean that the controller trusts as proof of
+  completion.
+- **Registration is authorization-gated:** `Register` acquires `c.mu` and then
+  `m.mu` (the established order) and validates the registration against the
+  controller's actual current authorization snapshot
+  (`authorizationSnapshotLocked`): lifecycle enabled, not stopped, state
+  exactly `SYNCING`, fresh valid non-stale metadata, initialized (with the
+  complete finalized-genesis invariant where applicable), a valid cached join
+  binding whose `LocalNodeID` matches the registering local replica, and a
+  target whose cluster and epoch match the authoritative metadata. A
+  malformed binding, uninitialized or incomplete metadata, a stale authority,
+  or a cancelled/stopped controller context rejects the registration — and an
+  invalid registration **does not retire** the existing active session.
+- **Orchestrator construction is identity-gated:** the
+  `CatchUpOrchestratorConfig` requires a `ControllerIdentity` (a process-local
+  token carrying the concrete `*Controller` pointer) whenever a
+  `PromotionSessionHandle` is present. `NewCatchUpOrchestrator` first calls
+  `validateReconstructionBinding`: it verifies, by concrete pointer identity,
+  that the registered session's controller equals the selector's privately
+  retained controller, the engine's current bootstrap authorization source,
+  and the engine's current bootstrap guard, and that the engine's bootstrap
+  authorization source equals the orchestrator's configured `AuthSource` (a
+  nil identity is rejected; a mismatch between any of the actual
+  reconstruction dependencies and the session's controller is rejected before
+  any session claim). It then calls `ClaimOwnership` with that identity: it
+  rejects a nil identity (`ErrPromotionIdentityMissing`), rejects a session
+  whose actual controller pointer differs from the identity's controller (a
+  session registered for controller A cannot be claimed by an orchestrator
+  built with controller B, even with matching diagnostic IDs and targets),
+  and requires the session to be pending and unclaimed. A rejected
+  construction does not claim the session (the session remains pending and
+  unclaimed); a second orchestrator cannot claim the same session. The
+  registrar itself is never exposed through a `Controller` accessor.
+
+**Capability ownership and binding:** the capability is bound to four things:
+
+1. **The specific controller instance** (concrete pointer identity, carried
+   process-locally by the `ControllerIdentity` token — a non-exported wrapper
+   whose only field is the `*Controller` pointer). A capability minted by one
+   controller is rejected on another controller
+   (`ErrPromotionWrongController`), checked before any session completion state
+   is inspected. The orchestrator's construction verifies, by pointer identity
+   (`validateReconstructionBinding`), that the session's controller equals the
+   selector's controller, the engine's bootstrap authorization source, and the
+   engine's bootstrap guard; a session registered for controller A cannot be
+   claimed by an orchestrator whose reconstruction dependencies are wired to
+   controller B, even when all diagnostic IDs and target strings match
+   (`ErrPromotionIdentityMissing` if the identity is absent; the claim is
+   rejected when the controller pointers differ).
+2. **The actual local replica** (the `LocalNodeID` the orchestrator was
+   constructed with). A capability for a different replica is rejected.
+3. **The actual reconstruction session identity** (a unique process-local
+   pointer identity — the `*reconstructionSession` object, not the diagnostic
+   session ID string alone). The controller tracks the active session pointer
+   (`c.activeSession`). A capability whose session pointer does not match the
+   controller's current active session is rejected
+   (`ErrPromotionWrongSession`): completion from one session cannot authorize
+   another, even when controller, cluster, and epoch otherwise match.
+   Registering a new session (through the restricted registrar) retires
+   (invalidates) the previous session's capability; reusing a diagnostic
+   session identifier does not revive an old capability.
+4. **The original authoritative cluster and epoch** (the pinned target). The
+   target is verified against the current authoritative metadata at promotion
+   time.
+
+**Completion establishment:** the capability is established **only** at the
+`CatchUpOrchestrator`'s guarded evidence-publication boundary — inside the
+`CommitUnderBootstrapAuthorization` callback, after the `CatchUpCompletionEvidence`
+and the `PhaseCatchUpCompleted` phase have been committed under valid local
+authorization. The orchestrator calls `SessionHandle.Complete(execCtx)`, a
+context-aware operation that re-checks the bounded execution context **inside**
+the session mutex (before the state transition) and requires the controller's
+own context to remain live; a cancellation or deadline while awaiting the
+session lock must not establish completion. **`Complete` returns nil capability
+on every rejected completion** (caller cancellation, deadline expiration,
+cancelled controller context, invalidated session, retired session, consumed
+session, and unexpected state); the preallocated capability is returned **only**
+after a successful pending→completed transition or a valid idempotent
+completion of an already-completed session. On rejection the orchestrator's
+`promotionCapability` stays nil — the published historical evidence is retained
+but the `PromotionCapability` accessor reports no usable promotion authority.
+A second `Complete` on a completed session is idempotent (same capability, no
+error); an invalidated or consumed session is rejected with the corresponding
+typed error (`ErrPromotionSessionInvalidated`, `ErrPromotionAlreadyConsumed`)
+and no new completion authority is ever minted from a terminal state. A
+permanently rejected completion (an invalidated or retired session, or a
+consumed capability) **latches the rejection in the orchestrator** (the
+`completionRejected` flag): subsequent `Execute` invocations return the latched
+rejection without re-entering the publication callback (no repeated evidence
+publication for a permanently retired session). A temporary rejection (a
+context cancellation or deadline expiration) does not latch: a later valid
+invocation can resume the publication. No caller can establish completion
+without going through the orchestrator's actual baseline and catch-up execution.
+The session handle is retained privately by the orchestrator's config; it is
+not obtainable through any `Controller` accessor.
+
+**Diagnostic evidence is not authority:** the `CatchUpCompletionEvidence`
+(in `internal/antientropy`) is a diagnostic snapshot: it records what the
+orchestrator observed (cluster, epoch, session ID, source pod IDs). It carries
+**no** authority. A caller with copied diagnostic evidence (even fully
+populated, matching the real cluster and epoch) has no API path to authorize
+promotion: `PromoteAfterCatchUp` requires a `*PromotionCapability`, which the
+caller cannot construct (the struct is private) or obtain without the real
+orchestrator's evidence-publication boundary.
+
+**Invalidate and consume (single atomic state machine):**
+
+The capability's state (completed / invalidated / consumed) is a single
+authoritative synchronization mechanism: a `promotionState` struct embedding
+an `atomic.Int32`. All transitions are atomic CAS operations; no lock is
+acquired inside a transition. The state machine is:
+
+```text
+pending ──CAS──▶ completed ──CAS──▶ consumed
+     │                 │
+     └──CAS──▶ invalidated ┘
+```
+
+- **Invalidate:** a confirmed different target observed by the orchestrator
+  permanently invalidates the session. The orchestrator calls
+  `SessionHandle.Invalidate()` (which performs a CAS from `pending` or
+  `completed` to `invalidated`; no lock is acquired) when it latches the
+  invalidation. The call is made **immediately** after releasing the
+  orchestrator mutex — there is no interval between the orchestrator's
+  invalidation decision and the capability's invalidation. Restoration of the
+  original target does **not** revive an invalidated session: the state is
+  latched. A temporary authorization loss does **not** invalidate the
+  capability (it prevents promotion without permanently invalidating the
+  session).
+- **Consume:** the state is transitioned from `completed` to `consumed` via a
+  single CAS at the moment the promotion transition succeeds (under `c.mu`).
+  A second call with the same capability is rejected with
+  `ErrPromotionAlreadyConsumed` **before** ordinary lifecycle-state rejection:
+  a replay of a consumed capability is rejected as a replay, not as a state
+  mismatch.
+
+**Key properties:**
+
+- **No caller-provided completion:** the capability carries no flag a
+  caller could set. The state is transitioned to `completed` only by the
+  session handle's `Complete` method, called by the orchestrator at the
+  evidence-publication boundary (not by a caller to `PromoteAfterCatchUp`).
+  The exported `PromotionCapability` type has no `Complete` or `Invalidate`
+  method: those are private to the lifecycle package, reachable only through
+  the `PromotionSessionHandle`.
+- **No promotion from copied or fabricated evidence:** a value copy of the
+  evidence structure (or any diagnostic snapshot) carries no authority. Only
+  the capability token, minted by the actual orchestrator, authorizes the
+  promotion.
+- **No reusable authorization surviving a process restart:** the capability is
+  in-memory only. A new process creates a new controller; the previous
+  process's capabilities are gone.
+- **No remote API:** the capability is never serialized, sent over the network,
+  or exposed through an HTTP endpoint.
+- **One-shot consumption:** the state is transitioned to `consumed` atomically
+  (via CAS) at the moment the promotion transition succeeds. Once consumed,
+  the state is never reversed.
+
+### PromoteAfterCatchUp
+
+`PromoteAfterCatchUp` (in `internal/lifecycle/promotion_authority.go`) performs
+the controlled, atomic `SYNCING → READY` promotion. The entire evaluation, the
+transition, and the capability consumption are performed under a single chain
+of locks (`c.mu.Lock → m.mu.Lock → s.mu.Lock`, the established write-lock order
+with the session lock at the innermost position). **No** arbitrary
+caller-implemented interfaces are called while holding these locks. No network
+I/O, no SQLite write, and no coordinator execution are performed inside the
+session critical section. The session mutex (`s.mu`) serializes the
+check-and-consumption against a concurrent invalidation: if invalidation wins
+the session lock, the consumption fails and no `READY` transition occurs; if
+promotion wins, the invalidation observes the consumed state and does not
+revive the session. A confirmed target mismatch at promotion time (fresh
+authoritative metadata establishes a different target) permanently invalidates
+the session under the same synchronization boundary.
+
+**Lock ordering (complete):** the complete lock ordering involving the
+controller, machine, session handle, and orchestrator:
+
+1. `c.mu → m.mu → s.mu`: the controller's promotion critical section
+   (`PromoteAfterCatchUp` holds `c.mu.Lock`, then `m.mu.Lock`, then `s.mu.Lock`
+   across final capability validation, the `READY` transition, and
+   consumption). No controller, machine, or orchestrator lock is acquired
+   while holding the session lock.
+2. `c.mu RLock → m.mu RLock → o.mu.Lock → s.mu.Lock`: evidence publication
+   (`CommitUnderBootstrapAuthorization` holds `c.mu RLock` and `m.mu RLock`;
+   the orchestrator's callback acquires `o.mu`, then `s.mu` to commit the
+   evidence and transition the session state). The session critical section
+   is short and in-memory.
+3. `o.mu.Lock → s.mu.Lock`: orchestrator invalidation
+   (`invalidateAndResult` / `invalidateDelegatedAndResult` invalidate the
+   session's capability before exposing the orchestrator's invalidated flag,
+   so no interval exists in which the orchestrator is invalidated but its
+   promotion authority remains usable).
+4. `c.mu.Lock → m.mu.Lock → s.mu.Lock`: registration/retirement
+   (`Register` acquires `c.mu` and then `m.mu` — the established controller →
+   machine order — to read the authoritative authorization snapshot
+   (`authorizationSnapshotLocked`), validate the registration, and set the
+   active session; the previous session's lock is then acquired to invalidate
+   it). An invalid registration returns without touching the existing active
+   session.
+5. No lock is held across network operations, SQLite writes, or
+   coordinator execution.
+
+No caller-implemented issuer interface is used: the session handle's
+`Complete` and `Invalidate` methods are concrete, in-memory operations called
+by the orchestrator under the session mutex. No lifecycle or orchestration
+lock is acquired inside these methods (the session mutex is the innermost
+lock in every chain).
+
+**Requirements at the final boundary (all must hold, in the order checked):**
+
+1. Lifecycle enabled.
+2. Controller not stopped.
+3. Controller context live (non-blocking).
+4. **Capability not already consumed** (`ErrPromotionAlreadyConsumed`, checked
+   before ordinary lifecycle-state rejection).
+5. **Capability minted by this controller instance**
+   (`ErrPromotionWrongController`, checked before inspecting session completion
+   state).
+6. Current state exactly `SYNCING`.
+7. Fresh, valid, non-stale authoritative metadata.
+8. Initialized epoch (`Initialized=true`).
+9. Complete finalized-genesis invariant where applicable.
+10. Valid matching local database binding.
+11. Original reconstruction cluster and epoch match current authority.
+12. Binding provenance is `JOIN` (not genesis, not legacy/unknown).
+13. **Capability's session ID matches the current authoritative session**
+    (`ErrPromotionWrongSession`; no cross-session authorization).
+14. **Capability's local replica matches the current local replica** (no
+    cross-replica authorization).
+15. **Capability is not invalidated** (`ErrPromotionSessionInvalidated`; no
+    promotion after a confirmed different target).
+16. **Capability is completed** (`ErrPromotionSessionNotCompleted`; the
+    orchestrator has published the completion evidence at its guarded boundary).
+17. Controller context still live (checked under the controller lock before
+    the final critical section, and again **inside** the session mutex,
+    immediately before the READY transition — a cancelled or stopped
+    controller cannot complete the transition even if the caller's context is
+    valid).
+18. Caller context still valid (checked before acquiring locks, **again
+    inside the session mutex after acquiring it**, and immediately before
+    performing the READY transition; a caller cancelled while waiting for the
+    promotion lock must not cause a successful transition or capability
+    consumption).
+
+**On success:** the transition `SYNCING → READY` is performed and the capability
+state is transitioned from `completed` to `consumed` under the session mutex
+(`s.mu`), after the `READY` transition succeeds. **On failure:** no state
+change occurs and the capability is not consumed, except in the case of a
+confirmed target mismatch (the session is permanently invalidated; no `READY`
+transition occurs). A retry with a restored authorization is permitted for
+temporary failures (stale or invalid authority), but not for a confirmed
+target mismatch or session replacement.
+
+**This method does not:** create, relabel, or rewrite the database binding;
+initiate genesis, reset, or recovery authorization; modify authoritative
+metadata; enable bootstrap-source serving (that follows from `READY` state);
+mark the `InitialSyncTracker`'s expected peers complete (the readiness barrier
+is independent); perform additional reconstruction transfers (the inventory and
+fetch counters are unchanged by the promotion); or claim global convergence or
+complete historical data coverage.
+
+### Readiness and privilege separation
+
+The promotion establishes the **lifecycle READY authorization** (the state
+machine transitions to `READY`, and `Admission` permits ordinary writes and
+replication). The **initial-sync readiness barrier** (`InitialSyncTracker`)
+is independent: the tracker must not be artificially marked complete merely
+because baseline and catch-up finished. The tracker's `RecordComplete` is
+called only by the anti-entropy engine when a verified full inventory pass
+completes against each expected peer. The **Kubernetes `/readyz` endpoint**
+returns 200 for `READY` or `DEGRADED` states; the initial-sync barrier
+overrides this (503 until the barrier is satisfied). After valid promotion,
+ordinary replication and application admission operate according to their
+existing authorization contracts.
+
+Catch-up completion is not proof of global convergence or complete historical
+data coverage. Periodic reconciliation remains necessary after `READY`.
+
+### Stage 3D tests
+
+- `internal/lifecycle/promotion_authority_test.go`: controller-level unit tests
+  using **private test fixtures only** (no production-accessible test bypass
+  functions; no test build tag). The tests construct the controller through
+  the production composition function `NewControllerWithPromotionSession` and
+  use the private `reconstructionSession` and `PromotionSessionHandle` types
+  (accessible within the `lifecycle` package's `promotion_authority_test.go`).
+  Coverage: successful promotion, replay rejection via
+  `errors.Is(ErrPromotionAlreadyConsumed)`, nil and zero-value capability
+  rejection, production-composition regression (ordinary `NewController`
+  exposes no registrar; no production-accessible helper can manufacture
+  completed authority), registered-but-incomplete rejection, same diagnostic
+  session ID with different session objects (no shared authority), session
+  replacement invalidates previous, wrong controller, target mismatch
+  (permanent invalidation; **after restoration of the original target the
+  second promotion attempt is rejected with exactly
+  `ErrPromotionSessionInvalidated` — never a second
+  `ErrPromotionTargetMismatch`**), temporary authorization loss and restoration
+  (resumable), premature promotion, wrong replica, context cancellation,
+  **cancellation while blocked** (deterministic synchronization barrier: hold
+  `c.mu`, signal via channel that the initial context check occurred, cancel,
+  release lock, require `errors.Is(err, context.Canceled)`, no transition, no
+  consumption; bounded channel waits and cleanup), **cancellation inside the
+  session lock** (deterministic context wrapper: hold the session mutex, cancel
+  the caller context, release the mutex, require
+  `errors.Is(err, context.Canceled)`, no `READY` transition, no consumption;
+  the equivalent boundary is exercised during guarded completion), controller
+  context cancellation at the final boundary (the controller's own context is
+  cancelled while the promotion waits on the session mutex; the transition is
+  rejected and the capability is not consumed), **completion rejection**
+  (invalidation before completion → `ErrPromotionSessionInvalidated`, no usable
+  capability; forced consumption before completion →
+  `ErrPromotionAlreadyConsumed`; idempotent completion of an already-completed
+  session returns the same capability), **orchestrator claim ownership**
+  (nil identity → `ErrPromotionIdentityMissing`; a session registered for
+  controller A cannot be claimed by an orchestrator with controller B's
+  `ControllerIdentity` even when replica/session/cluster/epoch IDs all match;
+  a second orchestrator cannot claim the same session — the session stays
+  pending and unclaimed), **registration rejection** (uninitialized or
+  incomplete finalized-genesis metadata, malformed binding, stale freshness
+  timestamp, cancelled or stopped controller context — each rejects without
+  retiring the existing valid session), concurrent promotion (exactly one
+  success), concurrent `Consumed` reads (race detector), genesis-managed
+  config, transition history, auth generation advancement, no binding
+  mutation, genesis recovery positive control, `SetReady` join provenance
+  still rejected, capability accessors, nil safety, registration
+  empty-rejected. The private `registerForTest` bypass fixture lives only in
+  `promotion_authority_test.go` — it does not compile into the production
+  binary and no test build tag or exported helper is used.
+- `cmd/gossipgrid/promotion_authority_integration_test.go`: real-mTLS/SQLite
+  integration tests using the 3-replica topology. The join node is constructed
+  through the production composition function (`NewControllerWithPromotion
+  Session`); the test harness acts as the trusted composition root, registering
+  the reconstruction session through the restricted registrar and passing the
+  `PromotionSessionHandle` to the `CatchUpOrchestrator` config. No test-only
+  minting functions are used. Coverage: successful promotion (complete
+  `DatabaseBinding` value comparison, every installed immutable record against
+  the authoritative fixture, exact transition history, no additional
+  inventory/fetch **and no additional authenticated source observations**
+  during promotion (the recording `peertls.BootstrapSourceObserver` count is
+  captured before and after and verified unchanged), real
+  `InitialSyncTracker` attached and its `Status()` captured before and after
+  — verified unchanged), premature
+  completion at each actual execution boundary, fabricated completion
+  (copied diagnostic evidence, no capability), authorization failure and
+  replay with real `Stop` (complete `DatabaseBinding` value comparison,
+  process-local binding by pointer identity), context cancellation,
+  concurrent promotion (exactly one success, exact transition history,
+  deterministic replay rejection via `errors.Is`), **session replacement**
+  (registering a replacement session through the production registration
+  mechanism invalidates the previous session's capability; the retired
+  session's completed capability is rejected).
+
+All tests are deterministic and run under `go test` and `go test -race` as part of `make qa`.
+
+### Production reconstruction orchestration worker
+
+The `ReconstructionWorker` (in `internal/lifecycle/reconstruction_worker.go`) is a
+single, context-owned, background goroutine that drives the authorized join and
+reconstruction of a join-provenance replica from `STARTING`/`DISCOVERING` through
+`SYNCING` to `READY`. It is one worker per applicable local replica: it is
+created only when lifecycle protection is enabled, anti-entropy is enabled,
+peer mTLS is enabled, and the replica is not the designated seed.
+
+**Scheduling contract:** the worker is a single goroutine that drives a state
+machine of phases (`STARTING` → `JOINING` → `SYNCING` → `READY`/`STALE`). It uses
+a cancellable `time.Timer` (backed by an injectable clock for testability) to
+pace its waiting: it never busy-loops, never uses a goroutine-per-attempt model,
+and never has overlapping `Execute` calls. The timer is reset on each scheduling
+decision:
+
+- `STARTING`/`DISCOVERING`: waits for valid authoritative metadata and usable
+  discovery, then attempts source selection via the `BootstrapSourceSelector`.
+  When no source is available, it applies a bounded no-source backoff
+  (exponential, capped at `MaxNoSourceBackoffDelay`) before the next attempt.
+  When authorization is temporarily unavailable, it sleeps for the metadata
+  poll interval and retries.
+- `JOINING`: attempts `AuthorizeJoin` with the production observer and the
+  selected candidate. On failure, it applies a join backoff (exponential, capped
+  at `MaxJoinBackoffDelay`) and retries. The candidate is re-selected before
+  each attempt (the previous selection may be stale). The worker does NOT create
+  a binding through any mechanism other than `AuthorizeJoin`.
+- `SYNCING` (reconstruction in progress): drives successive bounded
+  `CatchUpOrchestrator.Execute` invocations. It respects the session's
+  `RetryNotBefore`, `Delegated` flag, and `DelegatedOutcome` to schedule
+  subsequent invocations. When `Delegated` is false (e.g. the catch-up
+  coordinator construction invocation, which performs no transfer), it applies a
+  pacing delay (`PacingDelay`) before the next invocation to prevent a busy
+  loop. The same orchestrator is retained across resumable outcomes (it is NOT
+  recreated on every worker iteration). On `CatchUpComplete`, it obtains the
+  established `PromotionCapability` and invokes `PromoteAfterCatchUp`. On
+  permanent terminal conditions (target invalidated, integrity failure, local
+  failure, permanently rejected promotion), it stops permanently (no new
+  session). On temporary conditions (authorization unavailable, execution budget
+  exhausted), it sleeps and retries without repeating the completed
+  reconstruction.
+- `READY`/`STALE`: the worker stops (terminal state).
+
+**Ownership contract:** the worker owns one `CatchUpOrchestrator` per applicable
+session. The orchestrator is constructed once (at the point the join is bound
+and the replica is in `SYNCING`) and is retained for the lifetime of the worker.
+A process restart creates a new worker and a new orchestrator: already installed
+records are protected by the idempotent installation contract. The worker does
+NOT create a binding through any mechanism other than `AuthorizeJoin`. It does
+NOT infer data loss from unsuccessful source selection. It does NOT call
+`SetReady` directly for a join-provenance replica: the only promotion path is
+the controlled `PromoteAfterCatchUp` using the session-bound capability
+established by the actual orchestrator at its guarded
+evidence-publication boundary. The worker does NOT initiate genesis, reset,
+metadata mutation, or operator recovery.
+
+**Shutdown contract:** the worker is cancelled and joined during shutdown before
+its engine, controller, peer manager, and SQLite dependencies are closed. Its
+context is derived from the application's root context (which is cancelled on
+signal). When the context is cancelled, the worker:
+
+- stops waiting for the current timer (the timer is released);
+- if a transfer is in progress, the transfer's context is cancelled (the
+  orchestrator's `Execute` returns a `Cancelled` outcome);
+- exits without starting new work.
+
+The worker's `Stop` method is idempotent and safe to call from multiple
+goroutines. It cancels the worker's context and waits for the goroutine to exit
+(bounded by the caller's shutdown timeout). In the production composition
+(`main.go`), the worker's deferred shutdown is added AFTER the anti-entropy
+engine's deferred shutdown, so on return (LIFO ordering) the worker stops BEFORE
+the engine, controller, peer manager, and store are closed.
+
+**Production configuration defaults** (in `main.go`, derived from the existing
+anti-entropy configuration and the accepted coordinator configuration):
+
+| Parameter | Default | Rationale |
+| --------- | ------- | --------- |
+| `MetadataPollInterval` | 30s | Same as the controller's metadata poll interval |
+| `JoinBackoffDelay` | 5s | Initial backoff for join attempts |
+| `MaxJoinBackoffDelay` | 60s | Capped join backoff |
+| `NoSourceBackoffDelay` | 5s | Same as the coordinator's no-source backoff |
+| `MaxNoSourceBackoffDelay` | 60s | Same as the coordinator's max no-source backoff |
+| `TotalExecutionBudget` | 60s | Same as the coordinator's execution budget |
+| `PacingDelay` | 5s | Same as the coordinator's zero-progress pacing delay |
+| `SessionID` | `recon-<nodeID>` | Stable, bounded diagnostic identifier |
+| Coordinator `MaxActions` | 5 | Bounded per-Execute actions |
+| Coordinator `MaxConsecutiveFailuresPerSource` | 3 | Bounded per-source retry budget |
+| Coordinator `InitialRetryDelay` | 1s | Initial retry backoff |
+| Coordinator `MaxRetryDelay` | 30s | Capped retry backoff |
+| Coordinator `SweepConfig` | from `cfg.AntiEntropy*` | Same sweep parameters as the engine |
+
+**Readiness-barrier implications:** the worker does NOT mark expected peers
+complete artificially. The independent initial-sync readiness barrier and
+`/readyz` endpoint are unaffected by the worker: the barrier tracks the
+initial-sync state, not the reconstruction state. The worker's promotion to
+`READY` (via `PromoteAfterCatchUp`) is the mechanism by which the replica
+becomes ready for ordinary replication, but it does not interfere with the
+initial-sync readiness barrier.
+
+### What Stage 3D does NOT implement
+
+- Stage 3E (end-to-end Kubernetes reconstruction verification).
+- M5C operator recovery.
+- K8s metadata-schema or RBAC changes.
+- Helm chart or CI changes.

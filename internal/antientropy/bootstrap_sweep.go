@@ -542,18 +542,22 @@ func (s *BootstrapSweep) Execute(ctx context.Context) BootstrapSweepResult {
 		return BootstrapSweepResult{}, false
 	}
 
-	// Strict dependency contract (section 3): the strict sweep path requires
-	// ALL THREE bootstrap engine dependencies to be present. The dependencies
-	// are captured ONCE into an immutable bundle at the start of Execute (a
-	// single short critical section under the engine's mutex), and the same
-	// bundle is used throughout the entire sweep execution invocation — the
-	// initial pin, every revalidation boundary, every inventory/fetch/install
-	// request, and the progress commit. A concurrent setter that changes a
-	// dependency after the initial capture CANNOT affect this invocation:
-	// the strict sweep uses the captured bundle, not a fresh re-read from
-	// engine.mu, so a missing or changed dependency cannot cause the sweep to
-	// fall back to the legacy nil-guard / nil-source passthrough at a later
-	// boundary. A missing dependency is rejected before any transfer work.
+	// Strict dependency contract (section 3 and Stage 3D section 1): the
+	// strict sweep path requires ALL THREE bootstrap engine dependencies to
+	// be present AND, when the engine's bootstrap binding is established
+	// (promotion-enabled construction), to match the bound controller by
+	// concrete pointer identity. The dependencies are captured ONCE into an
+	// immutable bundle at the start of Execute (a single short critical
+	// section under the engine's mutex), and the same bundle is used
+	// throughout the entire sweep execution invocation — the initial pin,
+	// every revalidation boundary, every inventory/fetch/install request,
+	// and the progress commit. A concurrent setter that changes a dependency
+	// after the initial capture CANNOT affect this invocation: the strict
+	// sweep uses the captured bundle, not a fresh re-read from engine.mu, so
+	// a missing or changed dependency cannot cause the sweep to fall back
+	// to the legacy nil-guard / nil-source passthrough at a later boundary.
+	// A missing dependency or a binding mismatch is rejected before any
+	// transfer work.
 	engine := s.engine
 	deps, err := engine.captureSweepDependencies()
 	if err != nil {

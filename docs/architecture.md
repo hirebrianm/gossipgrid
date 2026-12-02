@@ -55,16 +55,17 @@ Stage 3A (authorized joining, durable binding provenance, authenticated source e
 `e4d09f6`), Stage 3B (deterministic bootstrap-source discovery and selection — committed `ab0ba37`),
 Stage 3C.1 (bounded, caller-driven bootstrap sweep and progress accounting), and Stage 3C.2 (bounded retry
 coordination, exponential backoff, and authenticated source failover via `ReconstructionCoordinator`)
-are implemented and locally tested (not yet cluster-verified); Stages 3C.3 (initial catch-up),
-3D (synchronization-completion `READY` promotion), and 3E (end-to-end Kubernetes
-reconstruction verification) are designed but not implemented. Milestones 5C, 6B, 7B,
+are implemented and locally tested (not yet cluster-verified); Stages 3C.3 (initial catch-up)
+and 3D (synchronization-completion `READY` promotion) are implemented and locally tested
+(not yet cluster-verified); Stage 3E (end-to-end Kubernetes reconstruction verification)
+is designed but not implemented. Milestones 5C, 6B, 7B,
 and 9 are **designed but not implemented**. Milestone 8 is **partially implemented**: immutable image
 publishing and Argo CD digest-pinned reconciliation work, but automated delivery and promotion are not complete.
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | 5A | Lifecycle state machine, epoch fencing, fail-closed admission, durable binding | ✅ Implemented and locally tested |
-| 5B | Kubernetes metadata authority, bootstrap replication admission (Stage 2), authorized joining (Stage 3A), deterministic source selection (Stage 3B), bounded sweep (Stage 3C.1), retry coordination and source failover (Stage 3C.2), catch-up (Stage 3C.3), `READY` promotion (Stage 3D), end-to-end Kubernetes verification (Stage 3E), operator-controlled one-time genesis | 🔜 Stages 0, 1A, 1B, 2, 3A, 3B, 3C.1, 3C.2 (committed `203a933`), and 3C.3 (implemented, locally tested; not yet cluster-verified) implemented; Stages 3D and 3E designed but not implemented |
+| 5B | Kubernetes metadata authority, bootstrap replication admission (Stage 2), authorized joining (Stage 3A), deterministic source selection (Stage 3B), bounded sweep (Stage 3C.1), retry coordination and source failover (Stage 3C.2), catch-up (Stage 3C.3), `READY` promotion (Stage 3D), end-to-end Kubernetes verification (Stage 3E), operator-controlled one-time genesis | 🔜 Stages 0, 1A, 1B, 2, 3A, 3B, 3C.1, 3C.2 (committed `203a933`), 3C.3 (implemented, locally tested), and 3D (controlled `READY` promotion via `PromoteAfterCatchUp` and the production orchestration worker `ReconstructionWorker`; implemented, locally tested; not yet cluster-verified) implemented; Stage 3E designed but not implemented |
 | 5C | Operator recovery/reset authorization, catastrophic data-loss handling, epoch transitions, incident audit | 🔜 Designed but not implemented |
 | 6 | Web UI, single-administrator password authentication, credential reload (local; in-cluster Vault → VSO → mounted Secret is M7A) | ✅ Implemented and locally tested; in-cluster delivery deployed and verified in M7A |
 | 6B | Cluster visualization: authenticated diagnostics, interactive SVG topology, native telemetry, replication/lifecycle visualization (4 feature stages) | 🔜 Designed; no implementation started. See [cluster-visualization.md](cluster-visualization.md) |
@@ -159,7 +160,7 @@ publishing and Argo CD digest-pinned reconciliation work, but automated delivery
   sweep and progress accounting), and Stage 3C.2 (bounded retry coordination, exponential backoff, and
   authenticated source failover via `ReconstructionCoordinator`) are implemented and locally tested; Stages 3C.3
   (initial catch-up) and 3D (synchronization-completion `READY` promotion) are
-  **not yet implemented**.
+  implemented and locally tested (not yet cluster-verified).
   See [gossip-and-bootstrap.md](gossip-and-bootstrap.md#milestone-5b-stage-2--bootstrap-replication-admission-implemented-2026-11-24)
   for the full admission contract.
 

@@ -54,10 +54,11 @@ type lifecycleTestNode struct {
 	publicSrv  *server.Server
 	store      *store.Store
 	ctrl       *lifecycle.Controller
-	src        *lifecycle.FakeMetadataSource // mutable authoritative source
-	client     *peertls.Client               // wired to the controller EpochProvider
-	gEngine    *gossip.Engine                // production gossip engine (fenced)
-	aEngine    *antientropy.Engine           // production anti-entropy engine (fenced)
+	registrar  *lifecycle.ReconstructionSessionRegistrar // non-nil only when constructed via NewControllerWithPromotionSession
+	src        *lifecycle.FakeMetadataSource             // mutable authoritative source
+	client     *peertls.Client                           // wired to the controller EpochProvider
+	gEngine    *gossip.Engine                            // production gossip engine (fenced)
+	aEngine    *antientropy.Engine                       // production anti-entropy engine (fenced)
 	peerAddr   string
 	publicAddr string
 	podID      string
@@ -119,6 +120,13 @@ type nodeTestOpts struct {
 	// node's own pod ID (e.g. "gossipgrid-0") so the node is the designated
 	// seed.
 	seedIdentity string
+	// withPromotionSession, when true, constructs the controller through the
+	// production composition function NewControllerWithPromotionSession, which
+	// returns the controller and a restricted ReconstructionSessionRegistrar.
+	// The registrar is stored on the lifecycleTestNode and is used by
+	// integration tests that exercise the controlled promotion flow (Stage 3D).
+	// The default is false (ordinary NewController; no registrar exposed).
+	withPromotionSession bool
 }
 
 // newLifecycleTestNode creates and starts a controller-driven lifecycle test
@@ -174,12 +182,21 @@ func newLifecycleTestNode(t *testing.T, ca *testCA, podID string, opts nodeTestO
 	src := lifecycle.NewFakeMetadataSourceUnavailable()
 
 	machine := lifecycle.NewMachine(nil)
-	ctrl := lifecycle.NewController(lifecycle.Config{
+	cfg := lifecycle.Config{
 		MetadataPollInterval: time.Second,
 		NodeID:               podID,
 		SeedIdentity:         opts.seedIdentity,
 		Enabled:              true,
-	}, machine, src, st, nil)
+	}
+	var (
+		ctrl      *lifecycle.Controller
+		registrar *lifecycle.ReconstructionSessionRegistrar
+	)
+	if opts.withPromotionSession {
+		ctrl, registrar = lifecycle.NewControllerWithPromotionSession(cfg, machine, src, st, nil)
+	} else {
+		ctrl = lifecycle.NewController(cfg, machine, src, st, nil)
+	}
 
 	// Start the controller (runs the metadata worker).
 	if err := ctrl.Start(ctx); err != nil {
@@ -329,6 +346,7 @@ func newLifecycleTestNode(t *testing.T, ca *testCA, podID string, opts nodeTestO
 		publicSrv:  publicSrv,
 		store:      st,
 		ctrl:       ctrl,
+		registrar:  registrar,
 		src:        src,
 		client:     peerClient,
 		gEngine:    gEngine,

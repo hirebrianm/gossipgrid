@@ -198,18 +198,18 @@ flowchart TB
   end
 
   P3("Self-promotion to READY: not authorized by Stage 2")
-  P4("Controlled READY promotion via Stage 3D orchestration (planned)")
+  P4("Controlled READY promotion via Stage 3D orchestration (implemented)")
 
   S --> MAY
   S --> MAYNOT
   S -. "not authorized by Stage 2" .-> P3
-  P3 -. "planned (Stage 3D)" .-> P4
+  P3 -. "3D implemented" .-> P4
 
   class S state
   class M1,M2 may
   class N1,N2,N3,N4,N5 maynot
   class P3 planned
-  class P4 planned
+  class P4 ready
   linkStyle default stroke-width:1.8px
 ```
 
@@ -220,12 +220,17 @@ cannot accept public writes (503), cannot send ordinary gossip (rejected: not re
 accept ordinary inbound replication (rejected: not ready), cannot act as an authoritative
 source (never a bootstrap source), cannot access unrelated endpoints, cannot run unrestricted
 periodic anti-entropy (the anti-entropy admission requires a ready state). Self-promotion to
-`READY` is **not authorized by Stage 2**: there is no `PromoteToReady` path in the current
-code, and a `SYNCING` replica cannot move itself to `READY`. A controlled `READY` promotion
+`READY` is **not authorized by Stage 2**: Stage 2 provides the transport-and-commit mechanism only;
+a `SYNCING` replica cannot move itself to `READY` without the Stage 3D promotion. A controlled `READY` promotion
 through authorized Stage 3D orchestration (synchronization-completion promotion; the operator's
-finalization and lifecycle coordination) is planned, not implemented; Stages 3C.3 and 3D do not imply
+finalization and lifecycle coordination) is implemented: `PromoteAfterCatchUp` accepts only a
+session-bound `PromotionCapability` established by the actual `CatchUpOrchestrator` at its
+guarded evidence-publication boundary, claims the session through a concrete
+`ControllerIdentity` binding, and re-checks the caller context inside the session mutex before
+the `SYNCING → READY` transition. Stages 3C.3 and 3D do not imply
 unrestricted self-promotion (Stage 3C.2 retry coordination is implemented but caller-driven and
-does not promote). The
+does not promote; the automatic production orchestration worker within Stage 3D is implemented
+and locally tested, not yet cluster-verified). The
 request-purpose header is untrusted — it only selects which admission check the serving replica
 applies; it never grants a privilege. mTLS and epoch validation apply regardless of the header.
 
