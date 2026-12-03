@@ -799,7 +799,6 @@ func TestNoIdentityBypassViaIPIpHeader(t *testing.T) {
 // mustWriteFile writes data to a file, failing the test on error.
 func mustWriteFile(t *testing.T, path string, data []byte) {
 	t.Helper()
-	//nolint:gosec/G306 // test fixtures in per-test temp dirs
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatalf("writing %s: %v", path, err)
 	}

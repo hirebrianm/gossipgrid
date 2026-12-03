@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -52,6 +53,8 @@ type aeNode struct {
 	peerSrv      *peertls.PeerServer
 	peerHTTP     *http.Server
 	peerListener net.Listener
+	peerDone     chan struct{} // closed when the current peerHTTP Serve returns
+	publicDone   chan struct{} // closed when the public server's Serve returns
 	engine       *antientropy.Engine
 	discMgr      *discovery.Manager
 
@@ -61,6 +64,106 @@ type aeNode struct {
 	// Close functions (idempotent).
 	peerShutdown   func()
 	publicShutdown func()
+}
+
+// aeStopServingInstanceOpts configures the bounded shutdown of a serving
+// instance.
+type aeStopServingInstanceOpts struct {
+	shutdownTimeout  time.Duration // graceful Shutdown deadline (default 2s)
+	terminateTimeout time.Duration // bounded wait for Serve termination (default 2s)
+}
+
+// aeStopServingInstance performs a bounded graceful shutdown of a serving
+// instance (http.Server + net.Listener + completion channel) and verifies
+// actual Serve termination. On a graceful Shutdown error (including a
+// context deadline), it invokes Close as a forced-cleanup fallback. It returns
+// the original graceful shutdown error joined with any unexpected forced-close
+// or listener-close errors, so an incomplete shutdown is never silently
+// treated as successful.
+//
+// The completion channel is the authoritative termination signal: only when it
+// is closed (the Serve goroutine has returned) is the instance considered
+// terminated. A closed completion channel alone — even with the listener still
+// open — does not by itself establish that active handlers have completed or
+// that graceful shutdown succeeded; the graceful shutdown error is still
+// returned.
+//
+// The caller is responsible for current-instance ownership (passing the
+// correct http.Server, net.Listener, and completion channel) and for
+// synchronization (holding peerListenerMu or ensuring exclusive access).
+// Repeated shutdown of a fully closed server is safe. A closed Serve signal
+// alone must not bypass shutdown of active connections.
+func aeStopServingInstance(t *testing.T, label string, srv *http.Server, ln net.Listener, done chan struct{}, opts ...aeStopServingInstanceOpts) error {
+	t.Helper()
+	o := aeStopServingInstanceOpts{shutdownTimeout: 2 * time.Second, terminateTimeout: 2 * time.Second}
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	// Graceful shutdown: wait for in-flight requests to complete (bounded).
+	sctx, scancel := context.WithTimeout(context.Background(), o.shutdownTimeout)
+	shutdownErr := srv.Shutdown(sctx)
+	scancel()
+	// On graceful shutdown failure, invoke Close as a forced-cleanup fallback
+	// to release any remaining connections and unblock the Serve goroutine.
+	var forcedErr error
+	if shutdownErr != nil {
+		if cerr := srv.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+			forcedErr = fmt.Errorf("forced close after Shutdown failure: %w", cerr)
+		}
+	}
+	// Close the listener (idempotent; a second close on an already-closed
+	// listener returns an error wrapping net.ErrClosed, which is expected).
+	var listenerErr error
+	if lerr := ln.Close(); lerr != nil && !errors.Is(lerr, net.ErrClosed) {
+		listenerErr = fmt.Errorf("listener close: %w", lerr)
+	}
+	// Verify actual Serve termination with a bounded wait. Only the completion
+	// channel (the Serve goroutine's defer close) is authoritative.
+	var terminationErr error
+	select {
+	case <-done:
+		// Serve terminated as expected.
+	case <-time.After(o.terminateTimeout):
+		terminationErr = fmt.Errorf("%s: Serve did not terminate within %v after shutdown (incomplete shutdown)", label, o.terminateTimeout)
+	}
+	// Join all failures: the original graceful shutdown error is preserved even
+	// when forced cleanup succeeded, and unexpected close/termination errors are
+	// surfaced alongside it. A nil result means the shutdown was clean.
+	return errors.Join(shutdownErr, forcedErr, listenerErr, terminationErr)
+}
+
+// aeStopCurrentPeer is the consolidated ownership helper for stopping the
+// node's CURRENT peer serving instance. It serializes peer stop operations
+// with peerListenerMu (start and stop share the lock), reads the current
+// peerHTTP/peerListener/peerDone under the lock, and performs the bounded
+// shutdown. It sets peerServing=false ONLY after verifying that the current
+// instance's completion channel is closed (i.e. the Serve goroutine has
+// actually terminated). If termination is not verified it returns an error and
+// PRESERVES ownership of the current instance: peerServing stays true so
+// aeStartPeer will not replace it, and subsequent cleanup may retry.
+//
+// Note: the serving goroutine and the peer HTTP handlers do not acquire
+// peerListenerMu (the serving goroutine only closes peerDone on exit, and the
+// handlers are served directly on the listener without taking this lock), so
+// it is safe to hold the mutex across the bounded shutdown operations here.
+func aeStopCurrentPeer(t *testing.T, node *aeNode, label string, opts ...aeStopServingInstanceOpts) error {
+	t.Helper()
+	node.peerListenerMu.Lock()
+	defer node.peerListenerMu.Unlock()
+	if !node.peerServing {
+		return nil // idempotent: already stopped
+	}
+	srv := node.peerHTTP
+	ln := node.peerListener
+	done := node.peerDone
+	// Bounded shutdown + Serve-termination verification (retains ownership on
+	// unverified termination via the return error; peerServing is still true).
+	err := aeStopServingInstance(t, label, srv, ln, done, opts...)
+	if err == nil {
+		// Termination verified (or already terminated): clear ownership.
+		node.peerServing = false
+	}
+	return err
 }
 
 // newAENode starts a GossipGrid peer node with anti-entropy enabled.
@@ -112,29 +215,44 @@ func newAENode(t *testing.T, ca *testCA, podID string) *aeNode {
 	}
 	addr := tlsListener.Addr().String()
 	httpSrv := &http.Server{Handler: peerSrv.Handler()}
-	go func() { _ = httpSrv.Serve(tlsListener) }()
-	peerShutdown := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(ctx)
-		_ = tlsListener.Close()
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		_ = httpSrv.Serve(tlsListener)
+	}()
+
+	// Register peer cleanup before acquiring the public listener: public
+	// initialization can fail and call Fatalf.
+	node := &aeNode{
+		mgr: mgr, client: peertls.NewClient(mgr),
+		peerAddr: addr, podID: podID, store: st,
+		peerSrv: peerSrv, peerHTTP: httpSrv, peerListener: tlsListener,
+		peerDone: peerDone, peerServing: true,
 	}
-	t.Cleanup(peerShutdown)
+	// peerShutdown stops the CURRENT node.peer serving instance via the
+	// consolidated ownership helper (aeStopCurrentPeer), which serializes on
+	// peerListenerMu and clears peerServing only after verified Serve
+	// termination. Idempotent: a second call on an already-stopped node is a
+	// no-op (peerServing=false guard).
+	node.peerShutdown = func() {
+		if err := aeStopCurrentPeer(t, node, podID); err != nil {
+			t.Errorf("%s: peer shutdown: %v", podID, err)
+		}
+	}
+	t.Cleanup(node.peerShutdown)
 
 	// Public HTTP listener.
 	publicSrv := newPublicServer(t, podID, st)
-	publicAddr := publicSrv.addr
-	publicShutdown := publicSrv.shutdown
-	t.Cleanup(publicShutdown)
-
-	return &aeNode{
-		mgr: mgr, client: peertls.NewClient(mgr),
-		peerAddr: addr, podID: podID, store: st,
-		publicAddr: publicAddr, peerSrv: peerSrv,
-		peerHTTP: httpSrv, peerListener: tlsListener,
-		peerServing:  true,
-		peerShutdown: peerShutdown, publicShutdown: publicShutdown,
+	node.publicAddr = publicSrv.addr
+	node.publicDone = publicSrv.done
+	node.publicShutdown = func() {
+		if err := aeStopServingInstance(t, podID+"-public", publicSrv.srv, publicSrv.listener, publicSrv.done); err != nil {
+			t.Errorf("%s: public shutdown: %v", podID, err)
+		}
 	}
+	t.Cleanup(node.publicShutdown)
+
+	return node
 }
 
 // wireAntiEntropyForNode creates a static discovery manager and anti-entropy
@@ -263,23 +381,23 @@ func aeMessageCount(node *aeNode) int64 {
 	return count
 }
 
-// aeStopPeer temporarily stops a node's peer listener (simulates unreachability).
+// aeStopPeer temporarily stops a node's peer listener (simulates
+// unreachability). It delegates to the consolidated ownership helper
+// (aeStopCurrentPeer), which waits for the Serve goroutine to actually
+// terminate (bounded) and clears peerServing only after verified termination;
+// on unverified termination it retains ownership (peerServing stays true) and
+// fails the test.
 func aeStopPeer(t *testing.T, node *aeNode) {
 	t.Helper()
-	node.peerListenerMu.Lock()
-	defer node.peerListenerMu.Unlock()
-	if !node.peerServing {
-		return
+	if err := aeStopCurrentPeer(t, node, node.podID); err != nil {
+		t.Errorf("%s: peer stop: %v", node.podID, err)
 	}
-	sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = node.peerHTTP.Shutdown(sctx)
-	_ = node.peerListener.Close()
-	node.peerServing = false
-	t.Logf("%s: peer listener stopped", node.podID)
 }
 
 // aeStartPeer restores a node's peer listener on the same address.
+// Each restart owns a fresh peerDone completion signal; the old one is
+// discarded (its Serve goroutine has already terminated — aeStopPeer
+// waited for it).
 func aeStartPeer(t *testing.T, node *aeNode) {
 	t.Helper()
 	node.peerListenerMu.Lock()
@@ -294,37 +412,39 @@ func aeStartPeer(t *testing.T, node *aeNode) {
 	node.peerListener = listener
 	httpSrv := &http.Server{Handler: node.peerSrv.Handler()}
 	node.peerHTTP = httpSrv
+	peerDone := make(chan struct{})
+	node.peerDone = peerDone
 	node.peerServing = true
-	go func() { _ = httpSrv.Serve(listener) }()
+	go func() {
+		defer close(peerDone)
+		_ = httpSrv.Serve(listener)
+	}()
 	t.Logf("%s: peer listener restored", node.podID)
 }
 
 // aeStopNode cleanly stops a node's anti-entropy engine and all listeners
 // (peer and public), and closes its store. It is used to permanently
-// decommission a node before replacement.
+// decommission a node before replacement. It stops the engine first (aborting
+// in-flight syncs) before releasing the listeners, TLS managers, and store
+// they depend upon.
 func aeStopNode(t *testing.T, node *aeNode) {
 	t.Helper()
 	// Stop the anti-entropy engine first (aborts in-flight syncs).
 	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	node.engine.Stop(sctx)
 	cancel()
-	// Shut down peer listener.
-	node.peerListenerMu.Lock()
-	if node.peerServing {
-		pctx, pcancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = node.peerHTTP.Shutdown(pctx)
-		_ = node.peerListener.Close()
-		pcancel()
-		node.peerServing = false
+	// Shut down the CURRENT peer listener via the ownership helper and verify
+	// Serve termination (bounded). peerServing is cleared only after verified
+	// termination; on unverified termination ownership is retained.
+	if err := aeStopCurrentPeer(t, node, node.podID); err != nil {
+		t.Errorf("%s: peer shutdown in aeStopNode: %v", node.podID, err)
 	}
-	node.peerListenerMu.Unlock()
 	// Shut down public listener.
 	node.publicShutdown()
 	// Close the store.
 	if err := node.store.Close(); err != nil {
 		t.Logf("%s: store close: %v (ignoring)", node.podID, err)
 	}
-	t.Logf("%s: fully stopped (engine, peer, public, store)", node.podID)
 }
 
 // TestIntegrationFiveNodesAntiEntropy exercises the real anti-entropy engine
@@ -470,11 +590,6 @@ func TestIntegrationFiveNodesAntiEntropy(t *testing.T) {
 			}
 		})
 
-		// Start the public HTTP listener for the replacement node.
-		pubSrv := newPublicServer(t, "gossipgrid-4", replNode.store)
-		replNode.publicAddr = pubSrv.addr
-		replNode.publicShutdown = pubSrv.shutdown
-
 		// Create the peer server with the replacement (empty) store and
 		// sync endpoints enabled.
 		replPeerSrv := peertls.NewPeerServerWithSync(replMgr, ":0", "gossipgrid-4", "v0.1.0-ae-repl", replNode.store, true, true, nil, 0)
@@ -487,14 +602,42 @@ func TestIntegrationFiveNodesAntiEntropy(t *testing.T) {
 		replHTTP := &http.Server{Handler: replPeerSrv.Handler()}
 		replNode.peerHTTP = replHTTP
 		replNode.peerListener = tlsListener
+		replDone := make(chan struct{})
+		replNode.peerDone = replDone
 		replNode.peerServing = true
-		go func() { _ = replHTTP.Serve(tlsListener) }()
-		replNode.peerShutdown = func() {
-			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = replHTTP.Shutdown(rctx)
-			_ = tlsListener.Close()
-			rcancel()
+		go func() {
+			defer close(replDone)
+			_ = replHTTP.Serve(tlsListener)
+		}()
+		// Register peer listener cleanup immediately upon successful
+		// acquisition, so a failed assertion or early test termination
+		// below releases the replacement peer listener and serving goroutine.
+		t.Cleanup(func() {
+			if err := aeStopServingInstance(t, "replacement-node", replHTTP, tlsListener, replDone); err != nil {
+				t.Errorf("replacement-node: peer shutdown: %v", err)
+			}
+		})
+
+		// Start the public HTTP listener for the replacement node.
+		pubSrv := newPublicServer(t, "gossipgrid-4", replNode.store)
+		replNode.publicAddr = pubSrv.addr
+		replNode.publicShutdown = func() {
+			if err := aeStopServingInstance(t, "replacement-node-public", pubSrv.srv, pubSrv.listener, pubSrv.done); err != nil {
+				t.Errorf("replacement-node: public shutdown: %v", err)
+			}
 		}
+		t.Cleanup(replNode.publicShutdown)
+
+		// peerShutdown for the replacement node: same consolidated ownership
+		// helper as original nodes (serializes on peerListenerMu, targets the
+		// current peerHTTP/peerListener/peerDone, clears peerServing only after
+		// verified Serve termination, idempotent).
+		replNode.peerShutdown = func() {
+			if err := aeStopCurrentPeer(t, replNode, "replacement-node"); err != nil {
+				t.Errorf("replacement-node: peer shutdown: %v", err)
+			}
+		}
+		t.Cleanup(replNode.peerShutdown)
 
 		// 6. Ensure its anti-entropy engine uses that replacement store.
 		//    Build the address override map: the replacement node's address
@@ -711,7 +854,61 @@ func TestIntegrationFiveNodesAntiEntropy(t *testing.T) {
 				t.Errorf("node %d: ActiveSyncs = %d after shutdown, want 0", i, s.ActiveSyncs)
 			}
 		}
-		t.Log("surviving nodes shut down cleanly; no active syncs after shutdown")
+
+		// Regression: verify actual Serve termination for each node's CURRENT
+		// peer serving instance. The peerDone channel is closed when the
+		// Serve invocation returns; a closed channel means the goroutine
+		// has actually terminated (not merely that the listener stopped
+		// accepting new connections). This catches the ownership bug where
+		// peerShutdown captured the original server/listener and missed
+		// the one installed by aeStartPeer.
+		for i := 0; i < 4; i++ {
+			select {
+			case <-nodes[i].peerDone:
+				// Serve terminated as expected.
+			default:
+				t.Errorf("node %d: peer Serve goroutine did not terminate after peerShutdown (peerDone not closed)", i)
+			}
+		}
+
+		// Regression: verify the peer listener is actually closed. A dial to
+		// the peer address must fail (secondary confirmation alongside the
+		// peerDone check above).
+		for i := 0; i < 4; i++ {
+			dialer := &net.Dialer{Timeout: 200 * time.Millisecond}
+			conn, err := dialer.DialContext(context.Background(), "tcp", nodes[i].peerAddr)
+			if err == nil {
+				_ = conn.Close()
+				t.Errorf("node %d: peer listener %s still accepting connections after peerShutdown", i, nodes[i].peerAddr)
+			}
+		}
+
+		// Regression: verify peerShutdown is idempotent (a second call on an
+		// already-stopped node is a no-op and does not error).
+		for i := 0; i < 4; i++ {
+			nodes[i].peerShutdown() // second call: must be a no-op
+			nodes[i].peerShutdown() // third call: must also be a no-op
+		}
+
+		// Regression: repeated peer stop/start on node 0. Each restart
+		// creates a new serving instance with its own peerDone channel.
+		// After the final stop, the CURRENT serving instance's peerDone
+		// must be closed (Serve terminated).
+		origDone := nodes[0].peerDone
+		aeStartPeer(t, nodes[0])
+		if nodes[0].peerDone == origDone {
+			t.Error("node 0: peerDone channel not replaced after aeStartPeer (old serving instance ownership not superseded)")
+		}
+		aeStopPeer(t, nodes[0])
+		select {
+		case <-nodes[0].peerDone:
+			// New serving instance terminated as expected.
+		default:
+			t.Error("node 0: new peer Serve goroutine did not terminate after aeStopPeer (peerDone not closed)")
+		}
+		// Final stop: idempotent no-op (already stopped).
+		aeStopPeer(t, nodes[0])
+		t.Log("surviving nodes shut down cleanly; no active syncs; peer listeners closed; Serve termination verified")
 	})
 }
 
@@ -738,7 +935,9 @@ func aeTlsListen(addr string, cfg *tls.Config) (net.Listener, error) {
 // aePublicServer holds a public HTTP server for a test node.
 type aePublicServer struct {
 	addr     string
-	shutdown func()
+	srv      *http.Server
+	listener net.Listener
+	done     chan struct{} // closed when the public Serve returns
 }
 
 // newPublicServer starts a public HTTP listener for the given node and store.
@@ -750,12 +949,283 @@ func newPublicServer(t *testing.T, podID string, st *store.Store) *aePublicServe
 	if err != nil {
 		t.Fatalf("%s: public listen: %v", podID, err)
 	}
-	go func() { _ = srv.HTTPServer.Serve(listener) }()
-	shutdown := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		_ = listener.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.HTTPServer.Serve(listener)
+	}()
+	return &aePublicServer{addr: listener.Addr().String(), srv: srv.HTTPServer, listener: listener, done: done}
+}
+
+// TestAENodeEarlyExitCleanup verifies that a subtest's registered cleanup
+// correctly releases a peer listener and serving goroutine when the subtest
+// returns. The parent test verifies from the parent context that the
+// current peer and public Serve completion signals are closed and neither
+// listener accepts connections after the subtest returns.
+func TestAENodeEarlyExitCleanup(t *testing.T) {
+	ca := newTestCA(t, "ae-early-exit")
+
+	// Capture the real fixture's addresses and completion signals in
+	// parent-level variables (set by the subtest before it returns).
+	var (
+		peerAddr     string
+		publicAddr   string
+		origPeerDone chan struct{} // the original peer serving instance's completion channel
+		peerDone     chan struct{} // the CURRENT (restarted) peer instance's completion channel
+		publicDone   chan struct{} // the public server's actual completion channel
+	)
+
+	// Exercise the real newAENode fixture within a subtest.
+	t.Run("early exit cleanup", func(subT *testing.T) {
+		node := newAENode(subT, ca, "gossipgrid-0")
+		// Capture the original peer instance's completion channel BEFORE the
+		// restart, and the public server's actual completion channel as part
+		// of the fixture.
+		peerAddr = node.peerAddr
+		publicAddr = node.publicAddr
+		origPeerDone = node.peerDone
+		publicDone = node.publicDone
+
+		// Restart the peer before the subtest exits to exercise
+		// current-instance cleanup (the subtest's registered cleanup must
+		// stop the current serving instance, not the original one).
+		aeStopPeer(subT, node)
+		aeStartPeer(subT, node)
+		// Capture the CURRENT (restarted) peer instance's completion channel
+		// AFTER aeStartPeer: it must differ from the original, proving the
+		// restart installed a new serving instance.
+		peerDone = node.peerDone
+		if peerDone == origPeerDone {
+			subT.Fatal("restarted peer completion channel is the same as the original (restart did not install a new serving instance)")
+		}
+	})
+
+	// Parent verification: the subtest has returned (with its cleanup
+	// executed). Verify from the parent context:
+	// 1. The CURRENT (restarted) peer Serve completion signal is closed — the
+	// subtest's cleanup stopped the current instance, not the original.
+	select {
+	case <-peerDone:
+		// Current peer Serve terminated as expected.
+	default:
+		t.Error("current peer Serve completion signal not closed after subtest return (current-instance cleanup failed)")
 	}
-	return &aePublicServer{addr: listener.Addr().String(), shutdown: shutdown}
+	// 1b. The public server's actual completion channel is closed.
+	select {
+	case <-publicDone:
+		// Public Serve terminated as expected.
+	default:
+		t.Error("public server completion channel not closed after subtest return (public-instance cleanup failed)")
+	}
+
+	// 2. Neither listener accepts connections. Do not close either listener
+	// here: the subtest's cleanup has already closed them; a successful dial
+	// would indicate a leak.
+	dialer := &net.Dialer{Timeout: 200 * time.Millisecond}
+	if conn, err := dialer.DialContext(context.Background(), "tcp", peerAddr); err == nil {
+		_ = conn.Close()
+		t.Errorf("peer listener %s still accepting connections after subtest cleanup", peerAddr)
+	}
+	if conn, err := dialer.DialContext(context.Background(), "tcp", publicAddr); err == nil {
+		_ = conn.Close()
+		t.Errorf("public listener %s still accepting connections after subtest cleanup", publicAddr)
+	}
+
+	t.Log("early-exit cleanup verified: peer and public listeners closed, Serve termination confirmed")
+}
+
+// TestAENodeShutdownFailureNoSilentSuccess verifies that an incomplete
+// shutdown (where the Serve goroutine does not terminate) is NOT silently
+// treated as successful. It uses a handler that blocks on a deterministic
+// release signal: the graceful Shutdown cannot complete within its deadline
+// while the handler blocks, so the helper must return the original graceful
+// shutdown error (not nil) even after successful forced cleanup.
+func TestAENodeShutdownFailureNoSilentSuccess(t *testing.T) {
+	t.Run("serve-running", func(t *testing.T) {
+		testAEShutdownFailure(t, false)
+	})
+	t.Run("serve-exited-handler-active", func(t *testing.T) {
+		testAEShutdownFailure(t, true)
+	})
+}
+
+func testAEShutdownFailure(t *testing.T, closeListenerFirst bool) {
+	t.Helper()
+	// handlerStarted is closed when the blocking handler begins executing, and
+	// handlerDone is closed (via defer) when the handler fully exits, so the
+	// test can explicitly verify the handler goroutine has terminated.
+	handlerStarted := make(chan struct{})
+	handlerDone := make(chan struct{})
+	blockingHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(handlerStarted)
+		defer close(handlerDone)
+		// Block until the request context is cancelled (by server Close).
+		<-r.Context().Done()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+
+	lc := net.ListenConfig{}
+	listener, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	addr := listener.Addr().String()
+	srv := &http.Server{Handler: blockingHandler}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(listener)
+	}()
+	// Register cleanup immediately upon resource acquisition.
+	t.Cleanup(func() {
+		if err := aeStopServingInstance(t, "shutdown-fail-regression", srv, listener, done); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
+
+	// Send the request in a goroutine; the handler blocks until the request
+	// context is cancelled by the server's Close.
+	req, err := http.NewRequestWithContext(context.Background(), "GET", "http://"+addr, nil)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext: %v", err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	respErrCh := make(chan error, 1)
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone) // closed only after the response body is closed
+		resp, rerr := client.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		respErrCh <- rerr
+	}()
+
+	// Wait for the handler to begin executing (deterministic signal).
+	select {
+	case <-handlerStarted:
+		// Handler is in-flight and blocking.
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not begin executing within 2s (test setup failed)")
+	}
+
+	if closeListenerFirst {
+		// A listener can stop accepting while an existing handler remains active.
+		// Force that state before exercising the actual shared helper.
+		if err := listener.Close(); err != nil {
+			t.Fatalf("close listener before shutdown: %v", err)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not exit after listener closure")
+		}
+		select {
+		case <-handlerDone:
+			t.Fatal("handler exited before shutdown; regression setup failed")
+		default:
+		}
+	}
+
+	// Invoke the actual shared shutdown implementation with a short
+	// configurable deadline for this regression.
+	shutdownErr := aeStopServingInstance(t, "shutdown-fail-regression", srv, listener, done,
+		aeStopServingInstanceOpts{shutdownTimeout: 100 * time.Millisecond, terminateTimeout: 2 * time.Second})
+
+	// Assert: the helper returns the expected graceful shutdown deadline error.
+	if shutdownErr == nil {
+		t.Error("expected the helper to return the graceful shutdown deadline error, got nil (graceful shutdown failure was silently discarded)")
+	} else if !errors.Is(shutdownErr, context.DeadlineExceeded) {
+		t.Errorf("expected context.DeadlineExceeded, got: %v", shutdownErr)
+	}
+
+	// Assert: Serve termination is verified (done channel is closed).
+	select {
+	case <-done:
+		// Serve terminated (forced cleanup occurred).
+	default:
+		t.Error("Serve termination not verified: done channel not closed after forced cleanup")
+	}
+
+	// Assert: the blocked handler goroutine has explicitly terminated. The
+	// handler's defer close(handlerDone) fires when it exits, so a closed
+	// handlerDone (verified with a bounded wait) proves the handler returned —
+	// not merely that its context was cancelled or the connection closed.
+	select {
+	case <-handlerDone:
+		// Handler goroutine terminated as expected.
+	case <-time.After(2 * time.Second):
+		t.Error("blocked handler did not terminate within 2s after forced close (handlerDone not closed)")
+	}
+
+	// Assert: the HTTP client goroutine has fully completed, i.e. it has closed
+	// its response body (clientDone is closed only after Body.Close).
+	select {
+	case <-clientDone:
+		// Client goroutine finished closing the response body.
+		if err := <-respErrCh; err != nil {
+			t.Logf("client goroutine terminated: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("HTTP client goroutine did not finish closing the response body within 2s after forced close")
+	}
+
+	t.Log("shutdown failure regression: helper returned the graceful shutdown error, forced cleanup occurred, Serve termination verified")
+}
+
+// TestAEStopCurrentPeer_RetainsOwnershipOnUnverifiedTermination verifies that
+// the consolidated peer-ownership helper (aeStopCurrentPeer) returns an error
+// and RETAINS ownership of the current serving instance (peerServing stays
+// true) when the Serve termination is not verified — i.e. when the completion
+// channel remains unclosed within the bounded termination deadline. This is the
+// core regression for the premature peerServing=false bug: an unverified
+// termination must not clear ownership (which would let aeStartPeer replace a
+// still-served instance and prevent subsequent cleanup from retrying).
+//
+// It uses a controlled, unresolved completion channel (a channel that is never
+// closed) so the termination check is deterministically unresolved regardless
+// of the server's real state, and a short configurable termination deadline to
+// keep the bounded wait fast.
+func TestAEStopCurrentPeer_RetainsOwnershipOnUnverifiedTermination(t *testing.T) {
+	// Controlled, unresolved completion channel: never closed, so the
+	// termination check is deterministically unresolved.
+	unresolved := make(chan struct{})
+	// Short, configurable termination deadline for the bounded wait.
+	terminateTimeout := 150 * time.Millisecond
+
+	// A real (open) listener so the helper's listener close does not panic; the
+	// completion channel is the controlled, unresolved signal.
+	lc := net.ListenConfig{}
+	listener, listenErr := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if listenErr != nil {
+		t.Fatalf("Listen: %v", listenErr)
+	}
+
+	node := &aeNode{
+		podID:        "ownership-unverified",
+		peerHTTP:     &http.Server{Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})},
+		peerListener: listener,
+		peerDone:     unresolved,
+		peerServing:  true,
+	}
+
+	err := aeStopCurrentPeer(t, node, "ownership-unverified", aeStopServingInstanceOpts{
+		shutdownTimeout:  50 * time.Millisecond,
+		terminateTimeout: terminateTimeout,
+	})
+
+	// Assert: the helper returns an error (unverified termination is surfaced,
+	// not silently treated as successful).
+	if err == nil {
+		t.Error("expected aeStopCurrentPeer to return an error for unverified Serve termination, got nil")
+	}
+
+	// Assert: ownership of the current instance is retained (peerServing stays
+	// true) so aeStartPeer will not replace it and subsequent cleanup can
+	// retry. This is the exact condition the premature-assignment bug violated.
+	if !node.peerServing {
+		t.Error("peerServing was cleared despite unverified termination (ownership lost; aeStartPeer would replace the current instance)")
+	}
+
+	t.Logf("ownership retained on unverified termination: err=%v peerServing=%v", err, node.peerServing)
 }

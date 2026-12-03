@@ -990,11 +990,9 @@ func TestSendMessageAfterCertRotation(t *testing.T) {
 	// post-write baseline is read, and the wait would then target a second
 	// reload that never occurs.
 	prevRC := nodeB.mgr.Diagnostics().ReloadCount
-	//nolint:gosec/G306 // test fixture in temp dir
 	if err := os.WriteFile(nodeB.certFile, chainPEM, 0o600); err != nil {
 		t.Fatalf("writing rotated cert: %v", err)
 	}
-	//nolint:gosec/G306 // test fixture in temp dir
 	if err := os.WriteFile(nodeB.keyFile, keyPEM, 0o600); err != nil {
 		t.Fatalf("writing rotated key: %v", err)
 	}

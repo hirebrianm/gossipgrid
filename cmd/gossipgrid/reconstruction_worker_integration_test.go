@@ -12,6 +12,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -3351,9 +3352,21 @@ func TestReconstructionWorker_TerminalSessionOutcomes(t *testing.T) {
 	}
 }
 
+// missingDepsObserver is a minimal, non-nil BootstrapSourceObserver for the
+// constructor-validation test. NewReconstructionWorker only checks that the
+// observer is non-nil; it never calls Observe at construction time.
+type missingDepsObserver struct{}
+
+func (o *missingDepsObserver) Observe(_ context.Context, _, _ string, _ lifecycle.RequestContext, _ string) (lifecycle.SourceObservationResult, error) {
+	return lifecycle.SourceObservationResult{}, errors.New("not used in constructor test")
+}
+
 // TestReconstructionWorker_MissingDependencies verifies that the worker
 // rejects nil required dependencies at construction time (fail-closed,
-// no nil-pointer panic).
+// no nil-pointer panic). It uses lightweight, valid, non-running dependencies
+// (no full lifecycle node, no mTLS, no SQLite) because NewReconstructionWorker
+// only checks nil-ness and validates the config — it never calls methods on
+// the dependencies at construction.
 func TestReconstructionWorker_MissingDependencies(t *testing.T) {
 	baseCfg := lifecycle.WorkerConfig{
 		MetadataPollInterval:    10 * time.Millisecond,
@@ -3383,58 +3396,75 @@ func TestReconstructionWorker_MissingDependencies(t *testing.T) {
 		MaxTraversalRounds: 2,
 	}
 
+	// Lightweight valid dependencies (no full node, no mTLS, no SQLite,
+	// no started goroutines). The controller is constructed but NOT started.
+	ctrl, registrar := lifecycle.NewControllerWithPromotionSession(
+		lifecycle.Config{MetadataPollInterval: time.Second, NodeID: "gossipgrid-1", Enabled: true},
+		nil, nil, nil, nil,
+	)
+	snapFn := lifecycle.DiscoverySnapshotFunc(func() lifecycle.DiscoverySnapshotView {
+		return lifecycle.DiscoverySnapshotView{
+			ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1"},
+			Mode:               "static",
+			LastUpdated:        time.Now(),
+		}
+	})
+	observer := &missingDepsObserver{}
+	sel, err := lifecycle.NewBootstrapSourceSelector(lifecycle.SelectorConfig{
+		IdentitySuffix: intSuffix, MaxCandidates: 1,
+		SelectionBudget: 1 * time.Second, ObservationBudget: 1 * time.Second,
+	}, snapFn, observer, ctrl, "gossipgrid-1")
+	if err != nil {
+		t.Fatalf("NewBootstrapSourceSelector: %v", err)
+	}
+
+	// Build the base deps with all valid dependencies.
+	baseDeps := lifecycle.WorkerDeps{
+		Controller:          ctrl,
+		Registrar:           registrar,
+		Selector:            sel,
+		Observer:            observer,
+		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Clock:               newWorkerTestClock().Now,
+		DiscoverySnapshotFn: snapFn,
+		OrchestratorFactory: &mockOrchestratorFactory{outcome: lifecycle.SessionLocalFailure},
+	}
+
+	// Positive control: all valid dependencies → constructor succeeds.
+	t.Run("ValidDependencies", func(t *testing.T) {
+		w, err := lifecycle.NewReconstructionWorker(baseCfg, baseDeps)
+		if err != nil {
+			t.Fatalf("NewReconstructionWorker with valid deps: unexpected error: %v", err)
+		}
+		if w == nil {
+			t.Fatal("NewReconstructionWorker with valid deps: expected non-nil worker, got nil")
+		}
+	})
+
 	cases := []struct {
 		name string
 		mut  func(*lifecycle.WorkerDeps)
+		want string // expected error substring
 	}{
-		{"NilController", func(d *lifecycle.WorkerDeps) { d.Controller = nil }},
-		{"NilRegistrar", func(d *lifecycle.WorkerDeps) { d.Registrar = nil }},
-		{"NilSelector", func(d *lifecycle.WorkerDeps) { d.Selector = nil }},
-		{"NilObserver", func(d *lifecycle.WorkerDeps) { d.Observer = nil }},
-		{"NilDiscoverySnapshotFn", func(d *lifecycle.WorkerDeps) { d.DiscoverySnapshotFn = nil }},
-		{"NilOrchestratorFactory", func(d *lifecycle.WorkerDeps) { d.OrchestratorFactory = nil }},
+		{"NilController", func(d *lifecycle.WorkerDeps) { d.Controller = nil }, "controller must be non-nil"},
+		{"NilRegistrar", func(d *lifecycle.WorkerDeps) { d.Registrar = nil }, "registrar must be non-nil"},
+		{"NilSelector", func(d *lifecycle.WorkerDeps) { d.Selector = nil }, "selector must be non-nil"},
+		{"NilObserver", func(d *lifecycle.WorkerDeps) { d.Observer = nil }, "observer must be non-nil"},
+		{"NilDiscoverySnapshotFn", func(d *lifecycle.WorkerDeps) { d.DiscoverySnapshotFn = nil }, "discovery snapshot function must be non-nil"},
+		{"NilOrchestratorFactory", func(d *lifecycle.WorkerDeps) { d.OrchestratorFactory = nil }, "orchestrator factory must be non-nil"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ca := newTestCA(t, "rw-missing-deps")
-			meta := lifecycle.ClusterMetadata{
-				ClusterID: "c-md", EpochID: "e-md", Generation: 1,
-				Initialized: true, GenesisConsumer: "gossipgrid-0", DataLossProtected: true,
-			}
-			node := newLifecycleTestNode(t, ca, "gossipgrid-1", nodeTestOpts{
-				engines:              true,
-				withPromotionSession: true,
-			})
-			node.setMetadata(meta)
-
-			observer := peertls.NewBootstrapSourceObserver(node.client)
-			snapFn := lifecycle.DiscoverySnapshotFunc(func() lifecycle.DiscoverySnapshotView {
-				return lifecycle.DiscoverySnapshotView{
-					ExpectedIdentities: []string{"gossipgrid-0", "gossipgrid-1"},
-					Mode:               "static",
-					LastUpdated:        time.Now(),
-				}
-			})
-			sel, _ := lifecycle.NewBootstrapSourceSelector(lifecycle.SelectorConfig{
-				IdentitySuffix: intSuffix, MaxCandidates: 1,
-				SelectionBudget: 1 * time.Second, ObservationBudget: 1 * time.Second,
-			}, snapFn, observer, node.ctrl, "gossipgrid-1")
-
-			d := lifecycle.WorkerDeps{
-				Controller:          node.ctrl,
-				Registrar:           node.registrar,
-				Selector:            sel,
-				Observer:            observer,
-				Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
-				Clock:               newWorkerTestClock().Now,
-				DiscoverySnapshotFn: snapFn,
-				OrchestratorFactory: &mockOrchestratorFactory{outcome: lifecycle.SessionLocalFailure},
-			}
+			d := baseDeps // copy
 			tc.mut(&d)
 			_, err := lifecycle.NewReconstructionWorker(baseCfg, d)
 			if err == nil {
 				t.Errorf("NewReconstructionWorker with %s: expected error, got nil", tc.name)
+				return
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("NewReconstructionWorker with %s: error %q, want containing %q", tc.name, err, tc.want)
 			}
 		})
 	}

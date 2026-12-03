@@ -253,7 +253,6 @@ func TestIntegrationTwoNodesMTLS(t *testing.T) {
 	// (f) Rotate node1's trust bundle to include the untrusted CA: after the
 	// rotation, a client signed by the untrusted CA must now be accepted.
 	rcBeforeTrust := node1.mgr.Diagnostics().ReloadCount
-	//nolint:gosec/G306 // test fixture in temp dir
 	if err := os.WriteFile(node1.trustFile, trustBundlePEMTwo(sharedCA, untrustedCA), 0o600); err != nil {
 		t.Fatalf("writing node1 trust bundle: %v", err)
 	}
@@ -549,11 +548,9 @@ func rotateNodeCert(t *testing.T, node *integrationNode, ca *testCA) {
 	t.Helper()
 	cert, key := issueLeafCert(t, ca, node.podID+"."+intSuffix)
 	chainPEM, keyPEM := certKeyPEMTwo(t, cert, key, ca)
-	//nolint:gosec/G306 // test fixture in temp dir
 	if err := os.WriteFile(node.certFile, chainPEM, 0o600); err != nil {
 		t.Fatalf("writing rotated cert: %v", err)
 	}
-	//nolint:gosec/G306 // test fixture in temp dir
 	if err := os.WriteFile(node.keyFile, keyPEM, 0o600); err != nil {
 		t.Fatalf("writing rotated key: %v", err)
 	}
@@ -723,7 +720,6 @@ func trustBundlePEMTwo(ca1, ca2 *testCA) []byte {
 func writePEMFile(t *testing.T, dir, name string, data []byte) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
-	//nolint:gosec/G306 // test fixtures are ephemeral, per-test temp dirs
 	if err := os.WriteFile(p, data, 0o600); err != nil {
 		t.Fatalf("writing %s: %v", p, err)
 	}

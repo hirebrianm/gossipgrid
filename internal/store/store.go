@@ -101,7 +101,6 @@ func New(path string) (*Store, error) {
 func newStore(path string, log *slog.Logger) (*Store, error) {
 	dir := filepath.Dir(path)
 	if dir != "." && dir != "" {
-		//nolint:gosec/G301 // 0o750: directory is owned by the application user; world-read is not needed
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return nil, fmt.Errorf("creating database directory %q: %w", dir, err)
 		}

@@ -785,9 +785,11 @@ or the cluster DNS). Those are pre-existing prerequisites owned by the cluster o
   (keyed by `go.sum`); each job restores its own cache independently. No `make qa`
   aggregate is run in CI. No Docker image builds.
 
-Both CIs print per-job elapsed time on completion for bottleneck identification. See
+Both CIs print per-job elapsed time on completion for bottleneck identification. The Go test
+suite uses a configurable per-package timeout (`GO_TEST_TIMEOUT`, default 15m) to accommodate
+the integration test suite on constrained runners while still catching hangs. See
 [docs/testing.md](docs/testing.md) for the full correspondence between local `make qa` and CI
-execution.
+execution, including the timeout policy.
 
 - **Helm chart** (Milestone 7A, deployed): the chart in `deploy/helm/gossipgrid/` is validated by `make helm-lint`
   and `make deploy-checks` as part of `make qa` — no cluster access is required. It is **deployed and smoke-tested**

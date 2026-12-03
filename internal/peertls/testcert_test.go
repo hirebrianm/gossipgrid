@@ -122,7 +122,6 @@ func issueLeaf(t *testing.T, ca *testCA, spec leafCertSpec) (cert *x509.Certific
 func writePEM(t *testing.T, dir, name string, data []byte) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
-	//nolint:gosec/G306 // test fixtures are ephemeral, per-test temp dirs
 	if err := os.WriteFile(p, data, 0o600); err != nil {
 		t.Fatalf("writing %s: %v", p, err)
 	}

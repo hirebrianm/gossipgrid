@@ -267,6 +267,18 @@ Go module and build caches are stored on the runner's persistent `/cache` volume
 `go-tests-race: 142s (exit 0)`), so subsequent pipeline runs can identify remaining bottlenecks
 from the job log without external tooling.
 
+**Test timeout policy:** `make test`, `make test-race`, `make coverage`, and `make coverage-html`
+all pass `-timeout $(GO_TEST_TIMEOUT)` to `go test`. The default is **15m** (900s) per package,
+up from Go's built-in default of 10m (600s). The rationale is the observed GitLab CI failure on
+commit `9cb35b4e` (2026-12-03): `make qa` failed after 849s because the `cmd/gossipgrid` package
+exhausted Go's default 600s package-test timeout during test execution. The new 900s default
+provides additional headroom pending CI verification on the constrained runner. The value is
+configurable: override with `GO_TEST_TIMEOUT=30m` for a larger budget or `GO_TEST_TIMEOUT=0`
+to disable (0 means no timeout; not recommended for CI). This is a finite, documented ceiling —
+it is not a relaxation of test behavior. Local macOS measurements and GitLab runner
+measurements are distinct; the timeout was chosen from the observed runner failure, not from
+local timing.
+
 Why this layer matters: the same Makefile targets work on macOS (local) and Linux (CI), and the
 artifact-free guarantee means a green CI is a *verification* result, not a side-effect on the
 repository. `make qa` remains the complete local validation command; CI decomposes the same

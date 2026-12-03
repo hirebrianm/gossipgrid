@@ -137,6 +137,17 @@ help: ## Show this help (default target)
 # to link statically (omits sqlite3_load_extension, which needs dynamic loading).
 GO_TAGS := sqlite_omit_load_extension
 
+# Go test timeout per package. Go's default is 10m (600s), which was
+# exhausted by the cmd/gossipgrid package on a constrained GitLab runner
+# (the 2026-12-03 pipeline failed after 849s with the package-wide
+# timeout expiring during test execution). This value provides additional
+# headroom pending CI verification. It is a finite, documented ceiling:
+# it catches hangs (a stuck test will be killed) while giving the
+# slowest integration package room to complete. Override with
+# GO_TEST_TIMEOUT=30m for a larger budget or GO_TEST_TIMEOUT=0 to disable
+# (0 means no timeout; not recommended for CI).
+GO_TEST_TIMEOUT ?= 15m
+
 .PHONY: build
 build: ## Build the binary into ./bin
 	@mkdir -p $(BIN_DIR)
@@ -152,11 +163,11 @@ run: build ## Build and run the application locally
 # kinds run; -short is not passed, so the integration suite is included.
 .PHONY: test
 test: ## Run all Go tests (unit and integration)
-	$(GOFIPS140_ENV) CGO_ENABLED=1 go test -tags $(GO_TAGS) ./...
+	$(GOFIPS140_ENV) CGO_ENABLED=1 go test -tags $(GO_TAGS) -timeout $(GO_TEST_TIMEOUT) ./...
 
 .PHONY: test-race
 test-race: ## Run all Go tests (unit and integration) with race detection
-	$(GOFIPS140_ENV) CGO_ENABLED=1 go test -tags $(GO_TAGS) -race ./...
+	$(GOFIPS140_ENV) CGO_ENABLED=1 go test -tags $(GO_TAGS) -race -timeout $(GO_TEST_TIMEOUT) ./...
 
 # test-evidence runs the GossipGrid Stage 3E operator utility functional tests
 # (scripts/test_gossipgrid_3e_evidence.py) against local HTTP fixtures and
@@ -454,7 +465,7 @@ coverage: ## Measure Go statement coverage (unit+integration) into a temp dir ou
 	if [ $$rc -ne 0 ] || [ -z "$$out" ] || [ ! -d "$$out" ]; then \
 		echo "ERROR: coverage output directory creation failed (rc=$$rc)"; exit 1; fi; \
 	$(GOFIPS140_ENV) CGO_ENABLED=1 go test -tags $(GO_TAGS) -race -covermode=atomic \
-		-coverpkg=./... -coverprofile="$$out/coverage.out" ./... ; rc=$$?; \
+		-timeout $(GO_TEST_TIMEOUT) -coverpkg=./... -coverprofile="$$out/coverage.out" ./... ; rc=$$?; \
 	if [ $$rc -ne 0 ]; then echo "ERROR: go test coverage run failed (rc=$$rc)"; rm -rf "$$out"; exit $$rc; fi; \
 	total=$$(go tool cover -func="$$out/coverage.out" 2>&1) ; \
 	rc=$$?; \
@@ -476,7 +487,7 @@ coverage-html: ## Generate a source-level HTML coverage report into a temp dir o
 	if [ $$rc -ne 0 ] || [ -z "$$out" ] || [ ! -d "$$out" ]; then \
 		echo "ERROR: coverage output directory creation failed (rc=$$rc)"; exit 1; fi; \
 	$(GOFIPS140_ENV) CGO_ENABLED=1 go test -tags $(GO_TAGS) -race -covermode=atomic \
-		-coverpkg=./... -coverprofile="$$out/coverage.out" ./... ; rc=$$?; \
+		-timeout $(GO_TEST_TIMEOUT) -coverpkg=./... -coverprofile="$$out/coverage.out" ./... ; rc=$$?; \
 	if [ $$rc -ne 0 ]; then echo "ERROR: go test coverage run failed (rc=$$rc)"; rm -rf "$$out"; exit $$rc; fi; \
 	$(GOFIPS140_ENV) CGO_ENABLED=1 go tool cover -html="$$out/coverage.out" -o "$$out/coverage.html" ; \
 	rc=$$?; \
