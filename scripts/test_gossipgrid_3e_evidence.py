@@ -1088,6 +1088,13 @@ class TestPasswordFile(unittest.TestCase):
             fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
             with os.fdopen(fd, "w") as f:
                 f.write("pw\n")
+            # The mode argument to os.open is masked by the process umask.
+            # With umask 077 the file would be 0600 (not world-readable),
+            # so the production validator would accept it and the test
+            # would fail. Explicitly set the intended 0644 permissions.
+            os.chmod(p, 0o644)
+            effective = os.stat(p).st_mode & 0o777
+            self.assertEqual(effective, 0o644, "fixture must be 0644 (got %o)" % effective)
             with self.assertRaises(SystemExit):
                 gg3e.read_password_file(p)
 

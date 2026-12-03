@@ -7,12 +7,13 @@ statement coverage does and does not tell you.
 
 **Status:** The Go unit and integration suites, the Python operator-utility functional tests, the
 Helm rendering and deployment regression checks, the documentation and diagram validation, and the
-artifact-free QA pipeline are all implemented and locally validated. The Go suite has been
-CI-validated (the CI pipeline runs `make qa` which includes the Go tests). **The new Python
-test suite and coverage tooling have passed local validation but have not yet been committed or
-CI-validated** (they are part of the uncommitted Stage 3E preparation work). **Stage 3E — actual
-Kubernetes verification against a live 5-replica cluster — is designed and prepared (see the
-[verification runbook](stage-3e-verification.md)) but has not yet been executed.**
+artifact-free QA pipeline are all implemented and locally validated. The full suite (including the
+Python operator-utility tests and coverage tooling) has been CI-validated — the CI pipeline passed
+for the Stage 3E preparation commit. **The new CI optimization (concurrent GitHub jobs, GitLab
+cache volume, timing wrappers) is implemented in the working tree; GitLab cache persistence and
+actual performance improvements remain to be verified through pipeline execution.** **Stage 3E —
+actual Kubernetes verification against a live 5-replica cluster — is designed and prepared (see
+the [verification runbook](stage-3e-verification.md)) but has not yet been executed.**
 
 For a learning-oriented walkthrough of the concepts the tests exercise, see the
 [concept library](concepts/README.md).
@@ -223,19 +224,53 @@ Diagram *generation* (`make architecture`) writes committed SVG/PNG and is delib
 persistent binary; `make clean` removes it. Neither is part of `qa`, so a QA run never leaves a binary
 or regenerated diagram behind.
 
-Both CIs run `make qa`. The Go test suite has been CI-validated. The new Python test suite
-(`test-evidence`) and the coverage tooling (`test-coverage-makexpansion`) have passed local
-validation but have **not yet been committed or CI-validated** (they are part of the uncommitted
-Stage 3E preparation work). Once committed and pushed, the CI pipeline will pick them up:
+## CI execution structure
 
-- **GitLab CI** (`.gitlab-ci.yml`) — the `golang:1.27-alpine` runner image installs `python3`
-  (alongside `build-base`, `sqlite-static`, `sqlite-dev`, `helm`, etc.) so `test-evidence`
-  and `test-coverage-makexpansion` run without any CI change.
-- **GitHub Actions** (`.github/workflows/ci.yml`) — `ubuntu-latest` runners ship with `python3`
-  preinstalled, so both targets also run without a CI change.
+The two CI systems map the `make qa` constituent checks onto their execution models differently:
 
-Why this layer matters: the same commands work on macOS (local) and Linux (CI), and the artifact-free
-guarantee means a green CI is a *verification* result, not a side-effect on the repository.
+**GitHub Actions** (`.github/workflows/ci.yml`) — the checks are split into **concurrent jobs**:
+
+| Job | Makefile targets |
+| --- | --- |
+| `static-checks` | `fmt-check`, `vet`, `lint`, `security`, `docs-lint`, `diagrams-check`, `helm-lint`, `deploy-checks` |
+| `go-tests` | `test` |
+| `go-tests-race` | `test-race` |
+| `tools` | `test-evidence`, `test-version-injection`, `test-deploy-pipefail`, `test-coverage-makexpansion` |
+| `build` (gated on all four) | `build` |
+
+The four validation jobs run **concurrently** on separate `ubuntu-latest` runners; the `build` job
+starts only after all four pass. No job runs the `make qa` aggregate — the constituent targets are
+invoked directly, so no check is executed twice.
+
+**GitLab CI** (`.gitlab-ci.yml`) — the runner executes one job at a time, so splitting `make qa`
+into multiple jobs would multiply container preparation and tool installation without reducing
+elapsed time. The single `qa` job runs `make qa` (all checks in one process), followed by the
+sequential `build` job (which installs only minimal CGO dependencies — no lint tools or Helm).
+Go module and build caches are stored on the runner's persistent `/cache` volume.
+
+**Caching:**
+
+- **GitLab** — `GOMODCACHE=/cache/go-mod` and `GOCACHE=/cache/go-build` point Go's module cache
+  and build cache at the runner's persistent `/cache` volume (outside the repository working
+  tree). No GitLab cache entries (compress/extract) are used: the volume is already persistent,
+  so archives would only add overhead on the constrained machine. The resolved locations are
+  printed via `go env` in each job's `before_script` for pipeline-log visibility.
+- **GitHub Actions** — `actions/setup-go` (v7) caches both the Go module cache and the build
+  cache natively, keyed by the hash of `go.sum` (`cache-dependency-path: go.sum`). Each concurrent
+  job restores its own cache independently; the four jobs do not share or merge cache state.
+  No additional `actions/cache` steps are used.
+- **Tool installs** — `golangci-lint`, `gosec`, `goldmark-lint` (GitLab `before_script` / GitHub
+  workflow steps), and `helm` (GitLab `before_script` only, pinned tarball). The Go module cache
+  ensures the tools' dependencies are not re-downloaded.
+
+**Timing visibility:** each CI job prints its elapsed seconds on completion (e.g.
+`go-tests-race: 142s (exit 0)`), so subsequent pipeline runs can identify remaining bottlenecks
+from the job log without external tooling.
+
+Why this layer matters: the same Makefile targets work on macOS (local) and Linux (CI), and the
+artifact-free guarantee means a green CI is a *verification* result, not a side-effect on the
+repository. `make qa` remains the complete local validation command; CI decomposes the same
+constituent checks for parallelism (GitHub) or preserves the aggregate (GitLab).
 
 ## Actual Kubernetes verification (Stage 3E) — prepared, not executed
 

@@ -3,6 +3,21 @@
 # Runs on pushes to main, development branches, and pull requests.
 # No Docker image builds; no reference to private GitLab infrastructure.
 # FIPS-enabled builds by default (FIPS_MODULE=v1.0.0).
+#
+# Job structure (concurrent unless gated):
+#   static-checks  — fmt, vet, lint, security, docs, diagrams, helm, deploy checks
+#   go-tests       — go test ./... (unit + integration)
+#   go-tests-race  — go test -race ./... (unit + integration under race detector)
+#   tools          — Python utility tests, version-injection, pipefail, coverage expansion
+#   build          — gated on all four above; compiles the binary and uploads it
+#
+# All jobs share the same Makefile targets (no duplicated implementation in YAML).
+# No `make qa` aggregate is run in CI: the constituent checks are the jobs themselves.
+#
+# Caching: actions/setup-go v7 caches both the Go module cache and the build
+# cache natively (keyed by the cache-dependency-path). No additional
+# actions/cache steps are needed. The four concurrent jobs each get their own
+# fresh cache from setup-go; they do not share or merge cache state.
 
 name: CI
 
@@ -30,8 +45,8 @@ env:
   FIPS_MODULE: "v1.0.0"
 
 jobs:
-  qa:
-    name: QA (fmt, vet, lint, security, tests)
+  static-checks:
+    name: Static checks (fmt, vet, lint, security, docs, diagrams, helm)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -39,42 +54,129 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        # actions/setup-go v7.1.0
+        # actions/setup-go v7.1.0 — caches Go module cache and build cache
+        # natively, keyed by the hash of go.sum.
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install CGO dependencies
+        # go vet and golangci-lint analyze packages containing CGO code
+        # (SQLite store); the compiler and SQLite dev headers must be present.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libsqlite3-dev
+
+      - name: Install linting tools
+        run: |
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}
+          go install github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}
+          go install github.com/mrueg/goldmark-lint/cmd/goldmark-lint@${GOLDMARK_LINT_VERSION}
+
+      - name: Run static checks
+        run: |
+          start=$SECONDS
+          rc=0
+          make fmt-check vet lint security docs-lint diagrams-check helm-lint deploy-checks || rc=$?
+          echo "static-checks: $(( SECONDS - start ))s (exit $rc)"
+          exit "$rc"
+
+  go-tests:
+    name: Go tests (unit + integration)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go.sum
 
       - name: Install CGO dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential libsqlite3-dev
 
-      - name: Install golangci-lint
-        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}
+      - name: Run Go tests
+        run: |
+          start=$SECONDS
+          rc=0
+          make test || rc=$?
+          echo "go-tests: $(( SECONDS - start ))s (exit $rc)"
+          exit "$rc"
 
-      - name: Install gosec
-        run: go install github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}
+  go-tests-race:
+    name: Go tests (race detector)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      - name: Install goldmark-lint
-        run: go install github.com/mrueg/goldmark-lint/cmd/goldmark-lint@${GOLDMARK_LINT_VERSION}
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go.sum
 
-      - name: Run make qa
-        run: make qa
+      - name: Install CGO dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libsqlite3-dev
+
+      - name: Run race-detector tests
+        run: |
+          start=$SECONDS
+          rc=0
+          make test-race || rc=$?
+          echo "go-tests-race: $(( SECONDS - start ))s (exit $rc)"
+          exit "$rc"
+
+  tools:
+    name: Tooling (Python utility, version injection, pipefail, coverage expansion)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Go
+        # Needed for the Makefile's version-detection script (bash scripts/version.sh)
+        # and for any `go env` / `go build` invocations within the tooling targets.
+        # The tooling targets themselves (Python tests, shell scripts) do not
+        # compile Go code, so no CGO dependencies are required.
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Run tooling tests
+        run: |
+          start=$SECONDS
+          rc=0
+          make test-evidence test-version-injection test-deploy-pipefail test-coverage-makexpansion || rc=$?
+          echo "tools: $(( SECONDS - start ))s (exit $rc)"
+          exit "$rc"
 
   build:
     name: Build binary
     runs-on: ubuntu-latest
-    needs: qa
+    needs: [static-checks, go-tests, go-tests-race, tools]
     steps:
       - name: Checkout
-        # actions/checkout v7.0.1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        # actions/setup-go v7.1.0
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go.sum
 
       - name: Install CGO dependencies
         run: |
@@ -82,7 +184,12 @@ jobs:
           sudo apt-get install -y build-essential libsqlite3-dev
 
       - name: Build
-        run: make build
+        run: |
+          start=$SECONDS
+          rc=0
+          make build || rc=$?
+          echo "build: $(( SECONDS - start ))s (exit $rc)"
+          exit "$rc"
 
       - name: Verify binary
         run: |

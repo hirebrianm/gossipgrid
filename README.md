@@ -334,7 +334,7 @@ The `make qa` target runs the following checks (read-only; it never modifies tra
 - `helm-lint` and `deploy-checks` (Helm chart validation, no cluster access)
 - `go test` and `go test -race` (all Go tests: unit and integration)
 - `test-evidence` (Python operator utility functional tests for the Stage 3E evidence tool)
-- `test-version-injection` and `test-deploy-pipefail` (regression tests)
+- `test-version-injection`, `test-deploy-pipefail`, and `test-coverage-makexpansion` (regression tests)
 
 ### FIPS 140-3 builds
 
@@ -770,11 +770,25 @@ or the cluster DNS). Those are pre-existing prerequisites owned by the cluster o
 
 ## CI/CD
 
-- **GitLab CI** (`.gitlab-ci.yml`): primary pipeline — QA (fmt, vet, lint, security, docs-lint, diagrams-check,
-  helm-lint, deploy-checks, tests, race detection) and binary build. FIPS-enabled by default. Optional manual
-  Docker image build for tags. The QA stage also validates the Helm chart (lint + template + deploy checks).
-- **GitHub Actions** (`.github/workflows/ci.yml`): public mirror pipeline — same QA and build steps. No Docker image
-  builds.
+- **GitLab CI** (`.gitlab-ci.yml`): primary pipeline — a single `qa` job runs `make qa` (fmt, vet,
+  lint, security, docs-lint, diagrams-check, helm-lint, deploy-checks, Go tests, race detection,
+  Python utility tests, regression tests), followed by a sequential `build` job. FIPS-enabled by
+  default. Optional manual Docker image build for tags. The runner executes one job at a time;
+  Go module and build caches are stored on the runner's persistent `/cache` volume (via
+  `GOMODCACHE=/cache/go-mod` and `GOCACHE=/cache/go-build`), eliminating repeated dependency
+  downloads and compilation across runs. The build job installs only minimal CGO dependencies
+  (no lint tools or Helm).
+- **GitHub Actions** (`.github/workflows/ci.yml`): public mirror pipeline — the `make qa`
+  constituent checks are split into four **concurrent** jobs (`static-checks`, `go-tests`,
+  `go-tests-race`, `tools`) that run in parallel on separate runners, gated by a `build` job that
+  starts only after all four pass. `actions/setup-go` provides native Go module and build cache
+  (keyed by `go.sum`); each job restores its own cache independently. No `make qa`
+  aggregate is run in CI. No Docker image builds.
+
+Both CIs print per-job elapsed time on completion for bottleneck identification. See
+[docs/testing.md](docs/testing.md) for the full correspondence between local `make qa` and CI
+execution.
+
 - **Helm chart** (Milestone 7A, deployed): the chart in `deploy/helm/gossipgrid/` is validated by `make helm-lint`
   and `make deploy-checks` as part of `make qa` — no cluster access is required. It is **deployed and smoke-tested**
   in the staging cluster (see the [staging runbook](deploy/STAGING-RUNBOOK.md) for the remaining acceptance tests).
