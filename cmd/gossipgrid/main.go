@@ -916,7 +916,17 @@ func run() (retErr error) {
 				Logger:              logger,
 				Clock:               time.Now,
 				DiscoverySnapshotFn: lifecycle.NewDiscoverySnapshotFunc(discMgr),
-				OrchestratorFactory: NewReconstructionOrchestratorFactory(aEngine),
+				// Stage 3E: wire the narrow, dedicated, read-only
+				// reconstruction logger into the orchestrator factory so the
+				// production adapter can emit the structured verification
+				// evidence (phase transitions, progress, authorization
+				// suspension, terminal outcomes, completion) derived from the
+				// actual typed CatchUpSessionResult/Progress snapshots. It is
+				// a child of the application logger (a distinct, scoped
+				// logger; the existing worker-level lifecycle logs are
+				// unaffected) and is read-only (the adapter never mutates it).
+				OrchestratorFactory: NewReconstructionOrchestratorFactory(aEngine,
+					logger.With("component", "reconstruction")),
 			}
 			reconWorker, wErr := lifecycle.NewReconstructionWorker(wCfg, wDeps)
 			if wErr != nil {

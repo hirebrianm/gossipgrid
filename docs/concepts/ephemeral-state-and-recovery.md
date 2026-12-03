@@ -684,7 +684,9 @@ and the caller-driven initial catch-up (Stage 3C.3) are implemented; source disc
 selection (Stage 3B) is implemented; the production orchestration that schedules the catch-up
 and drives the `READY` promotion is implemented and locally tested. The full reconstruction
 workflow is implemented and locally tested; its Kubernetes execution remains planned for
-Stage 3E (end-to-end Kubernetes reconstruction verification).
+Stage 3E (end-to-end Kubernetes reconstruction verification; see the
+[Stage 3E verification runbook](../stage-3e-verification.md), which is prepared but not yet
+executed).
 
 **What is already implemented and locally tested (Stage 2, M5B).** The Stage 2 *mechanism*
 is implemented: an authorized bootstrap inventory retrieval, a bounded message retrieval, and

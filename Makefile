@@ -146,13 +146,27 @@ build: ## Build the binary into ./bin
 run: build ## Build and run the application locally
 	$(BIN)
 
+# `go test ./...` runs every Go test in the module: the unit tests in
+# internal/... plus the integration tests (cmd/gossipgrid/*_integration_test.go,
+# which stand up real mTLS peers and SQLite). The help text reflects that both
+# kinds run; -short is not passed, so the integration suite is included.
 .PHONY: test
-test: ## Run unit tests
+test: ## Run all Go tests (unit and integration)
 	$(GOFIPS140_ENV) CGO_ENABLED=1 go test -tags $(GO_TAGS) ./...
 
 .PHONY: test-race
-test-race: ## Run unit tests with race detection
+test-race: ## Run all Go tests (unit and integration) with race detection
 	$(GOFIPS140_ENV) CGO_ENABLED=1 go test -tags $(GO_TAGS) -race ./...
+
+# test-evidence runs the GossipGrid Stage 3E operator utility functional tests
+# (scripts/test_gossipgrid_3e_evidence.py) against local HTTP fixtures and
+# doubles that replace subprocess execution. It uses only the Python 3
+# standard library. The -B flag disables bytecode compilation so no __pycache__
+# or .pyc artifacts are written into the working tree.
+.PHONY: test-evidence
+test-evidence: ## Run the Python operator utility functional tests (Stage 3E evidence tool)
+	$(call check_tool,python3,install with: apk add python3 (Alpine) or apt-get install python3 (Debian))
+	python3 -B scripts/test_gossipgrid_3e_evidence.py
 
 .PHONY: fmt
 fmt: ## Format Go sources (modifies files)
@@ -411,7 +425,74 @@ all: ## Run QA, generate diagrams and build the application
 # helm-lint and deploy-checks are included in qa (the Helm chart is part of
 # the deliverables; the regression checks validate the rendered output).
 .PHONY: qa
-qa: fmt-check vet lint security docs-lint diagrams-check helm-lint deploy-checks test test-race test-version-injection test-deploy-pipefail ## Verify fmt, vet, lint, security, docs, diagrams (source sync+lint), helm, deploy checks, tests, race, and version regression
+qa: fmt-check vet lint security docs-lint diagrams-check helm-lint deploy-checks test test-race test-evidence test-version-injection test-deploy-pipefail test-coverage-makexpansion ## Verify fmt, vet, lint, security, docs, diagrams (source sync+lint), helm, deploy checks, Go tests, race, Python utility tests, version regression, and coverage expansion regression
+
+# coverage and coverage-html measure statement coverage of the full Go test
+# suite (unit and integration) with -coverpkg=./.... Coverage is computed per
+# instrumented package and the overall figure is weighted by each package's
+# instrumented statement count (the value go tool cover reports as the total
+# line), NOT an arithmetic average of the per-package percentages. The
+# coverage mode is "atomic" (the default under -race) so concurrent test
+# goroutines record counts correctly.
+#
+# Artifacts are written OUTSIDE the repository working tree: a per-run
+# directory under ${TMPDIR:-/tmp}, created by the shared helper
+# scripts/coverage_outdir.sh which REFUSES a base that resolves inside the
+# working tree (an artifact-management requirement). Neither target modifies
+# tracked sources, creates persistent binaries, or is part of qa (qa must stay
+# artifact-free and must not run the Go suite a third time solely for
+# coverage). The profile and HTML report paths are printed on stdout for the
+# operator. All command failures propagate (the go test, go tool cover, and
+# per-package summary steps all check their exit codes; a failed Go command is
+# never masked by a successful awk or summary step).
+
+.PHONY: coverage
+coverage: ## Measure Go statement coverage (unit+integration) into a temp dir outside the repo; prints profile + per-package table
+	$(call check_tool,go,install Go)
+	@out=$$(bash scripts/coverage_outdir.sh) ; \
+	rc=$$?; \
+	if [ $$rc -ne 0 ] || [ -z "$$out" ] || [ ! -d "$$out" ]; then \
+		echo "ERROR: coverage output directory creation failed (rc=$$rc)"; exit 1; fi; \
+	$(GOFIPS140_ENV) CGO_ENABLED=1 go test -tags $(GO_TAGS) -race -covermode=atomic \
+		-coverpkg=./... -coverprofile="$$out/coverage.out" ./... ; rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "ERROR: go test coverage run failed (rc=$$rc)"; rm -rf "$$out"; exit $$rc; fi; \
+	total=$$(go tool cover -func="$$out/coverage.out" 2>&1) ; \
+	rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "ERROR: go tool cover -func failed (rc=$$rc):"; printf '%s\n' "$$total"; rm -rf "$$out"; exit $$rc; fi; \
+	pct=$$(printf '%s\n' "$$total" | awk '/^total:/{print $$3; exit}'); \
+	if [ -z "$$pct" ]; then echo "ERROR: coverage summary generation failed (no total line)"; rm -rf "$$out"; exit 1; fi; \
+	echo "Coverage profile: $$out/coverage.out"; \
+	echo "Overall statement coverage: $$pct"; \
+	echo ""; \
+	echo "Per-package statement coverage (from the SAME profile; grouped by Go package, statement-weighted):"; \
+	bash scripts/coverage_summary.sh "$$out/coverage.out" ; rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "ERROR: per-package coverage summary failed (rc=$$rc)"; rm -rf "$$out"; exit $$rc; fi
+
+.PHONY: coverage-html
+coverage-html: ## Generate a source-level HTML coverage report into a temp dir outside the repo; prints HTML report + profile paths
+	$(call check_tool,go,install Go)
+	@out=$$(bash scripts/coverage_outdir.sh) ; \
+	rc=$$?; \
+	if [ $$rc -ne 0 ] || [ -z "$$out" ] || [ ! -d "$$out" ]; then \
+		echo "ERROR: coverage output directory creation failed (rc=$$rc)"; exit 1; fi; \
+	$(GOFIPS140_ENV) CGO_ENABLED=1 go test -tags $(GO_TAGS) -race -covermode=atomic \
+		-coverpkg=./... -coverprofile="$$out/coverage.out" ./... ; rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "ERROR: go test coverage run failed (rc=$$rc)"; rm -rf "$$out"; exit $$rc; fi; \
+	$(GOFIPS140_ENV) CGO_ENABLED=1 go tool cover -html="$$out/coverage.out" -o "$$out/coverage.html" ; \
+	rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "ERROR: HTML generation failed (rc=$$rc)"; rm -rf "$$out"; exit $$rc; fi; \
+	total=$$(go tool cover -func="$$out/coverage.out" 2>&1) ; \
+	rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "ERROR: go tool cover -func failed (rc=$$rc):"; printf '%s\n' "$$total"; rm -rf "$$out"; exit $$rc; fi; \
+	pct=$$(printf '%s\n' "$$total" | awk '/^total:/{print $$3; exit}'); \
+	if [ -z "$$pct" ]; then echo "ERROR: coverage summary generation failed (no total line)"; rm -rf "$$out"; exit 1; fi; \
+	echo "HTML coverage report: $$out/coverage.html"; \
+	echo "Coverage profile: $$out/coverage.out"; \
+	echo "Overall statement coverage: $$pct"
+
+.PHONY: test-coverage-makexpansion
+test-coverage-makexpansion: ## Run the Makefile coverage expansion regression tests
+	bash scripts/test_coverage_makexpansion.sh
 
 .PHONY: test-version-injection
 test-version-injection: ## Run the version-detection and command-injection regression tests

@@ -42,7 +42,8 @@ registry deployed through Argo CD.
 [Security](docs/security.md) ·
 [Development plan and milestones](docs/development-plan.md) ·
 [Gossip and bootstrap](docs/gossip-and-bootstrap.md) ·
-[Data loss and recovery](docs/recovery.md)
+[Data loss and recovery](docs/recovery.md) ·
+[Testing and coverage](docs/testing.md)
 
 ## What it does
 
@@ -271,6 +272,8 @@ enter the user-facing Service.
 - [Visual design system](docs/visual-design.md) — the color, shape, and line-style conventions
   used in all diagrams and (eventually) the native visualization interface.
 - [Implementation milestones and review protocol](docs/development-plan.md)
+- [Testing and coverage](docs/testing.md) — what each testing layer validates, how the fixtures work,
+  how to reproduce, and the measured statement-coverage table.
 - [Milestone 7A staging runbook](deploy/STAGING-RUNBOOK.md)
 - [Vault and cert-manager provisioning](deploy/vault/PROVISIONING.md)
 - [Helm chart](deploy/helm/gossipgrid/Chart.yaml)
@@ -288,12 +291,15 @@ daemon.
 ```sh
 make build       # compile the binary into ./bin/gossipgrid (FIPS-enabled by default)
 make run         # build and run locally (default config: :8080, hostname node)
-make qa          # validation only: verify fmt, vet, lint, security, unit tests, race detection
+make qa          # validation only: verify fmt, vet, lint, security, Go tests, race, Python utility tests
 make all         # run QA, generate diagrams, and build the application (sequential)
 make lint        # run golangci-lint (fails on findings)
 make security    # run gosec security scan (fails on actionable findings)
-make test        # unit tests only
-make test-race   # unit tests with race detection
+make test        # run all Go tests (unit and integration)
+make test-race   # run all Go tests (unit and integration) with race detection
+make test-evidence # run the Python operator utility functional tests (Stage 3E evidence tool)
+make coverage    # measure Go statement coverage (unit+integration) into a temp dir; prints profile + total
+make coverage-html # generate a source-level HTML coverage report into a temp dir; prints HTML report + profile paths
 make fmt         # format Go sources
 make image       # build the static Docker image
 make version     # show the resolved build version, FIPS module, and image reference
@@ -303,9 +309,12 @@ make clean       # remove build outputs
 Artifact generation and validation are deliberately separated, so a validation run never rewrites
 the repository:
 
-- `make qa` — **validation only**. It verifies formatting, vet, lint, security, unit tests, and
-  race detection; it does not regenerate diagram assets, does not compile the persistent binary,
-  does not build container images, and does not rewrite Go or Markdown sources.
+- `make qa` — **validation only**. It verifies formatting, vet, lint, security, the Go test suite
+  (unit and integration), race detection, and the Python operator utility functional tests; it does
+  not regenerate diagram assets, does not compile the persistent binary, does not build container
+  images, and does not rewrite Go or Markdown sources. It does not run the Go suite a third time
+  solely for coverage — `make coverage` and `make coverage-html` are the explicit, separate coverage
+  measurements (their artifacts are written to a temporary directory outside the repository).
 - `make architecture` — explicit diagram generation: renders each canonical `docs/diagrams/*.mmd`
   source to the committed SVG/PNG outputs under `docs/diagrams/generated/`.
 - `make diagrams-render` — explicit temporary rendering validation (level 2): renders all
@@ -323,7 +332,8 @@ The `make qa` target runs the following checks (read-only; it never modifies tra
 - `golangci-lint` and `gosec`
 - `docs-lint` (goldmark-lint) and `diagrams-check` (embedded-Mermaid source sync)
 - `helm-lint` and `deploy-checks` (Helm chart validation, no cluster access)
-- `go test` and `go test -race`
+- `go test` and `go test -race` (all Go tests: unit and integration)
+- `test-evidence` (Python operator utility functional tests for the Stage 3E evidence tool)
 - `test-version-injection` and `test-deploy-pipefail` (regression tests)
 
 ### FIPS 140-3 builds

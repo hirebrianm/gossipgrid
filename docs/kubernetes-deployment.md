@@ -90,7 +90,10 @@ metadata and epoch fencing, safe genesis and initial synchronization, recovery a
 rejection, and fail-closed, partition, and catastrophic-recovery tests. The lifecycle state machine, durable
 fencing, and authorization/readiness decisions are in [lifecycle-recovery](diagrams/generated/lifecycle-recovery.svg);
 the replacement-pod initialization and stale-epoch rejection flow is in
-[lifecycle-recovery-sequence](diagrams/generated/lifecycle-recovery-sequence.svg).
+[lifecycle-recovery-sequence](diagrams/generated/lifecycle-recovery-sequence.svg). The
+**Stage 3E Kubernetes verification runbook** (the controlled, operator-authorized end-to-end verification of
+the lifecycle-enabled reconstruction workflow in an isolated namespace) is in
+[stage-3e-verification.md](stage-3e-verification.md) (planned; not yet executed).
 
 ## Failure-safe probes
 

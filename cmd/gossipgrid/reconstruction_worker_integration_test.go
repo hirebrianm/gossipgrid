@@ -221,7 +221,7 @@ func (top *workerTestTopology) buildWorker(clock *workerTestClock, snapFn lifecy
 		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Clock:               clock.Now,
 		DiscoverySnapshotFn: snapFn,
-		OrchestratorFactory: NewReconstructionOrchestratorFactory(top.joinNode.aEngine),
+		OrchestratorFactory: NewReconstructionOrchestratorFactory(top.joinNode.aEngine, nil),
 	}
 	return lifecycle.NewReconstructionWorker(wCfg, wDeps)
 }
@@ -370,7 +370,7 @@ var _ lifecycle.OrchestratorFactory = (*recordingOrchestratorFactory)(nil)
 // for the given engine.
 func newRecordingOrchestratorFactory(engine *antientropy.Engine) *recordingOrchestratorFactory {
 	f := &recordingOrchestratorFactory{
-		inner:        NewReconstructionOrchestratorFactory(engine),
+		inner:        NewReconstructionOrchestratorFactory(engine, nil),
 		resultNotify: make(chan struct{}, 1),
 	}
 	return f
@@ -767,7 +767,7 @@ func TestReconstructionWorker_Integration_RestartResumption(t *testing.T) {
 		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Clock:               newWorkerTestClock().Now,
 		DiscoverySnapshotFn: snapFn,
-		OrchestratorFactory: NewReconstructionOrchestratorFactory(top.joinNode.aEngine),
+		OrchestratorFactory: NewReconstructionOrchestratorFactory(top.joinNode.aEngine, nil),
 	}
 	worker, err := lifecycle.NewReconstructionWorker(wCfg, wDeps)
 	if err != nil {
@@ -941,7 +941,7 @@ func TestReconstructionWorker_Integration_ReplaceSeed(t *testing.T) {
 		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Clock:               newWorkerTestClock().Now,
 		DiscoverySnapshotFn: snapFn,
-		OrchestratorFactory: NewReconstructionOrchestratorFactory(replNode.aEngine),
+		OrchestratorFactory: NewReconstructionOrchestratorFactory(replNode.aEngine, nil),
 	}
 	worker, err := lifecycle.NewReconstructionWorker(wCfg, wDeps)
 	if err != nil {
@@ -1107,7 +1107,7 @@ func TestReconstructionWorker_Integration_PendingGenesisPositiveControl(t *testi
 			Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
 			Clock:               newWorkerTestClock().Now,
 			DiscoverySnapshotFn: snapFn,
-			OrchestratorFactory: NewReconstructionOrchestratorFactory(node.aEngine),
+			OrchestratorFactory: NewReconstructionOrchestratorFactory(node.aEngine, nil),
 		}
 		return lifecycle.NewReconstructionWorker(wCfg, wDeps)
 	}
@@ -3122,7 +3122,7 @@ func TestReconstructionWorker_Integration_TraversalBeyondMaxCandidates(t *testin
 		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Clock:               newWorkerTestClock().Now,
 		DiscoverySnapshotFn: snapFn,
-		OrchestratorFactory: NewReconstructionOrchestratorFactory(top.joinNode.aEngine),
+		OrchestratorFactory: NewReconstructionOrchestratorFactory(top.joinNode.aEngine, nil),
 	}
 	worker, err := lifecycle.NewReconstructionWorker(wCfg, wDeps)
 	if err != nil {
@@ -3805,7 +3805,7 @@ func buildTraversalWorker(t *testing.T, joinNode *lifecycleTestNode, maxCandidat
 		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Clock:               newWorkerTestClock().Now,
 		DiscoverySnapshotFn: snapFn,
-		OrchestratorFactory: NewReconstructionOrchestratorFactory(joinNode.aEngine),
+		OrchestratorFactory: NewReconstructionOrchestratorFactory(joinNode.aEngine, nil),
 	}
 	w, err := lifecycle.NewReconstructionWorker(wCfg, wDeps)
 	if err != nil {
