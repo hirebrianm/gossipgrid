@@ -24,10 +24,10 @@ delivery and promotion are not complete. The application code that runs in the p
 
 ## Kubernetes objects (Milestone 7A — charted in the Helm chart)
 
-The table below lists the Kubernetes objects the GossipGrid Helm chart creates. The first nine rows are
-**deployed and verified** (Milestone 7A, `v0.1.0-alpha.6`); the ConfigMap and RBAC objects are **not charted**
-(they belong to Milestones 5B/5C and are intentionally absent from the 7A chart because the 7A pods do not
-call the Kubernetes API).
+The table distinguishes the original 7A deployment from the opt-in lifecycle-enabled configuration.
+The current Helm chart includes the application and operator-job RBAC templates needed for M5B.
+The authority ConfigMap is deliberately not rendered by Helm: an operator-triggered grant Job creates
+it. Stage 3E verified this configuration in a separate namespace, not the original 7A staging deployment.
 
 | Object | Function | Status |
 | --- | --- | --- |
@@ -37,8 +37,8 @@ call the Kubernetes API).
 | ClusterIP Service | User-facing HTTP routing to ready pods | ✅ Deployed and verified |
 | CiliumNetworkPolicy | Gateway reserved ingress identity (allows shared Gateway to reach web port) | ✅ Deployed and verified |
 | cert-manager CSI volume | Unique short-lived mTLS certificate per pod | ✅ Deployed and verified |
-| ConfigMap | Non-secret cluster metadata/epoch and incident history reference | 🔜 5B (not charted) |
-| ServiceAccount / Role / RoleBinding | Minimum metadata update permission only if app controls epochs | ✅ Deployed (SA only; RBAC in 5B) |
+| ConfigMap | Non-secret cluster authority and epoch metadata | Created by the explicit grant Job; verified in Stage 3E |
+| ServiceAccount / Role / RoleBinding | Read-only application identity; separate grant and finalization permissions | 7A app SA; opt-in M5B RBAC verified in Stage 3E |
 | NetworkPolicy | Restriction of peer traffic and ingress | ✅ Deployed and verified |
 
 ## Ownership boundaries

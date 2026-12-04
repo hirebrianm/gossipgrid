@@ -31,11 +31,14 @@ Read the documents in this order. Each step builds on the previous one.
    competing.
 4. **How distributed authority constrains operations** — [Distributed authority](distributed-authority.md).
    How a cluster without a leader decides who is allowed to write, read, and replicate.
-5. **How epochs fence stale participants** — [Epoch fencing](epoch-fencing.md). How an old-epoch
+5. **How a cluster is first initialized by an operator** — [Operator-controlled genesis](operator-controlled-genesis.md).
+   What a genesis seed is, how it is designated, what grants it permission, why there are two Jobs,
+   and why the seed is disposable after finalization.
+6. **How epochs fence stale participants** — [Epoch fencing](epoch-fencing.md). How an old-epoch
    replica is prevented from reintroducing stale data into a newer epoch.
-6. **How concurrency affects correctness** — [Concurrency and linearization](concurrency-and-linearization.md).
+7. **How concurrency affects correctness** — [Concurrency and linearization](concurrency-and-linearization.md).
    How the lock order and the commit boundary make a concurrent revocation and commit safe.
-7. **How ephemeral replicas recover from failures** — [Ephemeral state and recovery](ephemeral-state-and-recovery.md).
+8. **How ephemeral replicas recover from failures** — [Ephemeral state and recovery](ephemeral-state-and-recovery.md).
    What happens when a pod's local SQLite is lost, and why complete loss requires operator-controlled
    recovery rather than ordinary bootstrap.
 
@@ -80,7 +83,7 @@ Solid edges mark implemented, observed relationships.
 | Eventual consistency | [Eventual consistency](../diagrams/generated/concept-eventual-consistency.svg) ([PNG](../diagrams/generated/concept-eventual-consistency.png)) | Replicas temporarily holding different message sets, then converging |
 | Gossip vs. anti-entropy | [Gossip vs. anti-entropy](../diagrams/generated/concept-gossip-vs-antientropy.svg) ([PNG](../diagrams/generated/concept-gossip-vs-antientropy.png)) | Push-based dissemination and PULL-based reconciliation as complementary mechanisms |
 | Epoch fencing | [Epoch fencing](../diagrams/generated/concept-epoch-fencing.svg) ([PNG](../diagrams/generated/concept-epoch-fencing.png)) | An obsolete-epoch request rejected by a newer-epoch replica |
-| Operator-controlled genesis | [Operator-controlled genesis](../diagrams/generated/concept-operator-genesis.svg) ([PNG](../diagrams/generated/concept-operator-genesis.png)) | The authoritative metadata, operator authorization, one-time genesis, and finalization boundaries (Stages 1A/1B) |
+| Operator-controlled genesis | [Operator-controlled genesis](operator-controlled-genesis.md) · [diagram](../diagrams/generated/concept-operator-genesis.svg) ([PNG](../diagrams/generated/concept-operator-genesis.png)) | The concept page (educational walkthrough) and the diagram showing the authoritative metadata, operator grant, seed binding, finalization, and the seed's ordinary reconstruction boundaries (Stages 1A/1B, cluster-verified via Stage 3E) |
 | Bootstrap replication admission | [Bootstrap admission](../diagrams/generated/concept-bootstrap-admission.svg) ([PNG](../diagrams/generated/concept-bootstrap-admission.png)) | The focused sequence: an authenticated SYNCING requester, dedicated bootstrap admission, bounded fetch, guarded commit, remaining SYNCING |
 | Bootstrap privilege isolation | [Bootstrap privilege isolation](../diagrams/generated/concept-bootstrap-privilege-isolation.svg) ([PNG](../diagrams/generated/concept-bootstrap-privilege-isolation.png)) | Which operations a SYNCING replica may and may not perform |
 | Transactional installation and retention | [Transactional installation](../diagrams/generated/concept-transactional-install.svg) ([PNG](../diagrams/generated/concept-transactional-install.png)) | The accepted single-transaction sequence and the SQLite busy-timeout limitation |

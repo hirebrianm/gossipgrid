@@ -17,8 +17,8 @@ flowchart TB
     FETCH --> INSTALL --> SYNC
   end
 
-  SURV -. "Stages 3C.1–3C.3 implemented; 3D implemented" .-> BOOT
-  BOOT -.-> READY(["Controlled READY promotion - Stage 3D, implemented"])
+  SURV -->|"Stages 3C.1–3C.3 and 3D implemented, cluster-verified"| BOOT
+  BOOT -->|"Stage 3D (implemented, cluster-verified)"| READY(["Controlled READY promotion - Stage 3D, implemented"])
   UNKNOWN --> WAIT("No loss conclusion")
   LOST -.-> RECOVERY("Operator recovery - M5C planned")
 

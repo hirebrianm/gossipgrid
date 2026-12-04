@@ -6,7 +6,12 @@ here. This document is the authoritative statement for the metadata authority, t
 genesis contract, the Kubernetes RBAC, the bootstrap replication admission, the
 transient-versus-catastrophic failure model, the `EverAcceptedMessages` durable marker, the
 7A→7B migration, and how lifecycle promotion composes with the existing initial-sync
-readiness barrier. Milestone 5B is **partially complete**: Stage 0 (read-only Kubernetes
+readiness barrier. For the conceptual explanation of *what* a genesis seed is, *how* it is
+designated, *what* grants it permission, *why* there are two Jobs, and *why* the seed is disposable
+after finalization, see [Operator-controlled genesis](concepts/operator-controlled-genesis.md); for
+the exact operator commands and failure modes, see the [genesis runbook](genesis-runbook.md).
+Milestone 5B is **implemented, committed, and CI-validated** (the exercised
+reconstruction workflow is cluster-verified via Stage 3E). Stage 0 (read-only Kubernetes
 ConfigMap `MetadataSource` provider) is implemented in `internal/lifecycle/k8smetadata`
 (see [Stage 0 — read-only ConfigMap metadata provider](#stage-0--read-only-configmap-metadata-provider));
 Stages 1A (Kubernetes genesis grant) and 1B (operator-authorized genesis finalization) are implemented;
@@ -48,6 +53,10 @@ the distributed-authority and epoch-fencing concepts that underpin this design, 
 [concept library](concepts/README.md).
 
 ## Scope of this task
+
+The following paragraph records the original Stage 0 assignment, not current implementation
+status. Stage 1B subsequently wired the provider into the application, and Stage 3E exercised
+the lifecycle-enabled workflow.
 
 Part A (correct the architecture) is documented here. Part B (implement Stage 0) is the
 **read-only** ConfigMap metadata provider only. Genesis, seed binding, synchronization
@@ -111,14 +120,19 @@ metadata, distinct from `Initialized`. The metadata document (see
 The rules:
 
 1. **No automatic genesis.** A replica enters `GENESIS` **only** when (a) the authoritative
-   metadata reports `GenesisAuthorized=true`, (b) the local database has no binding and is
-   empty, (c) the replica is the canonical seed `gossipgrid-0`, and (d) **no other replica in
-   the expected membership has already bound to the current epoch** (the seed observes, via
-   the peer status endpoints, that no peer reports a matching, bound, `READY`/`DEGRADED`
-   epoch). An empty SQLite database, DNS failure, missing peers, or `Initialized=true`
-   alone are **never** sufficient. The fourth condition closes the "replacement seed after
-   data loss" race: if a surviving peer has already bound and is serving, the replacement
-   seed must **not** enter `GENESIS` — it must join that peer.
+   metadata reports `GenesisAuthorized=true`, (b) the local database is empty and unbound
+   (or the replica already carries a **matching genesis-provenance** binding — the
+   idempotent seed-restart case), (c) the replica is the designated seed (its `NodeID`
+   exactly equals the configured `SeedIdentity`, the deterministic convention
+   `gossipgrid-0`), (d) the metadata is fresh, valid, and `Initialized=false`, and (e) the
+   data-loss protection is not armed (`DataLossProtected=false`). An empty SQLite database,
+   DNS failure, missing peers, or `Initialized=true` alone are **never** sufficient.
+   **The `AuthorizeGenesis` implementation performs no peer-status scan:** it never
+   queries peer status endpoints to establish that no other replica has already bound.
+   The one-time, operator-granted `GenesisAuthorized` token (plus the
+   operator-verified, fresh, empty cluster) is the sole basis for genesis entry; a
+   replacement seed after data loss cannot re-enter `GENESIS` because the token is
+   consumed (or `DataLossProtected` is armed) once finalization has run.
 2. **Genesis is one-time and consumed by an operator action, not by the seed.** The
    application ServiceAccount is **read-only** (see [RBAC](#2-corrected-kubernetes-rbac)); the
    seed has **no** `update` permission and therefore **cannot** write the ConfigMap. The
@@ -126,19 +140,27 @@ The rules:
    [Finalization](#finalization-operator-authorized--the-corrected-ordering)) that performs the atomic
    `resourceVersion` compare-and-swap (CAS): `GenesisAuthorized=false`,
    `GenesisConsumer=gossipgrid-0`. Until that Job runs, the metadata still reports
-   `GenesisAuthorized=true`; rule 1's fourth condition is what makes that safe.
+   `GenesisAuthorized=true`; the operator's fresh-cluster verification and the one-time
+   token (not a peer scan) are what make the pre-finalization window safe.
 3. **Consumption is the safety boundary.** The moment the finalization Job writes
-   `GenesisAuthorized=false`, the one-time authorization is gone. A replacement pod observes
+   `GenesisAuthorized=false` (in the same CAS that sets `Initialized=true` and
+   `DataLossProtected=true`), the one-time authorization is gone. A replacement pod observes
    `GenesisAuthorized=false` and therefore cannot claim genesis; it follows the normal
    join/sync or recovery path instead.
 
 ### Granting the authorization
 
 `GenesisAuthorized=true` is granted **only** by the operator-triggered genesis Job on a
-**fresh, empty** cluster (no prior epoch, no `local_metadata` binding anywhere). The Job
-verifies the preconditions (ConfigMap absent or `Initialized=false`, no surviving replicas
-holding a binding) **before** creating the ConfigMap with `GenesisAuthorized=true` and
-`Initialized=false`. The Job does not run on a cluster that is already initialized, and it
+**fresh, empty** cluster (no prior epoch, no `local_metadata` binding anywhere). The Job's
+own preflight verifies **Kubernetes metadata only**: the `gossipgrid-cluster-metadata`
+ConfigMap is absent (or is a valid, pending genesis authorization) and the Kubernetes API
+is readable. **It does not inspect any replica's SQLite database and cannot independently
+establish that no recoverable data exists** — its RBAC is scoped to `create`/`get` on
+ConfigMaps and it has no access to the pods' ephemeral storage. Confirming that the cluster
+is genuinely fresh and empty (no surviving replica holding recoverable data) is the
+**operator's** responsibility, established by the operator before invoking the Job (see
+[genesis-runbook.md](genesis-runbook.md)). The Job does not run on a cluster that is already
+initialized (a preflight against an existing `Initialized=true` record fails closed), and it
 is never run by a Helm hook during routine synchronization.
 
 ### Finalization (operator-authorized) — the corrected ordering
@@ -151,12 +173,20 @@ on the named ConfigMap and **cannot** perform an `update`. The finalization Job:
 1. Runs only on an explicit operator invocation (a `kubectl create -f finalize-job.yaml` or
    an operator runbook step). It is **never** a Helm hook and is **never** auto-launched.
 2. Verifies the preconditions **before** writing: the metadata reports
-   `GenesisAuthorized=true` **and** the operator has confirmed that the canonical seed
-   `gossipgrid-0` has **bound** to the current epoch. The seed is verified as bound
+   `GenesisAuthorized=true` **and** the operator has **externally** confirmed that the
+   canonical seed `gossipgrid-0` has **bound** to the current epoch, attested by passing the
+   explicit `--confirm-seed-bound` flag to the Job. **The Job does not independently inspect
+   the seed's SQLite database or perform a peer-status verification of its binding**: the
+   seed's `emptyDir` is not accessible to the Job, and the Job's RBAC is scoped only to the
+   ConfigMap. The operator performs the external verification (the peer-status and
+   lifecycle-diagnostics endpoints report the seed's local binding) **before** invoking the
+   Job and carries that conclusion as the attestation. The seed is verified as bound
    **without requiring it to be `READY`** (see the ordering note below: the seed cannot
    reach `READY` while `Initialized=false`, which is the metadata state the finalization
-   Job expects to find). The verification is via the peer-status and lifecycle
-   diagnostics endpoints (the seed's local binding is reported), not via `/readyz`.
+   Job expects to find). The Job itself validates the expected `ClusterID`, `EpochID`,
+   designated consumer, and authoritative metadata; it does not verify the local binding.
+   The verification is via the peer-status and lifecycle diagnostics endpoints (the seed's
+   local binding is reported), not via `/readyz`.
 3. Performs the **atomic** CAS on the named ConfigMap, all in a single update:
    `Initialized=true`, `GenesisAuthorized=false`, `GenesisConsumer=gossipgrid-0`,
    **and** `dataLossProtected=true` (the data-loss protection flag is armed in the
@@ -164,11 +194,14 @@ on the named ConfigMap and **cannot** perform an `update`. The finalization Job:
    This is the **single** metadata write that moves the cluster from "genesis
    authorized, not yet finalized" to "initialized, protected cluster" (the coherent
    schema-v1 state combinations validated by `ClusterMetadata.Validate`).
-4. Is **crash-safe and retry-safe**: a re-run observes `GenesisAuthorized=false` (the
-   authorization already consumed) and exits (finalization is idempotent). A CAS conflict
-   (another writer advanced `resourceVersion`) causes the Job to re-read, re-check the
-   preconditions, and retry; if the preconditions no longer hold, it fails closed and the
-   operator intervenes.
+4. Is **crash-safe and idempotent**: a re-run against a coherent, already-finalized record
+   that matches the expected identities reports "already finalized" and exits (finalization
+   is idempotent). A CAS conflict (another writer advanced `resourceVersion`) or an
+   ambiguous update outcome does **not** trigger an automatic re-update: the Job resolves the
+   unsuccessful or ambiguous outcome by **re-reading** the authoritative object and
+   classifying it. A matching finalized record is accepted idempotently; an unresolved or
+   non-finalized record **fails closed** and requires operator inspection. No replacement
+   identity is ever generated and success is never inferred from the conflict alone.
 5. Holds **only** `get` + `update` on the named ConfigMap (the `update` is scoped to the
    named object via `resourceNames`, which **is** honored for `update`). It has no `create`,
    `delete`, or other permissions.
@@ -177,9 +210,11 @@ on the named ConfigMap and **cannot** perform an `update`. The finalization Job:
 boundary.** The corrected ordering is:
 
 1. The seed **binds** under explicit genesis authorization: it observes
-   `GenesisAuthorized=true` ∧ `Initialized=false` ∧ empty, unbound local DB ∧ it is
-   `gossipgrid-0` ∧ no other expected identity has bound (rule 1, section 1), and it
-   writes the local `local_metadata` binding.
+   `GenesisAuthorized=true` ∧ `Initialized=false` ∧ fresh, valid metadata ∧
+   `DataLossProtected=false` ∧ it is the designated seed (`NodeID` = `SeedIdentity`) with
+   an empty, unbound local database (or a matching genesis-provenance binding — the
+   idempotent seed-restart case), and it writes the local `local_metadata` binding.
+   **No peer-status scan is performed** (rule 1, section 1).
 2. The seed **remains in `GENESIS`** while initialization is pending. The lifecycle
    state machine's `SetReady` requires `Initialized=true` (the 5A authorization policy
    rejects promotion while the authoritative metadata reports `Initialized=false`); the
@@ -188,10 +223,14 @@ boundary.** The corrected ordering is:
    while `Initialized=false`" window in the corrected design — that was the flaw the
    original plan contained.
 3. The operator **verifies the seed's successful binding without requiring `READY`**:
-   the peer-status endpoint reports the seed's local binding (matching `ClusterID` and
-   `EpochID`), and the seed's lifecycle state is `GENESIS` (or `SYNCING` if it is
-   re-evaluating the authorization). `/readyz` is **not** used as the verification
-   signal (it would report 503, which is expected and not informative).
+   the operator externally checks that the peer-status endpoint reports the seed's local
+   binding (matching `ClusterID` and `EpochID`) and that the seed's lifecycle state is
+   `GENESIS` (or `SYNCING` if it is re-evaluating the authorization). This is a
+   **human** verification step performed by the operator, not by the Job. `/readyz` is
+   **not** used as the verification signal (it would report 503, which is expected and not
+   informative). The operator's conclusion is carried to the finalization Job as the
+   explicit `--confirm-seed-bound` attestation (the Job does not perform the binding check
+   itself — see step 2 above and the human verification boundary below).
 4. The **finalization Job** (operator-invoked) performs the **atomic** CAS:
    `Initialized=true`, `GenesisAuthorized=false`, `GenesisConsumer=gossipgrid-0`,
    `dataLossProtected=true`. **No public writes** are accepted before this CAS
@@ -222,44 +261,75 @@ which requires `Initialized=true`.
   binding write.** The seed's local SQLite is still empty and unbound. On restart it
   re-reads the metadata (`GenesisAuthorized` still `true`), re-attempts the binding
   (an idempotent `Bind` for the same values), and stays in `GENESIS`. Because the
-  database was empty and no other pod could bind (rule 1's fourth condition: a
-  replacement seed would observe no bound peer and re-attempt; a *surviving* peer that
-  already bound would cause the replacement to join instead), the retry is safe and
-  idempotent. **The seed never reaches `READY` in this window** (the 5A `SetReady` gate
-  is unsatisfied while `Initialized=false`).
+  database was empty, unbound, and the cluster is pre-finalization (no `DataLossProtected`
+  and a still-outstanding `GenesisAuthorized` token), the retry is safe and idempotent.
+  `AuthorizeGenesis` does not need to scan peers for other binders; the operator's
+  fresh-cluster verification and the one-time token are the safety basis. **The seed never
+  reaches `READY` in this window** (the 5A `SetReady` gate is unsatisfied while
+  `Initialized=false`).
 - **Seed completes the binding write, then the operator has not yet finalized.** This is
   the non-trivial window the original design handled by requiring the seed to write the
   ConfigMap (which the seed **cannot** do — it lacks `update`). The corrected handling:
   the seed **stays in `GENESIS`** (lifecycle) and **public writes remain closed** (the
   5A `CheckWrite` admission rejects it because it is not in a ready state; even if it
   were `DEGRADED` it would still require `Initialized=true`, which is not the case).
-  A replacement `gossipgrid-0` with a fresh empty `emptyDir` **cannot** enter `GENESIS`
-  because rule 1's fourth condition holds: the original `gossipgrid-0` is **bound** (a
-  matching, bound peer is observable via the peer-status endpoints) so the replacement
-  observes a bound peer and joins it (or, if the original is also gone, the operator
-  must run the finalization Job or the cluster is in a recoverable state via 5C).
-  **No automatic genesis after pod replacement.** The seed is **not** `READY` in this
-  window; the 5A `SetReady` gate is unsatisfied while `Initialized=false`.
-- **The operator's finalization CAS conflicts** (another writer advanced `resourceVersion`).
-  The Job re-reads, re-checks the preconditions, and retries the CAS. If the preconditions no
-  longer hold, it fails closed and the operator intervenes. The seed **stays in `GENESIS`**
-  (the 5A `SetReady` gate is unsatisfied while `Initialized=false`), so the conflict does
-  not expose a "seed is `READY` but the authorization is unconsumed" window.
+  Three distinct cases must not be conflated:
+  - **Process restart, original durable binding preserved.** If the seed process
+    restarts with its `emptyDir` (and therefore its `local_metadata` binding) intact,
+    it re-reads the still-outstanding authorization, finds a **matching
+    genesis-provenance binding**, and is idempotently re-established in `GENESIS` (the
+    supported seed-restart case; the original binding is preserved and never
+    rewritten). This is verified by the `TestOriginalSeed_GenesisBinding_RestartPromotesReady`
+    regression test.
+  - **Pod replacement with a fresh, empty database *before* finalization.** A replacement
+    `gossipgrid-0` whose `emptyDir` is destroyed carries a fresh, empty, unbound
+    database. Because the authorization is **still outstanding** (`Initialized=false`,
+    `GenesisAuthorized=true`), it **can** satisfy the `AuthorizeGenesis` conditions and
+    bind in place of the original. This is a supported, operator-managed recovery case:
+    the operator has verified the cluster state and the replacement re-binds the
+    cluster. It does **not** "join an already-bound peer" (there is no bound peer to
+    join in this window — `Initialized` is still `false`); it re-establishes genesis.
+    This scenario was not exercised in Stage 3E. Neither a process restart with its binding
+    preserved nor a pre-finalization pod replacement was part of the live experiments.
+    The restart case has automated test coverage; the fresh-database case follows from
+    the source-confirmed authorization conditions, not independent live verification.
+  - **Pod replacement *after* the authorization has been consumed.** Once the
+    finalization Job has set `GenesisAuthorized=false`, `Initialized=true`, and
+    `DataLossProtected=true`, a replacement `gossipgrid-0` with a fresh empty `emptyDir`
+    **cannot** enter `GENESIS` (the one-time token is consumed and the protection is
+    armed). It follows the ordinary join path instead. This is the scenario
+    independently verified in Stage 3E (the replacement genesis seed recovered from a
+    surviving replica via `AuthorizeJoin` with join provenance; see
+    [Stage 3E results](stage-3e-results.md)).
+  A replacement can bind automatically under the still-outstanding grant; it cannot create
+  a new grant or finalize it. The operator must verify the current seed binding before
+  finalization. The seed is **not** `READY` in the pre-finalization window because the
+  5A `SetReady` gate is unsatisfied while `Initialized=false`.
+- **The operator's finalization CAS conflicts** (another writer advanced `resourceVersion`)
+  or returns an ambiguous outcome. The Job does **not** automatically re-update (there is
+  no automatic CAS retry loop): it resolves the unsuccessful or ambiguous outcome by
+  **re-reading** the authoritative object and classifying it. A matching finalized record
+  (the other writer completed the same finalization) is accepted idempotently; a
+  non-finalized or unresolved record **fails closed** and requires operator inspection.
+  The seed **stays in `GENESIS`** (the 5A `SetReady` gate is unsatisfied while
+  `Initialized=false`), so the conflict does not expose a "seed is `READY` but the
+  authorization is unconsumed" window.
 - **Crash after finalization, before the seed reads the new metadata.** The ConfigMap
   durably records `Initialized=true`, `GenesisAuthorized=false`, `GenesisConsumer` set,
   and `dataLossProtected=true`. The seed re-reads on its next metadata poll and (now that
   the 5A `SetReady` gate is satisfied) transitions to `READY` and opens public writes.
   **No data is at risk** because the cluster was empty at finalization time.
-- **Do not infer the absence of bound peers solely from failed network requests.**
-  A peer-status request that fails (network, timeout, DNS) is **not** evidence that
-  the peer is absent or unbound. The seed must treat an unreachable peer as
-  **unverified** (rule 1's fourth condition is satisfied only when the peer is
-  affirmatively observed as unbound; an unreachable peer is neither). A failed
-  request must not be used to conclude "no other expected identity has bound"
-  (that is a fail-open inference and is explicitly forbidden by the design).
-  Instead, the seed waits for the peer to be reachable or for the operator to
-  confirm the state (via the peer-status endpoints on a reachable peer, or via
-  the 5C recovery procedure if all peers are unreachable).
+- **Do not infer the absence of bound peers or recoverable data from failed network
+  requests.** An unreachable peer, a failed DNS lookup, or a failed peer-status request is
+  **not** evidence that the peer is absent or unbound, and it is not evidence that
+  recoverable data is gone. The general safety principle is that an unreachable peer is
+  never treated as proof its data is absent. This principle is applied by the **operator
+  and the reconstruction path** (a no-source outcome is not treated as loss; see
+  [transient versus catastrophic](#4-transient-versus-catastrophic-metadata-failure)), not
+  by an in-implementation peer-status scan in `AuthorizeGenesis`: that operation does not
+  perform peer observations. When the operator must establish the state of a cluster, they
+  wait for peers to be reachable or follow the 5C recovery procedure; they do not
+  conclude "no other identity has bound" from a single failed request.
 
 ### Invariants
 
@@ -267,19 +337,24 @@ which requires `Initialized=true`.
 - The one-time `GenesisAuthorized` token is granted by the operator's grant Job, consumed by
   the operator's finalization Job, and can never be written by any application pod (the app
   SA is read-only). Only an operator reset (5C) on a **fresh** cluster re-grants it.
-- `GENESIS` ⇔ `GenesisAuthorized=true` ∧ `Initialized=false` ∧ local DB empty ∧ local DB
-  unbound ∧ replica is `gossipgrid-0` ∧ **no other expected identity has bound to the
-  current epoch**.
+- `GENESIS` ⇔ `GenesisAuthorized=true` ∧ `Initialized=false` ∧ `DataLossProtected=false` ∧
+  the replica is the designated seed (`NodeID` = `SeedIdentity`) with an empty, unbound
+  local database (or a matching genesis-provenance binding — the idempotent seed-restart
+  case) ∧ fresh, valid authoritative metadata. **There is no peer-status scan condition:**
+  `AuthorizeGenesis` does not observe peers.
 - **The seed cannot reach `READY` while `Initialized=false`.** The 5A `SetReady` gate
   rejects promotion when the authoritative metadata reports `Initialized=false`; the seed
   stays in `GENESIS` until the operator's finalization Job atomically sets
   `Initialized=true` (in the same CAS that consumes the authorization and arms
   `dataLossProtected`). This is the corrected ordering that resolves the flaw in the
   original plan (which claimed the seed could be `READY` while `Initialized=false`).
-- A replacement `gossipgrid-0` after data loss either (a) observes a surviving bound peer and
-  joins it, or (b) observes no bound peer but `Initialized=true` (the epoch was established)
-  and therefore fails closed to `RECOVERY_REQUIRED` / join; it **never** re-enters `GENESIS`
-  on a fresh empty `emptyDir` alone.
+- A replacement `gossipgrid-0` **after the authorization has been consumed**
+  (`GenesisAuthorized=false`, `DataLossProtected=true`) **never** re-enters `GENESIS` on a
+  fresh empty `emptyDir` alone; it follows the ordinary join path (or fails closed to
+  `RECOVERY_REQUIRED` on a proven mismatch). A replacement **before** finalization (the
+  authorization still outstanding) re-establishes genesis as an operator-managed case (see
+  the crash-and-retry bullet above); the distinction is the authorization state, not a
+  peer scan.
 - **No public write is accepted before the operator's finalization CAS completes.** The
   public-write gate is armed by the finalization Job (the same CAS that arms
   `dataLossProtected`), not by the seed. Before the CAS, the seed is in `GENESIS` (or
@@ -309,7 +384,7 @@ flowchart LR
   end
 
   subgraph FINALIZE["Stage 1B: operator finalization"]
-    OP2("operator finalization Job") --> CAS("atomic CAS: initialized + consumer")
+    OP2("operator finalization Job") --> CAS("atomic CAS: initialized + consumer + dataLossProtected")
     CAS --> S3(["gossipgrid-0 -> READY"])
   end
 
@@ -329,22 +404,26 @@ Reading the diagram. The GRANT panel shows the Stage 1A operator grant (implemen
 operator runs the genesis grant Job; the Job verifies the preconditions (the ConfigMap is
 absent or `Initialized=false`) and creates the ConfigMap `gossipgrid-cluster-metadata` with
 `clusterId`, `epochId`, `generation 1`, `initialized false`, and `genesisAuthorized true`.
-The BIND panel shows the seed binding (implemented): `gossipgrid-0` (the canonical seed)
+The BIND panel shows the seed binding (implemented): `gossipgrid-0` (the designated seed)
 observes the genesis authorization conditions (`GenesisAuthorized=true`, `Initialized=false`,
-empty unbound database, it is `gossipgrid-0`, no other identity has bound) and writes the
-durable `local_metadata` binding row (the epoch-bound state); it remains in `GENESIS` (the
-`SetReady` gate rejects promotion while `Initialized=false`; no public writes are accepted).
-The FINALIZE panel shows the Stage 1B operator finalization (implemented): the operator runs
-the finalization Job; the Job uses peer-status evidence to confirm the seed is bound
-(`/readyz` is not used — it reports 503); the Job performs the atomic CAS on the named
-ConfigMap (`resourceVersion` compare-and-swap): `Initialized=true`, `GenesisAuthorized=false`,
-`GenesisConsumer=gossipgrid-0`, `dataLossProtected=true`; the seed transitions to `READY`
-(public writes are opened). There is no automatic genesis: the application ServiceAccount is
-read-only (get on the named ConfigMap only); the one-time `GenesisAuthorized` token is granted
-by the operator's grant Job, consumed by the operator's finalization Job, and can never be
-written by any application pod. A replacement `gossipgrid-0` after data loss observes
-`GenesisAuthorized=false` and therefore cannot claim genesis — it joins the surviving bound
-peer (if one exists) or fails closed to `RECOVERY_REQUIRED`.
+`DataLossProtected=false`, fresh valid metadata, an empty unbound database, and `NodeID` =
+`SeedIdentity`) and writes the durable `local_metadata` binding row (the epoch-bound state);
+it remains in `GENESIS` (the `SetReady` gate rejects promotion while `Initialized=false`; no
+public writes are accepted). **No peer-status scan is part of binding.**
+The FINALIZE panel shows the Stage 1B operator finalization (implemented): the operator
+first **externally verifies** the seed's binding (peer-status and lifecycle diagnostics;
+`/readyz` is not used — it reports 503) and **attests** that with the Job's
+`--confirm-seed-bound` flag; the Job itself validates the expected cluster/epoch/consumer
+and metadata, then performs the atomic CAS on the named ConfigMap (`resourceVersion`
+compare-and-swap): `Initialized=true`, `GenesisAuthorized=false`, `GenesisConsumer=gossipgrid-0`,
+`dataLossProtected=true`; the seed transitions to `READY` (public writes are opened).
+There is no automatic genesis: the application ServiceAccount is read-only (get on the named
+ConfigMap only); the one-time `GenesisAuthorized` token is granted by the operator's grant Job,
+consumed by the operator's finalization Job, and can never be written by any application
+pod. A replacement `gossipgrid-0` **after** the authorization is consumed observes
+`GenesisAuthorized=false` and `DataLossProtected=true` and therefore cannot claim genesis —
+it joins an eligible surviving peer or waits fail-closed without one. A no-source result alone
+does not cause `RECOVERY_REQUIRED`.
 
 The rendered diagram is available as
 [concept-operator-genesis.svg](diagrams/generated/concept-operator-genesis.svg) and
@@ -581,20 +660,24 @@ public writes are closed.
 
 - **Seed completes the binding write, operator has not yet finalized.** The seed is
   **`GENESIS`** (lifecycle) — *not* `READY` (the 5A `SetReady` gate is unsatisfied while
-  `Initialized=false`) — and public writes are closed (`dataLossProtected=false`). A
-  replacement `gossipgrid-0` cannot re-enter `GENESIS` (the `GenesisAuthorized` token is
-  still `true` but rule 1's fourth condition — "no other expected identity has bound" —
-  holds: the original seed is **bound** with a matching epoch, observable via the
-  peer-status endpoints; the replacement observes a bound peer and joins it). **No data
-  is at risk** because the cluster was empty.
+  `Initialized=false`) — and public writes are closed (`dataLossProtected=false`). While
+  this window lasts the authorization is still outstanding, so a *replacement* seed whose
+  storage was destroyed can re-establish genesis (an operator-managed recovery case; see
+  the three-case breakdown in Section 1). A *restart* of the original seed preserves its
+  genesis-provenance binding idempotently. **No data is at risk** because the cluster was
+  empty at binding time. The moment the operator finalizes, the protection is armed (next
+  bullet), and no replacement can re-enter `GENESIS`.
 - **Operator finalizes (CAS succeeds).** `dataLossProtected=true`, `GenesisAuthorized=false`,
   `Initialized=true`, `GenesisConsumer` set. The seed reads the new metadata; the 5A
   `SetReady` gate is now satisfied, so the seed transitions to `READY` and opens public
   writes. A replacement pod now observes `GenesisAuthorized=false` and
-  `dataLossProtected=true` and therefore cannot claim genesis; it joins/syncs or goes to
-  `RECOVERY_REQUIRED`.
-- **Operator's finalization CAS conflicts.** The Job re-reads, re-checks the preconditions,
-  and retries. The seed's public-write gate remains closed until it observes
+  `dataLossProtected=true` and therefore cannot claim genesis; it joins/syncs or waits for
+  an eligible source. A confirmed authorization lockout is a separate condition.
+- **Operator's finalization CAS conflicts** (or returns an ambiguous outcome). The Job
+  does **not** automatically re-update (no automatic CAS retry): it re-reads the
+  authoritative object and classifies it. A matching finalized record is accepted
+  idempotently; a non-finalized or unresolved record fails closed and requires operator
+  inspection. The seed's public-write gate remains closed until it observes
   `dataLossProtected=true` (and `Initialized=true`). The seed **stays in `GENESIS`**
   (the 5A `SetReady` gate is unsatisfied while `Initialized=false`), so the conflict does
   not expose a "seed is `READY` but the authorization is unconsumed" window.
@@ -991,6 +1074,10 @@ The `ClusterMetadata.Revision` field is populated from the Kubernetes
 
 ## Stage 0 — read-only ConfigMap metadata provider
 
+This section records Stage 0's original implementation scope. Stage 1B later added production
+client-go wiring, Helm values, and read-only application RBAC; Stage 3E verified that path live.
+The statements below about deferred wiring and dependencies refer to Stage 0, not the current code.
+
 ### Location and interface
 
 `internal/lifecycle/k8smetadata` implements the existing
@@ -1253,19 +1340,21 @@ through the migration).
 
 ### What Stage 3A does NOT implement
 
-- Automatic source discovery or selection (Stage 3B, implemented).
-- Bounded bootstrap sweep and progress accounting (Stage 3C.1, implemented).
-- Bounded retry coordination, backoff, and authenticated source failover (`ReconstructionCoordinator`; Stage 3C.2, implemented).
-- The initial catch-up and completion evidence (`CatchUpOrchestrator`; Stage 3C.3, implemented,
-  committed, and CI-validated).
-- Synchronization-completion `READY` promotion from `SYNCING` (Stage 3D, implemented and
-  locally tested; see [Stage 3D — controlled READY promotion](#stage-3d--controlled-ready-promotion)).
-- Production orchestration worker (`ReconstructionWorker`: automatic, background scheduling
-  of the catch-up and `READY` promotion; implemented and locally tested; not yet
-  cluster-verified).
-- M5C operator recovery.
-- K8s metadata-schema or RBAC changes.
-- Helm chart or CI changes.
+- Automatic source discovery or selection (Stage 3B; implemented, committed, CI-validated, and
+  **cluster-verified via Stage 3E**).
+- Bounded bootstrap sweep and progress accounting (Stage 3C.1; implemented, committed, CI-validated,
+  and **cluster-verified via Stage 3E**).
+- Bounded retry coordination, backoff, and authenticated source failover (`ReconstructionCoordinator`;
+  Stage 3C.2; implemented, committed, CI-validated, and **cluster-verified via Stage 3E**).
+- The initial catch-up and completion evidence (`CatchUpOrchestrator`; Stage 3C.3; implemented,
+  committed, CI-validated, and **cluster-verified via Stage 3E**).
+- Synchronization-completion `READY` promotion from `SYNCING` (Stage 3D; implemented, committed,
+  CI-validated, and **cluster-verified via Stage 3E**; see
+  [Stage 3D — controlled READY promotion](#stage-3d--controlled-ready-promotion)).
+- Production orchestration worker (`ReconstructionWorker`: automatic, background scheduling of the
+  catch-up and `READY` promotion; implemented, committed, CI-validated, and
+  **cluster-verified via Stage 3E**).
+- M5C operator recovery (planned; the operator-recovery procedure for a confirmed catastrophic loss is not part of 5B).
 
 ### Stage 3A tests
 
@@ -1974,7 +2063,5 @@ initial-sync readiness barrier.
 
 ### What Stage 3D does NOT implement
 
-- Stage 3E (end-to-end Kubernetes reconstruction verification).
-- M5C operator recovery.
-- K8s metadata-schema or RBAC changes.
-- Helm chart or CI changes.
+- M5C operator recovery (planned; the operator-authorized reset for a confirmed
+  catastrophic loss is a subsequent milestone, not part of 5B).

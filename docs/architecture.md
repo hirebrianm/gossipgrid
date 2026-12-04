@@ -47,7 +47,8 @@ replicas are running and ready with zero restarts, peer mTLS and DNS discovery w
 through an existing shared Cilium Gateway is confirmed, Vault-managed credentials are loaded, and the immutable
 image is deployed from a private GitLab registry via Argo CD. The **remaining acceptance tests** (cross-replica
 convergence, recovery after pod replacement, live password rotation, fault tolerance) are pending in the
-[staging runbook](../deploy/STAGING-RUNBOOK.md). Milestone 5B is **partially complete**: Stages 0 (read-only
+[staging runbook](../deploy/STAGING-RUNBOOK.md). Milestone 5B is **implemented, committed, and CI-validated** (the exercised
+reconstruction workflow is cluster-verified via Stage 3E). Stages 0 (read-only
 Kubernetes metadata provider), 1A (Kubernetes genesis grant), 1B (operator-authorized genesis finalization),
 Stage 2 (bootstrap replication admission, bounded insert, pinned-epoch transport validation),
 Stage 3A (authorized joining, durable binding provenance, authenticated source eligibility),
@@ -65,7 +66,7 @@ publishing and Argo CD digest-pinned reconciliation work, but automated delivery
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | 5A | Lifecycle state machine, epoch fencing, fail-closed admission, durable binding | ✅ Implemented and locally tested |
-| 5B | Kubernetes metadata authority, bootstrap replication admission (Stage 2), authorized joining (Stage 3A), deterministic source selection (Stage 3B), bounded sweep (Stage 3C.1), retry coordination and source failover (Stage 3C.2), catch-up (Stage 3C.3), `READY` promotion (Stage 3D), end-to-end Kubernetes verification (Stage 3E), operator-controlled one-time genesis | 🔜 Partially complete: Stages 0 through 3E are implemented, committed, CI-validated, and **cluster-verified via Stage 3E** (2026-12-03; see [execution results](stage-3e-results.md)). Outstanding: Milestone 5C (operator recovery), individual edge-case branches (retry, multi-source failover, failure, catastrophic recovery) not exercised in Kubernetes, and full Milestone 7B acceptance |
+| 5B | Kubernetes metadata authority, bootstrap replication admission (Stage 2), authorized joining (Stage 3A), deterministic source selection (Stage 3B), bounded sweep (Stage 3C.1), retry coordination and source failover (Stage 3C.2), catch-up (Stage 3C.3), `READY` promotion (Stage 3D), end-to-end Kubernetes verification (Stage 3E), operator-controlled one-time genesis | ✅ Implemented and CI-validated; exercised workflow cluster-verified via Stage 3E (2026-12-03; see [execution results](stage-3e-results.md)). Individual retry/failover/failure branches remain unverified in Kubernetes. M5C and full M7B acceptance are separate subsequent milestones. |
 | 5C | Operator recovery/reset authorization, catastrophic data-loss handling, epoch transitions, incident audit | 🔜 Designed but not implemented |
 | 6 | Web UI, single-administrator password authentication, credential reload (local; in-cluster Vault → VSO → mounted Secret is M7A) | ✅ Implemented and locally tested; in-cluster delivery deployed and verified in M7A |
 | 6B | Cluster visualization: authenticated diagnostics, interactive SVG topology, native telemetry, replication/lifecycle visualization (4 feature stages) | 🔜 Designed; no implementation started. See [cluster-visualization.md](cluster-visualization.md) |
@@ -74,12 +75,12 @@ publishing and Argo CD digest-pinned reconciliation work, but automated delivery
 | 8 | GitOps delivery automation: immutable images, digest-based Argo CD reconciliation, automated promotion | 🔜 Partial: immutable image + Argo CD work; automation incomplete |
 | 9 | Resilience/security lab: fault injection, reset authorization, metrics, FIPS profile | 🔜 Designed but not implemented |
 
-### Milestone 5B — Authoritative metadata and initial synchronization (partial)
+### Milestone 5B — Authoritative metadata and initial synchronization (implemented)
 
 > **Corrected (2026-11-23).** The original 5B/5C plan contained several unsafe assumptions. The corrected
 > design — one-time genesis authorization, corrected Kubernetes RBAC (no `resourceNames` on `create`),
 > narrowly scoped bootstrap admission, the transient-vs-catastrophic failure model, the
-> `EverAcceptedMessages` durable marker, the 7A→7B migration, and the read-only Stage 0 provider — is
+> conservative `dataLossProtected` guard, the 7A→7B migration, and the read-only Stage 0 provider — is
 > documented in [lifecycle-metadata-and-genesis.md](lifecycle-metadata-and-genesis.md), which supersedes
 > the original text below where the two disagree. Summary of the corrections:
 
@@ -273,8 +274,9 @@ by the `gossipgrid credential` CLI.
   **not** validated as authoritative initial snapshot synchronization, safe genesis, or lifecycle readiness
   gating — those guarantees belong to 5B and 7B. The initial-sync barrier improves the *probability* of recovery
   during a rolling update but is **not** an authoritative-snapshot guarantee.
-- **Lifecycle enforcement remains disabled** in 7A because the required 5B implementation is incomplete. This
-  means the staging phase has **reduced safety guarantees**: a pod replacement loses its local SQLite data and
+- **Lifecycle enforcement remains disabled** in 7A because that deployment predates the lifecycle-enabled
+  M5B rollout. This means the staging phase has **reduced safety guarantees**: a pod replacement loses
+  its local SQLite data and
   is re-reconciled by anti-entropy (best effort, not an authoritative-snapshot guarantee), but there is no
   authoritative epoch fencing, no snapshot-source eligibility check, and no recovery lockout. The reduced
   guarantees are an intentional tradeoff to validate the Kubernetes plumbing (DNS, mTLS, Gateway, VSO,

@@ -22,14 +22,17 @@ Milestone 5B Stage 3E (end-to-end Kubernetes reconstruction verification) is **c
 experiments (cluster establishment, ordinary replica reconstruction, genesis seed reconstruction) were executed
 and passed in a dedicated `gossipgrid-3e` namespace on 2026-12-03 (CST), and the retained evidence was
 independently accepted by the architect. See [Stage 3E execution results](docs/stage-3e-results.md).
-Milestone 5B as a whole is therefore **partially complete**: the cluster-verified genesis, ordinary join,
-reconstruction, catch-up, and controlled promotion workflow is done. Broader Kubernetes verification
-of individual retry, source failover, and failure branches remains outstanding. Milestone 5C
-(operator recovery) and full Milestone 7B acceptance are separate subsequent milestones. Milestone 7A (Kubernetes
+Milestone 5B as a whole is therefore **implemented, committed, and CI-validated**: the cluster-verified
+genesis, ordinary join, reconstruction, catch-up, and controlled promotion workflow is done. Broader
+Kubernetes verification
+of individual retry, source failover, and failure branches remains outstanding (the exercised workflow is
+cluster-verified; individual branches have not independently been exercised in Kubernetes). Milestone 5C
+(operator recovery) and full Milestone 7B acceptance are separate subsequent milestones — M5C is the
+outstanding recovery scope, not missing 5B implementation. Milestone 7A (Kubernetes
 staging) is **deployed and initially smoke-tested in Kubernetes**; the remaining acceptance tests in
 [deploy/STAGING-RUNBOOK.md](deploy/STAGING-RUNBOOK.md) are pending. Lifecycle enforcement is disabled in 7A
-because Milestone 5C (operator recovery) is not yet implemented (Stage 3E is complete; Stage 3D is
-implemented, locally tested, and cluster-verified via Stage 3E).
+because the 7A deployment predates the M5B lifecycle-enabled rollout (Stage 3E is complete; Stage 3D is
+implemented, committed, and cluster-verified via Stage 3E).
 
 **Verified in the cluster** (operator-confirmed, 2026-11-22): five StatefulSet replicas running and ready with
 zero restarts; replicas distributed across two worker nodes; Kubernetes DNS peer discovery (4 remote peers + local
@@ -270,8 +273,10 @@ enter the user-facing Service.
 - [Kubernetes and delivery design](docs/kubernetes-deployment.md)
 - [Concept library — how the distributed-systems pieces fit together](docs/concepts/README.md) —
   the learning progression: how replicas communicate, why they disagree, how they reconcile,
-  how distributed authority constrains operations, how epochs fence stale participants, how
-  concurrency affects correctness, how ephemeral replicas recover.
+  how distributed authority constrains operations, how a cluster is first initialized by an
+  operator ([operator-controlled genesis](docs/concepts/operator-controlled-genesis.md)), how
+  epochs fence stale participants, how concurrency affects correctness, how ephemeral replicas
+  recover.
 - [Visual design system](docs/visual-design.md) — the color, shape, and line-style conventions
   used in all diagrams and (eventually) the native visualization interface.
 - [Implementation milestones and review protocol](docs/development-plan.md)
@@ -808,7 +813,7 @@ execution, including the timeout policy.
 | 0–5A | Single replica, local storage, peer discovery, peer mTLS, message exchange, gossip, anti-entropy, lifecycle state machine | ✅ Implemented and locally tested |
 | 6 | Browser UI, single-administrator password authentication, credential reload | ✅ Implemented and locally tested |
 | 7A | Kubernetes staging: 5-replica StatefulSet, shared Cilium Gateway, cert-manager, VSO, Argo CD | ✅ Deployed and smoke-tested; full acceptance tests pending |
-| 5B | Kubernetes metadata authority (ConfigMap), bootstrap replication admission, initial snapshot transfer, operator-controlled one-time genesis, snapshot-source eligibility | 🔜 Partial: Stages 0 (read-only provider), 1A (genesis grant), 1B (genesis finalization), 2 (bootstrap admission), 3A (authorized joining, durable binding provenance, authenticated source eligibility — committed `e4d09f6`), 3B (deterministic bootstrap-source discovery and selection — committed `ab0ba37`), 3C.1 (bounded, caller-driven bootstrap sweep — committed `3b40409`, CI-validated), 3C.2 (bounded retry coordination, exponential backoff, and authenticated source failover via `ReconstructionCoordinator` — committed `203a933`, CI-validated), 3C.3 (initial catch-up and completion evidence via `CatchUpOrchestrator` — committed `1be7250`, CI-validated), 3D (controlled synchronization-completion READY promotion and the production `ReconstructionWorker` orchestration — committed `54c0532`, CI-validated; cluster-verified via Stage 3E), 3E (end-to-end Kubernetes reconstruction verification — **complete**, 2026-12-03; see [Stage 3E execution results](docs/stage-3e-results.md)) |
+| 5B | Kubernetes metadata authority (ConfigMap), bootstrap replication admission, initial snapshot transfer, operator-controlled one-time genesis, snapshot-source eligibility | ✅ Implemented, committed, and CI-validated: Stages 0 (read-only provider), 1A (genesis grant), 1B (genesis finalization), 2 (bootstrap admission), 3A (authorized joining, durable binding provenance, authenticated source eligibility — committed `e4d09f6`), 3B (deterministic bootstrap-source discovery and selection — committed `ab0ba37`), 3C.1 (bounded, caller-driven bootstrap sweep — committed `3b40409`, CI-validated), 3C.2 (bounded retry coordination, exponential backoff, and authenticated source failover via `ReconstructionCoordinator` — committed `203a933`, CI-validated), 3C.3 (initial catch-up and completion evidence via `CatchUpOrchestrator` — committed `1be7250`, CI-validated), 3D (controlled synchronization-completion READY promotion and the production `ReconstructionWorker` orchestration — committed `54c0532`, CI-validated; cluster-verified via Stage 3E), 3E (end-to-end Kubernetes reconstruction verification — **complete**, 2026-12-03; see [Stage 3E execution results](docs/stage-3e-results.md)) |
 | 6B | Cluster visualization: composed status aggregation, telemetry event buffers, propagation/reconciliation visualization, lifecycle/resilience visualization | 🔜 Designed (4 feature stages); no implementation started |
 | 5C | Operator recovery/reset authorization, catastrophic data-loss handling, epoch transitions, incident audit | 🔜 Designed but not implemented |
 | 7B | Lifecycle-aware staging: enable lifecycle enforcement, in-cluster recovery and partition tests | 🔜 Designed but not implemented |
@@ -817,12 +822,12 @@ execution, including the timeout policy.
 
 Milestone 7A has been deployed and initially smoke-tested in the staging cluster. The remaining acceptance tests
 in [deploy/STAGING-RUNBOOK.md](deploy/STAGING-RUNBOOK.md) (cross-replica convergence, recovery after pod
-replacement, live password rotation, fault tolerance) are pending. Milestone 5B is **partially implemented**
+replacement, live password rotation, fault tolerance) are pending. Milestone 5B is **implemented, committed, and CI-validated**
 (Stages 0, 1A, 1B, 2, 3A, 3B, 3C.1, 3C.2, 3C.3, and 3D implemented, committed, and CI-validated;
 Stage 3E — end-to-end Kubernetes reconstruction verification — **complete** (2026-12-03); the
 exercised reconstruction workflow is cluster-verified in a dedicated `gossipgrid-3e` namespace).
-Milestone 5C is designed but not implemented; it is required before lifecycle enforcement can be
-fully enabled in the existing 7A staging deployment (Milestone 7B). See
+Milestone 5C is designed but not implemented (the outstanding recovery scope); it is required before
+lifecycle enforcement can be fully enabled in the existing 7A staging deployment (Milestone 7B). See
 [docs/development-plan.md](docs/development-plan.md) for the full milestone breakdown,
 acceptance criteria, and dependencies.
 

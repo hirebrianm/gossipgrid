@@ -10,13 +10,12 @@ implemented, committed `3b40409`, CI-validated) provides the bounded, caller-dri
 accounting (the `BootstrapSweep` that composes multiple Stage 2 page transfers into a bounded,
 resumable inventory sweep pinned to a fixed source and authoritative target). Stage 3C.2 (implemented)
 provides bounded retry coordination, exponential backoff, and authenticated source failover via
-`ReconstructionCoordinator`). Stage 3C.3 (M5B, implemented, locally tested, not yet
-cluster-verified) provides the caller-driven initial catch-up and completion evidence via
-`CatchUpOrchestrator`; Stage 3D (M5B) supplies the synchronization-completion controlled
-`READY` promotion (implemented, committed `54c0532`, CI-validated; the production
-orchestration worker (`ReconstructionWorker`) is implemented, committed `54c0532`,
-CI-validated; the exercised workflow is **cluster-verified via Stage 3E** (2026-12-03; see
-[execution results](../stage-3e-results.md))). Ordinary
+`ReconstructionCoordinator`). Stage 3C.3 (M5B, implemented, committed `1be7250`, CI-validated,
+**cluster-verified via Stage 3E**) provides the caller-driven initial catch-up and completion
+evidence via `CatchUpOrchestrator`; Stage 3D (M5B) supplies the synchronization-completion
+controlled `READY` promotion and the production orchestration worker
+(`ReconstructionWorker`) (implemented, committed `54c0532`, CI-validated; **cluster-verified via
+Stage 3E** (2026-12-03; see [execution results](../stage-3e-results.md))). Ordinary
 periodic anti-entropy is a separate replication path and is **not** authorized for a
 lifecycle-enabled SYNCING replica. Unknown, unreachable, ineligible, or unbound peers do **not**
 establish complete authoritative-data loss; confirmed complete loss requires independent evidence
@@ -102,10 +101,10 @@ complete loss**:
   loss.** (1) A **temporarily unreachable or ineligible source** (the eligible source is
   partitioned, stopped, or momentarily unready) is a transient condition: the Stage 3C.2
   retry coordination (implemented) retries with exponential backoff and, on repeated failure,
-  failovers to a different eligible source; Stage 3C.3 (implemented, caller-driven) supplies the
-  initial catch-up, and Stage 3D supplies the READY promotion (implemented and locally
-  tested; the production orchestration worker is implemented and locally tested; not yet
-  cluster-verified). A currently
+  failovers to a different eligible source; Stage 3C.3 (implemented, caller-driven, committed
+  `1be7250`, **cluster-verified via Stage 3E**) supplies the initial catch-up, and Stage 3D
+  supplies the READY promotion (the controlled promotion and the production orchestration
+  worker, committed `54c0532`, **cluster-verified via Stage 3E**). A currently
   unreachable or ineligible peer does **not** establish
   complete authoritative-data loss. (2) **Unknown authoritative-data availability** (the new pod
   has not yet established whether any surviving bound peer is reachable) is a state of
@@ -114,18 +113,19 @@ complete loss**:
   status evidence alone is not conclusive proof of total loss) is the only case that requires
   operator recovery (M5C, planned). The first two cases must not be treated as confirmed total
   loss.
-- **The complete new-pod reconstruction workflow is not yet fully implemented.** Stage 2
+- **The complete new-pod reconstruction workflow is implemented and cluster-verified.** Stage 2
   (M5B) provides the baseline retrieval and installation *mechanism* (the bootstrap fetch +
   guarded single-transaction install). Stage 3A (M5B, implemented) provides authorized joining
   and durable binding provenance; Stage 3B (M5B, implemented) provides deterministic
   bootstrap-source discovery and selection; Stage 3C.1 (M5B, implemented) provides the bounded,
   caller-driven bootstrap sweep and progress accounting; Stage 3C.2 (M5B, implemented) provides
   bounded retry coordination, exponential backoff, and authenticated source failover. Stage 3C.3
-  (M5B, implemented, committed `1be7250`) supplies the *caller-driven* initial
-  catch-up and completion evidence; Stage 3D (M5B) supplies the controlled READY promotion
-  and the production orchestration worker (implemented, committed `54c0532`, CI-validated;
-  **cluster-verified via Stage 3E** (2026-12-03)). M5C (operator recovery) remains planned.
-  The
+  (M5B, implemented, committed `1be7250`, **cluster-verified via Stage 3E**) supplies the
+  *caller-driven* initial catch-up and completion evidence; Stage 3D (M5B) supplies the
+  controlled READY promotion and the production orchestration worker (implemented, committed
+  `54c0532`, CI-validated; **cluster-verified via Stage 3E** (2026-12-03)). M5C (operator
+  recovery) remains planned — it is the outstanding *recovery* scope, not a missing piece of the
+  reconstruction implementation. The
   mechanism, source selection, bounded sweep, caller-driven initial catch-up, and the
   production orchestration worker exist; the fully *automatic, production*
   orchestration-to-READY workflow is implemented, committed, CI-validated, and
@@ -205,20 +205,22 @@ Key implemented behavior (verify against the code, not this summary):
   lifecycle-enabled SYNCING replica**: the bootstrap admission (Stage 2) is the narrow mechanism
   that permits a SYNCING requester to fetch and install a baseline; discovery, scheduling, and
   retry coordination (Stages 3B–3C.2, implemented) and the initial catch-up (Stage 3C.3,
-  implemented, caller-driven) are done; the `READY` promotion (Stage 3D — the controlled
-  promotion is implemented and locally tested) and the
-  production orchestration worker that make that a complete, automatic reconstruction *workflow*
-  remain to be implemented. The
+  implemented, caller-driven, **cluster-verified via Stage 3E**) are done; the `READY` promotion
+  (Stage 3D — the controlled promotion, committed `54c0532`, **cluster-verified via Stage 3E**)
+  and the production orchestration worker that make that a complete, automatic reconstruction
+  *workflow* are implemented, committed, CI-validated, and **cluster-verified via Stage 3E**. The
   bootstrap admission (Stage 2) does **not** authorize ordinary periodic anti-entropy sweeps.
 
 - **The lifecycle state machine (M5A, implemented): the state transitions.** The lifecycle state
   machine (a 7-state machine: STARTING, DISCOVERING, GENESIS, SYNCING, READY, DEGRADED,
   RECOVERY_REQUIRED) enforces the state transitions: a replaced pod starts in STARTING,
   transitions to DISCOVERING (it discovers peers via DNS or static discovery), transitions to
-  GENESIS (if it is eligible for genesis: the one-time genesis authorization is not consumed;
-  the replica is gossipgrid-0; peer-status evidence confirms no other expected identity has
-  bound), or transitions to SYNCING (if it is not eligible for genesis: the one-time genesis
-  authorization is consumed; the authoritative metadata confirms the cluster is initialized). The
+  GENESIS (if it is the designated seed and the one-time genesis authorization is still
+  outstanding — `GenesisAuthorized=true`, `Initialized=false`, `DataLossProtected=false` —
+  with a fresh, empty, unbound local database; **no peer-status scan is performed**), or
+  transitions to SYNCING (if the authorization has been consumed — `GenesisAuthorized=false`,
+  `Initialized=true` — and the authoritative metadata confirms the cluster is initialized; the
+  replica then joins via `AuthorizeJoin` with join provenance). The
   state machine then **fails closed** based on the authoritative metadata and the durable epoch
   binding: a replica whose binding does not match the authoritative metadata, or whose genesis
   authorization has been revoked, transitions to the fail-closed RECOVERY_REQUIRED lockout. The
@@ -285,8 +287,8 @@ flowchart TB
     FETCH --> INSTALL --> SYNC
   end
 
-  SURV -. "Stages 3C.1–3C.3 implemented; 3D implemented" .-> BOOT
-  BOOT -.-> READY(["Controlled READY promotion - Stage 3D, implemented"])
+  SURV -->|"Stages 3C.1–3C.3 and 3D implemented, cluster-verified"| BOOT
+  BOOT -->|"Stage 3D (implemented, cluster-verified)"| READY(["Controlled READY promotion - Stage 3D, implemented"])
   UNKNOWN --> WAIT("No loss conclusion")
   LOST -.-> RECOVERY("Operator recovery - M5C planned")
 
@@ -302,23 +304,25 @@ flowchart TB
   linkStyle default stroke-width:1.8px
 ```
 
-Reading the diagram. This is a **conceptual reconstruction workflow** containing implemented
-mechanisms and planned orchestration. The top row (LOSS → NEW) shows a pod being replaced (its
-`emptyDir` lost) and a new pod starting with a fresh, empty SQLite. The **availability
+Reading the diagram. This is a **conceptual reconstruction workflow** showing the implemented
+mechanism (Stage 2 bootstrap admission, bounded sweep, catch-up, and controlled promotion —
+cluster-verified via Stage 3E) and the planned operator recovery path (M5C, dashed). The top row
+(LOSS → NEW) shows a pod being replaced (its `emptyDir` lost) and a new pod starting with a fresh,
+empty SQLite. The **availability
 decision** (the "Authoritative data availability?" diamond) represents an **assessment**, not an
 already-implemented automatic loss-detection algorithm: it must be evaluated **before** baseline
 retrieval, and its three outcomes must not be conflated.
 
 - **Eligible source survives** (a surviving bound peer in the same epoch is reachable and
-  eligible): the retained records are available. The dashed edge to the "Bootstrap mechanism -
+  eligible): the retained records are available. The edge to the "Bootstrap mechanism -
   Stage 2" panel indicates that the **Stage 3C.2 retry coordination** (implemented) drives the
   requester to use the Stage 2 mechanism with bounded retries and source failover; the
   Stage 2 mechanism itself (authorized baseline fetch + guarded installation) is **implemented**,
   and the bounded sweep (Stage 3C.1) and retry coordination (Stage 3C.2) are **implemented**,
-  and the caller-driven initial catch-up (Stage 3C.3) is **implemented** (locally tested, not yet
-  cluster-verified); the requester **remains SYNCING** — the controlled READY promotion and
-  the production orchestration worker are Stage 3D (implemented and locally tested; not yet
-  cluster-verified).
+  and the caller-driven initial catch-up (Stage 3C.3, committed `1be7250`) is **implemented and
+  cluster-verified via Stage 3E**; the requester **remains SYNCING** — the controlled READY
+  promotion and the production orchestration worker are Stage 3D (committed `54c0532`,
+  **cluster-verified via Stage 3E**).
 - **Unknown** (the new pod has not yet established whether any surviving bound peer is
   reachable): this is a state of **not-yet-knowing**. It leads to **no loss conclusion** — a
   currently unreachable or ineligible peer does **not** establish complete authoritative-data
@@ -333,7 +337,7 @@ validates the requester's pinned context and serves a bounded batch of records) 
 guarded installation (a single SQLite transaction). The bounded sweep (Stage 3C.1) and retry
 coordination with source failover (Stage 3C.2) are implemented, and the caller-driven initial
 catch-up (Stage 3C.3, implemented, committed `1be7250`) is done. The
-requester **remains SYNCING** — it does not self-promote to READY. The dashed edge to
+requester **remains SYNCING** — it does not self-promote to READY. The solid edge to
 "Controlled READY promotion - Stage 3D (implemented, committed, CI-validated;
 **cluster-verified via Stage 3E**)"
 indicates that the READY transition is
@@ -355,7 +359,7 @@ flowchart TB
   DATA -->|Surviving source| SURV(["Retained records survive"])
   DATA -->|Unknown| UNKNOWN("Investigate availability")
   DATA -->|"Confirmed loss (verified)"| LOST(["Complete authoritative loss"])
-  SURV -.->|Stages 3C.1–3C.3 and 3D implemented| REBUILD("Reconstruction (Stages 3C.1–3C.3 and 3D implemented)")
+  SURV -->|"Stages 3C.1–3C.3 and 3D implemented, cluster-verified"| REBUILD("Reconstruction (Stages 3C.1–3C.3 and 3D implemented)")
   UNKNOWN --> WAIT("No loss conclusion")
   LOST -.->|M5C, planned| RECOVERY("Operator recovery (M5C, planned)")
 
@@ -380,8 +384,8 @@ rollback) retains its records under the same cluster/epoch, so the retained data
 replaced pod can reconstruct it via the Stage 2 bootstrap mechanism (implemented) driven by the
 Stage 3C.1 bounded sweep, Stage 3C.2 retry coordination with source failover (both implemented), and
 the caller-driven initial catch-up (Stage 3C.3, implemented); the controlled READY promotion
-(Stage 3D — implemented and locally tested; production worker implemented) is shown as the
-dashed `Reconstruction` path. **Unknown**
+(Stage 3D — implemented, committed `54c0532`, CI-validated, **cluster-verified via Stage 3E**) is
+shown as the solid `Reconstruction` path. **Unknown**
 availability (the replaced pods' `emptyDir` is gone but it is not yet established whether any
 surviving bound peer exists) is a state of *not-yet-knowing*: it leads to **no loss conclusion**
 and to an availability investigation. Only an **independently confirmed** loss — independent
@@ -402,7 +406,7 @@ authoritative-data loss. A workload rollback and the M9 controlled rollback expe
   path is the Stage 2 bootstrap mechanism (implemented) driven by the Stage 3C.1 bounded sweep,
   Stage 3C.2 retry coordination with source failover (both implemented), and the caller-driven
   initial catch-up (Stage 3C.3, implemented); the controlled READY promotion (Stage 3D —
-  implemented and locally tested; production worker implemented)
+  implemented, committed `54c0532`, CI-validated, **cluster-verified via Stage 3E**)
   completes the workflow.
 - A rolling update (the emptyDir is lost). A rolling update (a Helm upgrade, an Argo sync)
   replaces the pods; the old pods' emptyDir volumes are lost; the new pods start with fresh,
@@ -498,14 +502,15 @@ are satisfied):**
   not the same as the loss of all surviving authoritative data: if surviving replicas exist, the
   Stage 2 bootstrap mechanism (driven by the Stage 3C.1 bounded sweep, Stage 3C.2 retry
   coordination, and the caller-driven initial catch-up of Stage 3C.3, all implemented) can
-  reconstruct the retained state; the controlled READY promotion (Stage 3D — implemented and
-  locally tested; production worker implemented) completes
+  reconstruct the retained state; the controlled READY promotion (Stage 3D — implemented,
+  committed `54c0532`, CI-validated, **cluster-verified via Stage 3E**) completes
   the workflow.
 - A GitOps rollback restores the workload configuration, not the SQLite contents. If the
   rollback replaces a pod, that pod gets a fresh, empty emptyDir. The M9 experiment is planned,
   not performed.
 - The caller-driven initial catch-up (Stage 3C.3, implemented) is done; the lifecycle controller's
-  `READY` promotion (Stage 3D — implemented and locally tested; production worker implemented)
+  `READY` promotion (Stage 3D — implemented, committed `54c0532`, CI-validated,
+  **cluster-verified via Stage 3E**)
   orchestrates the final SYNCING to READY transition. The
   requester remains SYNCING until the catch-up completes. Stage 3C.2 (implemented)
   provides bounded retry coordination and source failover (caller-driven); the bootstrap admission
@@ -559,8 +564,9 @@ This is the [TestIntegrationInitialSyncReplacementRecoversBeforeReady](../../cmd
 integration test in `cmd/gossipgrid/initial_sync_integration_test.go`. It is an executable
 demonstration of the **lifecycle-disabled** initial-sync mechanism (Milestone 7A enhancement,
 synchronization-aware Kubernetes readiness) — not the M5B caller-driven initial catch-up (Stage
-3C.3, implemented) or the lifecycle-aware `READY` promotion (Stage 3D — implemented and locally
-tested; production worker implemented; retry
+3C.3, implemented) or the lifecycle-aware `READY` promotion (Stage 3D — implemented, committed
+`54c0532`, CI-validated, **cluster-verified via Stage 3E**;
+retry
 coordination is Stage 3C.2, implemented, but caller-driven). It requires no manual setup, no
 database deletion, and no Kubernetes cluster.
 
@@ -785,10 +791,12 @@ candidate without retrying the first).
 - **Fencing:** [Epoch fencing](epoch-fencing.md) — the fencing (the 409 on mismatch) that the
   bootstrap fetch must respect (the source validates the requester's pinned context; the
   requester validates the response envelope).
-- **Genesis:** [Operator-controlled genesis](../lifecycle-metadata-and-genesis.md#1-one-time-genesis-authorization)
+- **Genesis:** [Operator-controlled genesis](operator-controlled-genesis.md)
   — the one-time authorization that closes the "replacement seed" flaw (a replacement
   `gossipgrid-0` after data loss cannot claim genesis; it joins the surviving bound peer or
-  fails closed to RECOVERY_REQUIRED).
+  fails closed to RECOVERY_REQUIRED). See also the
+  [authoritative design](../lifecycle-metadata-and-genesis.md#1-one-time-genesis-authorization)
+  and the [Stage 3E execution results](../stage-3e-results.md).
 - **Authoritative spec:** [Recovery](../recovery.md) and
   [Bootstrap replication admission (5B Stage 2)](../gossip-and-bootstrap.md#milestone-5b-stage-2--bootstrap-replication-admission-implemented-2026-11-24-committed-209cec1).
 - **Stage 3E execution results:** [Stage 3E execution results](../stage-3e-results.md) — the

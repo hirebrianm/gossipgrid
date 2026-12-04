@@ -258,11 +258,12 @@ applies; it never grants a privilege. mTLS and epoch validation apply regardless
   request-purpose header cannot be used to make a non-ready replica serve bootstrap data. A
   malformed or missing header falls back to the ordinary policy.
 - A failed network request used as evidence of absence. A peer-status request that fails
-  (network, timeout, DNS) is not evidence that the peer is absent or unbound. The seed must
-  treat an unreachable peer as unverified (the rule-1 fourth condition for genesis is
-  satisfied only when the peer is affirmatively observed as unbound; an unreachable peer is
-  neither). A failed request must not be used to conclude "no other expected identity has
-  bound" (that is a fail-open inference, explicitly forbidden).
+  (network, timeout, DNS) is not evidence that the peer is absent or unbound, and it is not
+  evidence that recoverable data is gone. An unreachable peer is treated as unverified. This
+  principle applies to the operator's verification and to the reconstruction path (a no-source
+  outcome is not treated as loss), **not** to a peer scan inside `AuthorizeGenesis`: that
+  operation does not observe peers. A failed request must not be used to conclude "no other
+  identity has bound" (that is a fail-open inference, explicitly forbidden).
 
 ## 7. Guarantees and limitations
 
@@ -343,8 +344,9 @@ To observe fail-closed admission locally (without Kubernetes):
   lock order makes a concurrent revocation and commit safe.
 - **Recovery:** [Ephemeral state and recovery](ephemeral-state-and-recovery.md) — the
   `RECOVERY_REQUIRED` state and the operator recovery procedure.
-- **Genesis:** [Operator-controlled genesis](../lifecycle-metadata-and-genesis.md#1-one-time-genesis-authorization)
-  — the one-time authorization that closes the "replacement seed" flaw.
+- **Genesis:** [Operator-controlled genesis](operator-controlled-genesis.md) — the one-time
+  authorization that closes the "replacement seed" flaw (with the
+  [authoritative lifecycle design](../lifecycle-metadata-and-genesis.md#1-one-time-genesis-authorization)).
 - **Authoritative specs:** [gossip-and-bootstrap.md](../gossip-and-bootstrap.md),
   [lifecycle-metadata-and-genesis.md](../lifecycle-metadata-and-genesis.md).
 - **Diagrams:** the [lifecycle state machine](../diagrams/generated/lifecycle-5a.svg)

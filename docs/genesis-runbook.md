@@ -6,6 +6,14 @@ and the finalization (Stage 1B). It is a guide for the operator; it does **not**
 automatically run the grant, bind, or finalize anything, and it does **not**
 deploy anything.
 
+For the conceptual explanation of *what* a genesis seed is, *how* it is designated,
+*what* grants it permission, *why* there are two Jobs, and *why* the seed is
+disposable after finalization, see
+[Operator-controlled genesis](concepts/operator-controlled-genesis.md). This runbook is
+the *operational* guide (the exact commands, preconditions, and failure modes);
+the concept page is the *educational* explanation. The authoritative design
+contract is in [lifecycle metadata and genesis](lifecycle-metadata-and-genesis.md).
+
 **The single most important rule:** genesis is **never automatic**. The absence
 of the ConfigMap (an empty SQLite database, no reachable peers, a failed DNS
 lookup, a first application start, a Kubernetes/Argo CD deployment) is **not**
@@ -246,7 +254,8 @@ headers.
 The identities are validated by the grant before creation (`Validate` on the
 metadata document). To re-verify after the fact, re-read the ConfigMap and
 confirm the fields in section 4. The `resourceVersion` of the ConfigMap is
-the CAS revision (a future finalization Job uses it for compare-and-swap).
+the CAS revision (the finalization Job — Stage 1B, implemented, committed,
+CI-validated, **cluster-verified via Stage 3E** — uses it for compare-and-swap).
 
 ## 6. What happens when the Job fails
 
@@ -431,9 +440,9 @@ This is the read-only metadata path; the app SA has **no** `create`, `update`,
 
 When lifecycle protection is enabled and the seed identity is configured, the
 application runs a **genesis-entry loop** for the designated seed: it periodically
-attempts `AuthorizeGenesis` until the seed is bound or the state becomes
-`RECOVERY_REQUIRED`. The loop stops when the seed has a local binding (it is
-bound) or when the state becomes `RECOVERY_REQUIRED` (a fail-closed lockout).
+attempts `AuthorizeGenesis` on a 30-second ticker. It stops when the lifecycle
+state is `GENESIS`, `READY`, `DEGRADED`, or `RECOVERY_REQUIRED`, or the context
+is cancelled. A local binding alone is not the stopping condition.
 
 The `AuthorizeGenesis` path is **gated**: it is permitted only when **all** of
 the following hold (the fail-closed policy; an empty database or missing peers

@@ -321,6 +321,9 @@ evidence archive is operator-retained.
 - [Architecture](architecture.md)
 - [Gossip and bootstrap](gossip-and-bootstrap.md)
 - [Recovery](recovery.md)
+- [Operator-controlled genesis](concepts/operator-controlled-genesis.md) — the educational
+  explanation of what a genesis seed is, how it is designated, what grants it permission, and
+  why the seed is disposable after finalization (Experiments 1 and 3 exercise this workflow).
 - [Ephemeral state and recovery](concepts/ephemeral-state-and-recovery.md)
 - [Kubernetes and delivery design](kubernetes-deployment.md)
 - [Security](security.md)

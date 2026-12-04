@@ -95,7 +95,7 @@ Implemented, committed, and locally tested (Milestones 5A, 5B Stages 0–2). The
 in `internal/lifecycle` (the admission guard, the `AuthorizationSnapshot`) and `internal/peertls`
 (the request and response envelope, the `EpochProvider`, the bootstrap transport validation). The
 authoritative specification is the
-[Epoch fencing protocol](../gossip-and-bootstrap.md#epoch-fencing-protocol) section.
+[Epoch fencing protocol](../gossip-and-bootstrap.md#lifecycle-milestone-5a--implemented-2026-11-21) section.
 
 Key implemented behavior (verify against the code, not this summary):
 
@@ -247,7 +247,7 @@ independent — a valid certificate does not prove epoch membership. The epoch I
   context) between the initial request and the retry, the retry is rejected (the pinned context no
   longer matches the current authorization). If all requested IDs are confirmed absent, no retry
   occurs. This is the partial-404 retry regression — see
-  [concurrency and linearization](concurrency-and-linearization.md#the-partial-404-retry-authorization-regression).
+  [concurrency and linearization](concurrency-and-linearization.md#4-how-gossipgrid-currently-implements-it).
 - **A stale metadata observation.** A stale metadata observation (older than 2x the poll interval)
   fails closed (503); it does not authorize operations. A matching epoch restored later returns the
   replica to `DISCOVERING` automatically (a transient outage; no `RECOVERY_REQUIRED`).
@@ -302,7 +302,7 @@ independent — a valid certificate does not prove epoch membership. The epoch I
   performs the comparison).
 - **Admission test:** `internal/lifecycle/bootstrap_admission_test.go` (the bootstrap authorization
   predicates, the 409 on mismatch, the commit revalidation).
-- **Authoritative spec:** [Epoch fencing protocol](../gossip-and-bootstrap.md#epoch-fencing-protocol).
+- **Authoritative spec:** [Epoch fencing protocol](../gossip-and-bootstrap.md#lifecycle-milestone-5a--implemented-2026-11-21).
 
 ## 9. Practical experiment
 
@@ -339,7 +339,7 @@ To observe epoch fencing locally (without Kubernetes):
   takes to rejoin).
 - **Genesis:** [Operator-controlled genesis](../lifecycle-metadata-and-genesis.md#1-one-time-genesis-authorization)
   — the one-time authorization that closes the "replacement seed" flaw.
-- **Authoritative spec:** [Epoch fencing protocol](../gossip-and-bootstrap.md#epoch-fencing-protocol).
+- **Authoritative spec:** [Epoch fencing protocol](../gossip-and-bootstrap.md#lifecycle-milestone-5a--implemented-2026-11-21).
 - **Diagrams:** the [epoch fencing](../diagrams/generated/concept-epoch-fencing.svg)
   ([PNG](../diagrams/generated/concept-epoch-fencing.png)) concept diagram, the
   [lifecycle state machine](../diagrams/generated/lifecycle-5a.svg)

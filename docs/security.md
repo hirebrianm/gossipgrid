@@ -16,8 +16,9 @@ NetworkPolicy and CiliumNetworkPolicy protections deployed, and non-root contain
 The **remaining acceptance tests** (cross-replica convergence, recovery after pod replacement, live
 password rotation, fault tolerance) are pending. The M5A lifecycle functionality is implemented in code but
 **intentionally disabled** in the current M7A Kubernetes staging deployment
-(`GOSSIPGRID_LIFECYCLE_ENABLED=false`) because the required 5B implementation is incomplete. Milestone 5B is
-**partially complete**: Stages 0 (read-only Kubernetes metadata provider), 1A (Kubernetes genesis grant),
+(`GOSSIPGRID_LIFECYCLE_ENABLED=false`) because the 7A deployment predates the M5B lifecycle-enabled rollout.
+Milestone 5B is **implemented, committed, and CI-validated** (the exercised reconstruction workflow is
+cluster-verified via Stage 3E). Stages 0 (read-only Kubernetes metadata provider), 1A (Kubernetes genesis grant),
 1B (operator-authorized genesis finalization), 2 (bootstrap replication admission),
 Stage 3A (authorized joining, durable binding provenance, authenticated source eligibility —
 committed `e4d09f6`), Stage 3B (deterministic

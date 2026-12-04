@@ -9,7 +9,7 @@ flowchart LR
   end
 
   subgraph FINALIZE["Stage 1B: operator finalization"]
-    OP2("operator finalization Job") --> CAS("atomic CAS: initialized + consumer")
+    OP2("operator finalization Job") --> CAS("atomic CAS: initialized + consumer + dataLossProtected")
     CAS --> S3(["gossipgrid-0 -> READY"])
   end
 

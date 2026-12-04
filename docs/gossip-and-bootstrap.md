@@ -4,7 +4,8 @@
 leader. Milestones 4A–4C implement the gossip and anti-entropy wire protocols (all **implemented and locally
 tested**); Milestone 5A (implemented 2026-11-21, `v0.1.0-alpha.5`) adds the lifecycle state machine, durable epoch
 binding, epoch fencing, and fail-closed admission (**implemented and locally tested**). Milestone 5B is
-**partially complete**: Stage 0 (read-only Kubernetes metadata authority, ConfigMap-backed, schema v1),
+**implemented, committed, and CI-validated** (the exercised reconstruction workflow is cluster-verified
+via Stage 3E): Stage 0 (read-only Kubernetes metadata authority, ConfigMap-backed, schema v1),
 Stage 1A (operator-controlled genesis authorization, Kubernetes genesis grant), Stage 1B (operator-authorized
 genesis finalization, one-time idempotent), Stage 2 (dedicated bootstrap replication admission and guarded
 `FetchBootstrapBaseline` installation, transport-and-commit mechanism), Stage 3A (durable binding
@@ -17,7 +18,7 @@ accounting), **Stage 3C.2** (bounded retry coordination, backoff and authenticat
 `ReconstructionWorker`) are all **implemented, committed, CI-validated, and cluster-verified via Stage 3E**
 (2026-12-03; see the [execution results](stage-3e-results.md)).
 Milestone 5C (operator recovery) is designed but not implemented. Milestone 5B overall is
-**partially complete and the exercised reconstruction workflow is cluster-verified**: the
+**implemented, CI-validated, and the exercised reconstruction workflow is cluster-verified**: the
 one-time genesis authorization and finalization (Stages 1A/1B), the dedicated
 bootstrap admission and fail-closed authority handling (Stages 0, 2), the authorized joining and durable
 binding foundation with final guard (Stage 3A), the deterministic bootstrap-source discovery and selection
@@ -453,16 +454,17 @@ initial catch-up and completion evidence), and Stage 3D (synchronization-complet
 committed, CI-validated, and **cluster-verified via Stage 3E** (2026-12-03; see
 [execution results](stage-3e-results.md)). Operator recovery remains planned for Milestone 5C.
 
-## Milestone 5B — Authoritative metadata and initial synchronization (partially implemented)
+## Milestone 5B — Authoritative metadata and initial synchronization (implemented)
 
 Milestone 5B adds the Kubernetes metadata authority, the initial snapshot transfer, and the snapshot-source
 eligibility rules that complete the bootstrap protocol.
 
 - **Kubernetes ConfigMap-backed authoritative metadata.** A narrowly scoped ConfigMap holds the globally unique
   cluster ID, the unpredictable epoch ID (plus a display generation number), the `Initialized` flag, the
-  `EverAcceptedMessages` flag, and the last reset incident with acknowledgment state. The ConfigMap is
-  **metadata only** — it never stores message bodies. All transitions use the Kubernetes `resourceVersion`
-  compare-and-swap; restricted RBAC (get + update on the named ConfigMap only) prevents competing reset attempts.
+  `GenesisAuthorized` and `GenesisConsumer` fields, `DataLossProtected`, retained `EverAcceptedMessages`,
+  and optional last reset incident metadata. The ConfigMap is **metadata only**; it never stores messages.
+  The operator grant creates it; finalization uses a `resourceVersion` compare-and-swap. The application
+  can only read it. Operator reset remains planned in M5C.
 - **Safe genesis.** A fresh cluster with no prior epoch is initialized by an explicit, control-plane-coordinated
   action (not inferred from "no peers answered"). One eligible pod is designated seed, the ConfigMap's
   `Initialized` flag is set atomically via CAS, and the seed becomes ready with an empty message set. Others
@@ -851,7 +853,8 @@ committed, and CI-validated; the exercised reconstruction workflow is
   (no promotion; no `SetReady`, no binding changes, no ordinary replication, no metadata changes).
   A completed catch-up pass does NOT mean global convergence; periodic reconciliation remains
   necessary after eventual `READY` promotion.
-- **Synchronization-completion READY promotion** (3D, implemented; production worker implemented) — when the
+- **Synchronization-completion READY promotion** (3D, implemented, committed `54c0532`, CI-validated,
+  **cluster-verified via Stage 3E**) — when the
   baseline is fully installed and initial catch-up succeeds, the `SYNCING` replica transitions to `READY`
   (via `Controller.PromoteAfterCatchUp`, which accepts only a session-bound `PromotionCapability` claimed
   through a concrete `ControllerIdentity` binding and established by the real `CatchUpOrchestrator` at
@@ -862,8 +865,9 @@ committed, and CI-validated; the exercised reconstruction workflow is
   authority independently and consumes the Stage 3C.3 completion evidence as input (the evidence is
   historical, not a reusable authorization token).
 
-**Milestone 5B is NOT complete.** Stages 0, 1A, 1B, 2, 3A, 3B, 3C.1, 3C.2, 3C.3, and 3D are implemented
-and locally tested (Stage 2 provides the admission and transport-and-commit mechanism; Stage 3A provides
+**Milestone 5B is implemented, committed, and CI-validated.** Stages 0, 1A, 1B, 2, 3A, 3B, 3C.1,
+3C.2, 3C.3, and 3D are implemented, committed, and CI-validated (Stage 2 provides the admission and
+transport-and-commit mechanism; Stage 3A provides
 the authorized joining and durable binding foundation with final guard, trusted observation boundary, and
 context-aware binding; Stage 3B provides the deterministic bootstrap-source discovery and selection;
 Stage 3C.1 provides the bounded, caller-driven bootstrap sweep and progress accounting; Stage 3C.2
@@ -960,10 +964,10 @@ locally tested, and committed (`ab0ba37`). Stage 3C.1 (bounded, caller-driven bo
 sweep and progress accounting) is implemented and locally tested, and committed (`3b40409`). Stage 3C.2 (bounded retry
 coordination, exponential backoff, and authenticated source failover via `ReconstructionCoordinator`) is
 implemented, committed (`203a933`), and CI-validated. Stage 3C.3 (caller-driven initial catch-up
-and completion evidence via `CatchUpOrchestrator`) is implemented and locally tested (not yet
-cluster-verified). Stage 3D (synchronization-completion `READY` promotion) is implemented and locally
-tested (the production orchestration worker is implemented and locally tested; not yet
-cluster-verified). The
+and completion evidence via `CatchUpOrchestrator`) is implemented, committed (`1be7250`), CI-validated,
+and **cluster-verified via Stage 3E** (2026-12-03). Stage 3D (synchronization-completion `READY` promotion)
+is implemented, committed (`54c0532`), CI-validated, and **cluster-verified via Stage 3E** (the
+production orchestration worker drives the automatic flow). The
 bootstrap commit is not a promotion mechanism; the promotion goes through `PromoteAfterCatchUp`,
 which accepts only a session-bound `PromotionCapability`.
 

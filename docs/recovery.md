@@ -5,7 +5,8 @@ document, see the [concept library](concepts/README.md).
 
 **Status:** This document describes the recovery model and the cluster epoch protocol. Milestone 5A
 (2026-11-21, `v0.1.0-alpha.5`) is **implemented and locally tested** (the lifecycle state machine, durable
-epoch binding, epoch fencing, and fail-closed admission). Milestone 5B is **partially implemented**: Stages 0
+epoch binding, epoch fencing, and fail-closed admission). Milestone 5B is **implemented, committed,
+and CI-validated** (the exercised reconstruction workflow is cluster-verified via Stage 3E). Stages 0
 (read-only Kubernetes metadata provider), 1A (Kubernetes genesis grant), 1B (operator-authorized genesis
 finalization), and 2 (bootstrap replication admission, backoff, and source failover via
 `ReconstructionCoordinator` — committed `203a933`), 3A (authorized joining, durable binding provenance,
@@ -42,7 +43,8 @@ Recovery of *availability* is not recovery of *lost data*.
 
 Milestone 5A (implemented 2026-11-21) adds the lifecycle state machine, durable epoch binding, epoch fencing, and
 fail-closed admission that underpin the recovery model described below. The Kubernetes metadata provider (5B
-Stage 0) is implemented and inactive; the bootstrap replication admission (5B Stage 2), authorized joining and
+Stage 0) is implemented, inactive by default, and cluster-verified via Stage 3E; the bootstrap replication
+admission (5B Stage 2), authorized joining and
 durable binding provenance (5B Stage 3A), deterministic bootstrap-source discovery and selection (5B Stage 3B),
 bounded, caller-driven bootstrap sweep and progress accounting (5B Stage 3C.1), and bounded retry
 coordination, exponential backoff, and authenticated source failover (5B Stage 3C.2) are implemented and locally
