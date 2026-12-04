@@ -9,11 +9,13 @@ statement coverage does and does not tell you.
 Helm rendering and deployment regression checks, the documentation and diagram validation, and the
 artifact-free QA pipeline are all implemented and locally validated. The full suite (including the
 Python operator-utility tests and coverage tooling) has been CI-validated — the CI pipeline passed
-for the Stage 3E preparation commit. **The new CI optimization (concurrent GitHub jobs, GitLab
-cache volume, timing wrappers) is implemented in the working tree; GitLab cache persistence and
-actual performance improvements remain to be verified through pipeline execution.** **Stage 3E —
-actual Kubernetes verification against a live 5-replica cluster — is designed and prepared (see
-the [verification runbook](stage-3e-verification.md)) but has not yet been executed.**
+for the Stage 3E verification commit `b2bd55f` (GitLab and GitHub Actions). **The CI optimization
+(concurrent GitHub jobs, GitLab cache volume, timing wrappers) is committed and CI-validated;
+sustained GitLab cache effectiveness and measured performance improvements remain unverified.** **Stage 3E —
+actual Kubernetes verification against a live 5-replica cluster — is complete** (2026-12-03; all
+three experiments passed in a dedicated `gossipgrid-3e` namespace; see the
+[verification runbook](stage-3e-verification.md) and the
+[execution results](stage-3e-results.md)).
 
 For a learning-oriented walkthrough of the concepts the tests exercise, see the
 [concept library](concepts/README.md).
@@ -35,7 +37,8 @@ conflated:
 
 These are separate: a green Go suite says nothing about whether the operator utility is correct, and
 a green operator-utility suite says nothing about whether a live cluster actually reconstructs.
-Only **Stage 3E** (the live-Kubernetes verification) closes that last gap — and it is not yet run.
+Only **Stage 3E** (the live-Kubernetes verification) closes that last gap — and it is complete
+(2026-12-03; see the [execution results](stage-3e-results.md)).
 
 ## The Go test layers
 
@@ -284,15 +287,18 @@ artifact-free guarantee means a green CI is a *verification* result, not a side-
 repository. `make qa` remains the complete local validation command; CI decomposes the same
 constituent checks for parallelism (GitHub) or preserves the aggregate (GitLab).
 
-## Actual Kubernetes verification (Stage 3E) — prepared, not executed
+## Actual Kubernetes verification (Stage 3E) — complete
 
 The Go and Python suites above never touch a live cluster. The live-Kubernetes verification is the
 [Stage 3E verification runbook](stage-3e-verification.md): it uses the operator tool
 (`scripts/gossipgrid-3e-evidence.py`) to establish a 5-replica `gossipgrid-3e` StatefulSet, capture an
 immutable 130-message reference dataset, replace replicas, and verify that every surviving replica
-converges to the same dataset through the lifecycle-enabled reconstruction path. **This runbook is
-complete but has not yet been executed.** Until it is, the claim "the cluster reconstructs correctly"
-rests on the in-process integration tests, not on a live cluster.
+converges to the same dataset through the lifecycle-enabled reconstruction path. **Stage 3E is
+complete** (2026-12-03; all three experiments passed; see the
+[execution results](stage-3e-results.md)). The exercised workflow (cluster establishment, ordinary
+replica reconstruction, and genesis seed reconstruction) is cluster-verified. Individual retry,
+source failover, failure, and catastrophic-recovery scenarios have not been exercised in Kubernetes
+(see the [limitations](stage-3e-results.md#observations-and-limitations)).
 
 ## Reproducing the tests
 
@@ -406,7 +412,8 @@ profile, not inferred from filenames.
   value.
 - **Go coverage ≠ Python utility results ≠ live Kubernetes verification.** The Go percentage says
   nothing about the operator tool (a separate track, 95 functional tests) or about whether a live
-  cluster reconstructs (Stage 3E, not yet executed). Conflating them would overstate confidence.
+  cluster reconstructs (Stage 3E, **complete** (2026-12-03); see
+  [execution results](stage-3e-results.md)). Conflating them would overstate confidence.
 
 These numbers are reported without arbitrary thresholds: they are a measured baseline for trend, not a
 gate. No threshold is enforced in `make qa`.

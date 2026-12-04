@@ -17,17 +17,17 @@ The **remaining acceptance tests** (cross-replica convergence, recovery after po
 password rotation, fault tolerance) are pending. The M5A lifecycle functionality is implemented in code but
 **intentionally disabled** in the current M7A Kubernetes staging deployment
 (`GOSSIPGRID_LIFECYCLE_ENABLED=false`) because the required 5B implementation is incomplete. Milestone 5B is
-**partially implemented**: Stages 0 (read-only Kubernetes metadata provider), 1A (Kubernetes genesis grant),
-1B (operator-authorized genesis finalization), and 2 (bootstrap replication admission) are implemented,
-committed, and locally tested (not yet cluster-verified); Stage 3A (authorized joining, durable binding
-provenance, authenticated source eligibility — committed `e4d09f6`), Stage 3B (deterministic
+**partially complete**: Stages 0 (read-only Kubernetes metadata provider), 1A (Kubernetes genesis grant),
+1B (operator-authorized genesis finalization), 2 (bootstrap replication admission),
+Stage 3A (authorized joining, durable binding provenance, authenticated source eligibility —
+committed `e4d09f6`), Stage 3B (deterministic
 bootstrap-source discovery and selection — committed `ab0ba37`), Stage 3C.1 (bounded,
 caller-driven bootstrap sweep and progress accounting — committed `3b40409`, CI-validated), and Stage 3C.2
 (bounded retry coordination, exponential backoff, and authenticated source failover via
 `ReconstructionCoordinator` — committed `203a933`, CI-validated), and Stage 3C.3 (initial
 catch-up and completion evidence with private coordinator ownership and execution-context enforcement
-via `CatchUpOrchestrator` — committed `1be7250`, CI-validated) are implemented, committed, and CI-validated
-(not yet cluster-verified); Stage 3D (controlled `READY` promotion: session-bound `PromotionCapability`
+via `CatchUpOrchestrator` — committed `1be7250`, CI-validated) are implemented, committed, and
+CI-validated; Stage 3D (controlled `READY` promotion: session-bound `PromotionCapability`
 one-shot capability claimed through a concrete `ControllerIdentity` binding and established by the real
 `CatchUpOrchestrator` at its guarded evidence-publication boundary via the restricted
 `PromotionSessionHandle.Complete` + `PromoteAfterCatchUp` atomic promotion boundary; `Register` validates
@@ -36,14 +36,15 @@ without retiring the existing session; the caller context and the controller con
 inside the session mutex immediately before the `SYNCING → READY` transition; the production composition
 function `NewControllerWithPromotionSession` returns the controller and a restricted
 `ReconstructionSessionRegistrar`; no test-only minting functions) — the controlled promotion
-is implemented and locally tested (not yet cluster-verified); the production orchestration worker
+is implemented, committed (`54c0532`), and CI-validated; the production orchestration worker
 (`ReconstructionWorker`: a single, context-owned, background goroutine that drives authorized join and
 reconstruction through the actual `AuthorizeJoin`, `CatchUpOrchestrator`, and `PromoteAfterCatchUp`
 paths, with a cancellable timer for paced waiting, a bounded exponential backoff for no-source and
 join attempts, a retained orchestrator across resumable outcomes, and fail-closed behavior on
-terminal conditions) is implemented and locally tested (not yet cluster-verified); Stage 3E
-(end-to-end Kubernetes reconstruction verification) is designed but
-not implemented. The operator recovery procedure (5C) is **designed but not implemented**.
+terminal conditions) is implemented, committed (`54c0532`), and CI-validated;
+the exercised reconstruction workflow is **cluster-verified via Stage 3E** (2026-12-03).
+Stage 3E (end-to-end Kubernetes reconstruction verification) is **complete**. The
+operator recovery procedure (5C) is **designed but not implemented**.
 
 ## Threat model and trust boundaries
 
@@ -246,27 +247,27 @@ integration tests (all run under the FIPS build and the race detector):
 - **The production metadata provider is opt-in and inactive by default.** The Kubernetes
   ConfigMap-backed metadata provider (5B Stage 0) is implemented and wired into the application;
   it is opt-in and inactive by default, in which case the controller uses a no-op source that
-  always reports metadata unavailable. No security guarantee is claimed for cluster recovery
-  until the 5B orchestration (Stages 3C–3D, implemented and locally tested) is cluster-verified
-  (Stage 3E, the remaining Kubernetes verification stage).
+  always reports metadata unavailable. The 5B orchestration (Stages 3C–3D, implemented,
+  committed, and CI-validated) is **cluster-verified via Stage 3E** (2026-12-03; see
+  [execution results](stage-3e-results.md)).
 - **No automatic genesis or reset.** 5A does not implement automatic cluster initialization, automatic epoch reset,
   or operator reset endpoints. A fresh replica with no binding cannot automatically become ready. A
   `RECOVERY_REQUIRED` replica cannot automatically return to `READY`. Operator-controlled one-time genesis is
   implemented in 5B Stages 1A and 1B; bounded retry coordination and source failover is implemented in
   5B Stage 3C.2; the caller-driven initial catch-up and completion evidence are implemented in 5B
-  Stage 3C.3 (committed, CI-validated, not yet cluster-verified); the controlled `READY` promotion
+  Stage 3C.3 (committed `1be7250`, CI-validated); the controlled `READY` promotion
   (session-bound `PromotionCapability` claimed through a concrete `ControllerIdentity` binding and
   established via the restricted `PromotionSessionHandle.Complete` + `PromoteAfterCatchUp`; `Register`
   validates against the controller's actual current bootstrap authority; the production composition
   function
   `NewControllerWithPromotionSession` returns the controller and a restricted
   `ReconstructionSessionRegistrar`; no test-only minting functions) is implemented in 5B Stage 3D
-  (locally tested, not yet cluster-verified); the *automatic, production* orchestration worker
+  (committed `54c0532`, CI-validated); the *automatic, production* orchestration worker
   (`ReconstructionWorker`: a single context-owned goroutine driving authorized join and
   reconstruction through the actual `AuthorizeJoin`, `CatchUpOrchestrator`, and `PromoteAfterCatchUp`
   paths with a cancellable timer, bounded backoff, a retained orchestrator, and fail-closed
-  behavior on terminal conditions) is implemented in 5B Stage 3D (locally tested, not yet
-  cluster-verified).
+  behavior on terminal conditions) is implemented in 5B Stage 3D (committed `54c0532`,
+  CI-validated; **cluster-verified via Stage 3E** (2026-12-03)).
 - **Commit authorization (lock-order guarantee).** The anti-entropy cursor commit
   (`Controller.CommitUnderAuthorization`) evaluates the complete authorization decision — ready state,
   not stopped, fresh valid metadata with `Initialized=true`, and a matching durable binding with no

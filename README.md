@@ -6,28 +6,30 @@ A Go-based distributed systems testbed for evaluating Kubernetes orchestration, 
 mTLS, fault tolerance, and automated deployments.
 
 **Status:** Milestones 0 through 5A, 6, and 7A are implemented, committed, and
-locally tested (the tagged release is `v0.1.0-alpha.7` — commit `9412044`, "gate Kubernetes readiness on initial
-anti-entropy sync"; M5B work is not included in that tag). Subsequent development on `main` beyond that tag is
-unreleased. Milestone 5B Stages 0 (read-only Kubernetes metadata provider), 1A (Kubernetes genesis grant), and 1B
-(operator-authorized genesis finalization) are **implemented, committed, and locally tested**, but **not yet
-cluster-verified**. Milestone 5B Stage 2 (bootstrap replication admission) is **implemented,
-committed** (commit `209cec1`), and locally tested, but **not yet cluster-verified**. Milestone 5B Stage 3A
-(authorized replica joining and durable binding provenance) is **implemented, committed** (commit `e4d09f6`),
-and locally tested, but **not yet cluster-verified**. Milestone 5B Stage 3B (deterministic bootstrap-source
-discovery and selection) is **implemented, committed** (commit `ab0ba37`), and locally tested, but **not yet
-cluster-verified**. Milestone 5B Stage 3C.1 (bounded, caller-driven bootstrap sweep and progress
-accounting) is **implemented, committed** (commit `3b40409`), CI-validated, and locally tested, but
-**not yet cluster-verified**. Milestone 5B Stage 3C.2 (bounded retry coordination, backoff, and authenticated
-source failover) is **implemented, committed** (commit `203a933`), CI-validated, and locally tested, but
-**not yet cluster-verified**. Milestone 5B Stage 3C.3 (bounded initial catch-up and completion evidence) is
-**implemented, committed** (commit `1be7250`), and locally tested, but **not yet cluster-verified**.
-Milestone 5B Stage 3D (controlled `READY` promotion via `PromoteAfterCatchUp` and the production orchestration
-worker `ReconstructionWorker`) is **implemented and locally tested; not yet cluster-verified**.
-Milestone 7A (Kubernetes
+locally tested. The earlier `v0.1.0-alpha.7` release (commit `9412044`, "gate Kubernetes readiness on initial
+anti-entropy sync") predates the M5B work. Milestone 5B Stages 0 (read-only Kubernetes metadata provider),
+1A (Kubernetes genesis grant), 1B
+(operator-authorized genesis finalization), 2 (bootstrap replication admission), 3A (authorized replica joining and
+durable binding provenance), 3B (deterministic bootstrap-source discovery and selection), 3C.1 (bounded, caller-driven
+bootstrap sweep and progress accounting), 3C.2 (bounded retry coordination, backoff, and authenticated source failover),
+and 3C.3 (bounded initial catch-up and completion evidence) are **implemented, committed, CI-validated, and
+cluster-verified via Stage 3E** (2026-12-03; the exercised workflow — cluster establishment, ordinary replica
+reconstruction, and genesis seed reconstruction — is cluster-verified; individual retry, source failover, failure,
+and catastrophic-recovery scenarios are not independently exercised in Kubernetes). Milestone 5B Stage 3D
+(controlled `READY` promotion via `PromoteAfterCatchUp` and the production orchestration worker
+`ReconstructionWorker`) is **implemented, committed, CI-validated, and cluster-verified via Stage 3E**.
+Milestone 5B Stage 3E (end-to-end Kubernetes reconstruction verification) is **complete** — all three
+experiments (cluster establishment, ordinary replica reconstruction, genesis seed reconstruction) were executed
+and passed in a dedicated `gossipgrid-3e` namespace on 2026-12-03 (CST), and the retained evidence was
+independently accepted by the architect. See [Stage 3E execution results](docs/stage-3e-results.md).
+Milestone 5B as a whole is therefore **partially complete**: the cluster-verified genesis, ordinary join,
+reconstruction, catch-up, and controlled promotion workflow is done. Broader Kubernetes verification
+of individual retry, source failover, and failure branches remains outstanding. Milestone 5C
+(operator recovery) and full Milestone 7B acceptance are separate subsequent milestones. Milestone 7A (Kubernetes
 staging) is **deployed and initially smoke-tested in Kubernetes**; the remaining acceptance tests in
 [deploy/STAGING-RUNBOOK.md](deploy/STAGING-RUNBOOK.md) are pending. Lifecycle enforcement is disabled in 7A
-because Milestones 5B Stage 3E (end-to-end Kubernetes reconstruction verification) and 5C are not yet
-implemented (Stage 3D is implemented and locally tested; not yet cluster-verified).
+because Milestone 5C (operator recovery) is not yet implemented (Stage 3E is complete; Stage 3D is
+implemented, locally tested, and cluster-verified via Stage 3E).
 
 **Verified in the cluster** (operator-confirmed, 2026-11-22): five StatefulSet replicas running and ready with
 zero restarts; replicas distributed across two worker nodes; Kubernetes DNS peer discovery (4 remote peers + local
@@ -98,17 +100,18 @@ deliberate part of the testbed design.
 | Kubernetes metadata authority (ConfigMap-backed, atomic resourceVersion update) | ✅ Milestone 5B Stage 0 (read-only provider) |
 | Kubernetes genesis grant (restricted-RBAC operator grant Job: namespace-scoped create and named-ConfigMap get; only the genesis ServiceAccount has create) | ✅ Milestone 5B Stage 1A |
 | Operator-authorized genesis finalization (one-time, idempotent) | ✅ Milestone 5B Stage 1B |
-| Bootstrap replication admission (narrowly scoped, `SYNCING`-only, epoch-bound) | ✅ Milestone 5B Stage 2 (implemented, committed `209cec1`, locally tested; not yet cluster-verified) |
-| Bootstrap baseline fetch and commit (`FetchBootstrapBaseline`, bounded transactional install, pinned-epoch transport) | ✅ Milestone 5B Stage 2 (implemented, committed `209cec1`, locally tested; not yet cluster-verified) |
-| Authorized replica joining (`AuthorizeJoin` with final authorization guard) | ✅ Milestone 5B Stage 3A (implemented, committed `e4d09f6`, locally tested; not yet cluster-verified) |
-| Durable binding provenance (the binding records its creation origin — genesis or join — not the authenticated source observation; it does not persist the source peer's identity or observation) | ✅ Milestone 5B Stage 3A (implemented, committed `e4d09f6`, locally tested; not yet cluster-verified) |
-| Authenticated bootstrap-source eligibility (`CheckBootstrapSourceInbound`; unsynced pods never source snapshots) | ✅ Milestone 5B Stage 3A (implemented, committed `e4d09f6`, locally tested; not yet cluster-verified) |
-| Deterministic bootstrap-source discovery and selection (`BootstrapSourceSelector`; selects an eligible authenticated source from the current discovery membership) | ✅ Milestone 5B Stage 3B (implemented, committed `ab0ba37`, locally tested; not yet cluster-verified) |
-| Bounded, caller-driven bootstrap sweep (`BootstrapSweep`; composes Stage 2 page transfers into a bounded, resumable inventory sweep pinned to a fixed source and authoritative target) | ✅ Milestone 5B Stage 3C.1 (implemented, committed `3b40409`, CI-validated, locally tested; not yet cluster-verified) |
-| Bounded retry coordination, backoff, and authenticated source failover (`ReconstructionCoordinator`; composes multiple `BootstrapSweep` invocations into a bounded, resumable bootstrap reconstruction session with exponential backoff and deterministic source failover via `SelectWithOptions`) | ✅ Milestone 5B Stage 3C.2 (implemented, committed `203a933`, CI-validated; not yet cluster-verified) |
-| Initial catch-up and completion evidence (`CatchUpOrchestrator`; privately owns two `ReconstructionCoordinator` instances (baseline + catch-up) into a bounded, caller-driven, resumable session with private coordinator ownership, execution-context enforcement, accurate delegated-outcome accounting, and narrowly scoped authorization-bound completion evidence) | ✅ Milestone 5B Stage 3C.3 (implemented, locally tested; not yet cluster-verified) |
-| Controlled READY promotion (automatic SYNCING → READY after baseline installed + initial catch-up; `PromoteAfterCatchUp` with session-bound `PromotionCapability`) | ✅ Milestone 5B Stage 3D (implemented, locally tested; not yet cluster-verified) |
-| Automatic reconstruction orchestration (end-to-end replacement-pod recovery to READY; `ReconstructionWorker` drives `AuthorizeJoin` → `CatchUpOrchestrator` → `PromoteAfterCatchUp`) | ✅ Milestone 5B Stage 3D (implemented, locally tested; not yet cluster-verified) |
+| Bootstrap replication admission (narrowly scoped, `SYNCING`-only, epoch-bound) | ✅ Milestone 5B Stage 2 (implemented, committed `209cec1`, CI-validated; cluster-verified via Stage 3E) |
+| Bootstrap baseline fetch and commit (`FetchBootstrapBaseline`, bounded transactional install, pinned-epoch transport) | ✅ Milestone 5B Stage 2 (implemented, committed `209cec1`, CI-validated; cluster-verified via Stage 3E) |
+| Authorized replica joining (`AuthorizeJoin` with final authorization guard) | ✅ Milestone 5B Stage 3A (implemented, committed `e4d09f6`, CI-validated; cluster-verified via Stage 3E) |
+| Durable binding provenance (the binding records its creation origin — genesis or join — not the authenticated source observation; it does not persist the source peer's identity or observation) | ✅ Milestone 5B Stage 3A (implemented, committed `e4d09f6`, CI-validated; cluster-verified via Stage 3E) |
+| Authenticated bootstrap-source eligibility (`CheckBootstrapSourceInbound`; unsynced pods never source snapshots) | ✅ Milestone 5B Stage 3A (implemented, committed `e4d09f6`, CI-validated; cluster-verified via Stage 3E) |
+| Deterministic bootstrap-source discovery and selection (`BootstrapSourceSelector`; selects an eligible authenticated source from the current discovery membership) | ✅ Milestone 5B Stage 3B (implemented, committed `ab0ba37`, CI-validated; cluster-verified via Stage 3E) |
+| Bounded, caller-driven bootstrap sweep (`BootstrapSweep`; composes Stage 2 page transfers into a bounded, resumable inventory sweep pinned to a fixed source and authoritative target) | ✅ Milestone 5B Stage 3C.1 (implemented, committed `3b40409`, CI-validated; cluster-verified via Stage 3E) |
+| Bounded retry coordination, backoff, and authenticated source failover (`ReconstructionCoordinator`; composes multiple `BootstrapSweep` invocations into a bounded, resumable bootstrap reconstruction session with exponential backoff and deterministic source failover via `SelectWithOptions`) | ✅ Milestone 5B Stage 3C.2 (implemented, committed `203a933`, CI-validated; cluster-verified via Stage 3E) |
+| Initial catch-up and completion evidence (`CatchUpOrchestrator`; privately owns two `ReconstructionCoordinator` instances (baseline + catch-up) into a bounded, caller-driven, resumable session with private coordinator ownership, execution-context enforcement, accurate delegated-outcome accounting, and narrowly scoped authorization-bound completion evidence) | ✅ Milestone 5B Stage 3C.3 (implemented, committed `1be7250`, CI-validated; cluster-verified via Stage 3E) |
+| Controlled READY promotion (automatic SYNCING → READY after baseline installed + initial catch-up; `PromoteAfterCatchUp` with session-bound `PromotionCapability`) | ✅ Milestone 5B Stage 3D (implemented, committed `54c0532`, CI-validated; cluster-verified via Stage 3E) |
+| Automatic reconstruction orchestration (end-to-end replacement-pod recovery to READY; `ReconstructionWorker` drives `AuthorizeJoin` → `CatchUpOrchestrator` → `PromoteAfterCatchUp`) | ✅ Milestone 5B Stage 3D (implemented, committed `54c0532`, CI-validated; cluster-verified via Stage 3E) |
+| End-to-end Kubernetes reconstruction verification (cluster establishment, ordinary replica reconstruction, genesis seed reconstruction in a dedicated `gossipgrid-3e` namespace) | ✅ Milestone 5B Stage 3E (complete, 2026-12-03; see [Stage 3E execution results](docs/stage-3e-results.md)) |
 | Fail-closed behavior when authoritative metadata is unavailable (authority `invalid`, 503, no data-loss incident) | ✅ Milestone 5A (implemented; 5B Stage 0 adds the production Kubernetes metadata provider) |
 | Operator recovery/reset authorization (no automatic destructive reset by default) | 🔜 Milestone 5C |
 | Catastrophic data-loss handling and epoch transitions with stale-data fencing | 🔜 Milestone 5C |
@@ -475,7 +478,7 @@ all existing behavior is preserved.
   (`GOSSIPGRID_LIFECYCLE_ENABLED=true` and `GOSSIPGRID_LIFECYCLE_METADATA_KUBERNETES=true`); the default
   configuration does not activate it, in which case the controller uses a no-op source that always reports
   metadata unavailable. When lifecycle enforcement is enabled without an authoritative metadata source,
-  admission fails closed. The provider is not yet cluster-verified.
+  admission fails closed. The provider is **cluster-verified via Stage 3E** (2026-12-03).
 - No **automatic** cluster genesis (a fresh replica with no binding cannot automatically initialize an empty epoch;
   operator-controlled one-time genesis authorization and finalization are implemented in 5B Stages 1A and 1B;
   automatic reconstruction orchestration for replacement replicas is implemented in 5B Stages 3C–3D).
@@ -805,7 +808,7 @@ execution, including the timeout policy.
 | 0–5A | Single replica, local storage, peer discovery, peer mTLS, message exchange, gossip, anti-entropy, lifecycle state machine | ✅ Implemented and locally tested |
 | 6 | Browser UI, single-administrator password authentication, credential reload | ✅ Implemented and locally tested |
 | 7A | Kubernetes staging: 5-replica StatefulSet, shared Cilium Gateway, cert-manager, VSO, Argo CD | ✅ Deployed and smoke-tested; full acceptance tests pending |
-| 5B | Kubernetes metadata authority (ConfigMap), bootstrap replication admission, initial snapshot transfer, operator-controlled one-time genesis, snapshot-source eligibility | 🔜 Partial: Stages 0 (read-only provider), 1A (genesis grant), 1B (genesis finalization), 2 (bootstrap admission), 3A (authorized joining, durable binding provenance, authenticated source eligibility — committed `e4d09f6`), 3B (deterministic bootstrap-source discovery and selection — committed `ab0ba37`), 3C.1 (bounded, caller-driven bootstrap sweep — committed `3b40409`, CI-validated), 3C.2 (bounded retry coordination, exponential backoff, and authenticated source failover via `ReconstructionCoordinator` — committed `203a933`, CI-validated), and 3C.3 (initial catch-up and completion evidence with private coordinator ownership and execution-context enforcement via `CatchUpOrchestrator` — implemented, locally tested; not yet cluster-verified), 3D (controlled synchronization-completion READY promotion and the production `ReconstructionWorker` orchestration — implemented, locally tested; not yet cluster-verified) implemented; Stage 3E (end-to-end Kubernetes reconstruction verification) planned, not implemented |
+| 5B | Kubernetes metadata authority (ConfigMap), bootstrap replication admission, initial snapshot transfer, operator-controlled one-time genesis, snapshot-source eligibility | 🔜 Partial: Stages 0 (read-only provider), 1A (genesis grant), 1B (genesis finalization), 2 (bootstrap admission), 3A (authorized joining, durable binding provenance, authenticated source eligibility — committed `e4d09f6`), 3B (deterministic bootstrap-source discovery and selection — committed `ab0ba37`), 3C.1 (bounded, caller-driven bootstrap sweep — committed `3b40409`, CI-validated), 3C.2 (bounded retry coordination, exponential backoff, and authenticated source failover via `ReconstructionCoordinator` — committed `203a933`, CI-validated), 3C.3 (initial catch-up and completion evidence via `CatchUpOrchestrator` — committed `1be7250`, CI-validated), 3D (controlled synchronization-completion READY promotion and the production `ReconstructionWorker` orchestration — committed `54c0532`, CI-validated; cluster-verified via Stage 3E), 3E (end-to-end Kubernetes reconstruction verification — **complete**, 2026-12-03; see [Stage 3E execution results](docs/stage-3e-results.md)) |
 | 6B | Cluster visualization: composed status aggregation, telemetry event buffers, propagation/reconciliation visualization, lifecycle/resilience visualization | 🔜 Designed (4 feature stages); no implementation started |
 | 5C | Operator recovery/reset authorization, catastrophic data-loss handling, epoch transitions, incident audit | 🔜 Designed but not implemented |
 | 7B | Lifecycle-aware staging: enable lifecycle enforcement, in-cluster recovery and partition tests | 🔜 Designed but not implemented |
@@ -815,10 +818,12 @@ execution, including the timeout policy.
 Milestone 7A has been deployed and initially smoke-tested in the staging cluster. The remaining acceptance tests
 in [deploy/STAGING-RUNBOOK.md](deploy/STAGING-RUNBOOK.md) (cross-replica convergence, recovery after pod
 replacement, live password rotation, fault tolerance) are pending. Milestone 5B is **partially implemented**
-(Stages 0, 1A, 1B, 2, 3A, 3B, 3C.1, 3C.2, 3C.3, and 3D implemented and locally tested; not yet
-cluster-verified; Stage 3E — end-to-end Kubernetes reconstruction verification — planned) and 5C is
-designed but not implemented; both are required before lifecycle enforcement can be enabled
-(Milestone 7B). See [docs/development-plan.md](docs/development-plan.md) for the full milestone breakdown,
+(Stages 0, 1A, 1B, 2, 3A, 3B, 3C.1, 3C.2, 3C.3, and 3D implemented, committed, and CI-validated;
+Stage 3E — end-to-end Kubernetes reconstruction verification — **complete** (2026-12-03); the
+exercised reconstruction workflow is cluster-verified in a dedicated `gossipgrid-3e` namespace).
+Milestone 5C is designed but not implemented; it is required before lifecycle enforcement can be
+fully enabled in the existing 7A staging deployment (Milestone 7B). See
+[docs/development-plan.md](docs/development-plan.md) for the full milestone breakdown,
 acceptance criteria, and dependencies.
 
 ## Scope

@@ -2,13 +2,17 @@
 
 This runbook documents the **controlled, operator-authorized** end-to-end Kubernetes verification
 of the lifecycle-enabled reconstruction workflow (Experiment B from
-[ephemeral-state-and-recovery.md](concepts/ephemeral-state-and-recovery.md#experiment-b--lifecycle-enabled-reconstruction-implemented-locally-tested-not-yet-cluster-verified)).
+[ephemeral-state-and-recovery.md](concepts/ephemeral-state-and-recovery.md#experiment-b--lifecycle-enabled-reconstruction-implemented-cluster-verified-via-stage-3e)).
 It is a guide for the operator; it does **not** automatically deploy, execute, or verify anything.
 
-**Status:** Stage 3E is **planned and not yet executed**. The reconstruction implementation
-(Stages 2 through 3D) is implemented, locally tested, committed (`54c0532`), and CI-validated.
-The Kubernetes execution described here has **not been performed**. No experiment below has
-passed until it is actually executed and the evidence is independently accepted.
+**Status:** Stage 3E is **complete** (2026-12-03, CST). All three experiments — cluster
+establishment, ordinary replica reconstruction, and genesis seed reconstruction — were executed
+and passed in a dedicated `gossipgrid-3e` namespace. The verified application commit is
+`b2bd55f1742dd88ac40ef16c3b25f4cdf1be96c6` and the verified immutable image digest is
+`sha256:d2d0defb208302bfaad788cb1d41a8b3f44fd5f70944de7327ea186a13ba78a3`. The retained
+operational evidence was independently reviewed and accepted by the architect. See the
+[execution results](stage-3e-results.md) for the authoritative record of the execution,
+measurements, and independent evidence review.
 
 **The single most important rule:** do not claim any experiment has passed before it has
 actually been executed. A healthy final Pod does not prove its intermediate reconstruction
@@ -1687,11 +1691,14 @@ This runbook is linked from:
 
 - [Kubernetes and delivery design](kubernetes-deployment.md) — the "Milestone 7B" section
   references this runbook as the Stage 3E verification procedure.
-- [Ephemeral state and recovery — Experiment B](concepts/ephemeral-state-and-recovery.md#experiment-b--lifecycle-enabled-reconstruction-implemented-locally-tested-not-yet-cluster-verified)
+- [Ephemeral state and recovery — Experiment B](concepts/ephemeral-state-and-recovery.md#experiment-b--lifecycle-enabled-reconstruction-implemented-cluster-verified-via-stage-3e)
   — the Experiment B section references this runbook as the Kubernetes execution
   procedure for the lifecycle-enabled reconstruction workflow.
 - [Recovery](recovery.md) — the Stage 3E status is updated here.
 - [Development plan](development-plan.md) — the Milestone 5B row references Stage 3E.
+- [Stage 3E execution results](stage-3e-results.md) — the authoritative execution results
+  page: environment, methodology, results for all three experiments, data integrity,
+  measured recovery timelines, independent evidence review, and limitations.
 
 ## 8. Completion criteria
 
@@ -1699,14 +1706,17 @@ Stage 3E is **complete** when:
 
 1. All three experiments (initial establishment, non-seed replacement, seed replacement)
    have been **executed** and **passed** (all verification checklist items satisfied,
-   no abort conditions triggered).
-2. The evidence (section 5) has been **collected** in the evidence directory.
+   no abort conditions triggered). ✅
+2. The evidence (section 5) has been **collected** in the evidence directory. ✅
 3. The evidence has been **independently accepted** (reviewed by a party other than the
-   operator who executed the experiments).
+   operator who executed the experiments). ✅
 4. This document is updated to reflect the actual execution results (timestamps, Pod
-   UIDs, observed log entries, measured convergence times).
+   UIDs, observed log entries, measured convergence times). ✅
 
-Until all four conditions are met, Stage 3E remains **planned and not yet executed**.
+**All four conditions were met on 2026-12-03 (CST).** The execution results, measurements,
+and independent evidence review are recorded in the
+[Stage 3E execution results](stage-3e-results.md). This runbook is preserved as a
+reusable procedure for future verification runs.
 
 ## 9. Validation notes (preparation, not execution)
 
@@ -1746,5 +1756,6 @@ cannot be confirmed without it — reported as unverified, per the spec):
   egress allowance, if applied).
 
 **None of these are assumed to exist.** The operator must verify each before deployment.
-This runbook is **preparation only** — Stage 3E is not executed, and no live Kubernetes
-mutations, Docker builds, or image publications are performed by this assignment.
+This runbook is a **reusable procedure** for the Stage 3E verification. The Stage 3E
+execution was performed on 2026-12-03 (CST); the actual execution results are recorded
+in the [Stage 3E execution results](stage-3e-results.md).

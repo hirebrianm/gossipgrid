@@ -6,40 +6,41 @@ here. This document is the authoritative statement for the metadata authority, t
 genesis contract, the Kubernetes RBAC, the bootstrap replication admission, the
 transient-versus-catastrophic failure model, the `EverAcceptedMessages` durable marker, the
 7A→7B migration, and how lifecycle promotion composes with the existing initial-sync
-readiness barrier. Milestone 5B is **partially implemented**: Stage 0 (read-only Kubernetes
+readiness barrier. Milestone 5B is **partially complete**: Stage 0 (read-only Kubernetes
 ConfigMap `MetadataSource` provider) is implemented in `internal/lifecycle/k8smetadata`
 (see [Stage 0 — read-only ConfigMap metadata provider](#stage-0--read-only-configmap-metadata-provider));
 Stages 1A (Kubernetes genesis grant) and 1B (operator-authorized genesis finalization) are implemented;
 Stage 2 (bootstrap replication admission, `FetchBootstrapBaseline` transport-and-commit mechanism)
-is implemented, committed (`209cec1`), and locally tested (not yet cluster-verified)
+is implemented, committed (`209cec1`), CI-validated, and **cluster-verified via Stage 3E**
 (see [Bootstrap replication admission](#3-bootstrap-replication-admission)).
 Stage 3A (durable binding provenance, `AuthorizeJoin` with final authorization guard,
 trusted source-observation boundary, context-aware binding, and seed-restart privilege
-isolation) is implemented and locally tested
+isolation) is implemented, committed, CI-validated, and **cluster-verified via Stage 3E**
 (see [Stage 3A — authorized joining and durable binding foundation](#stage-3a--authorized-joining-and-durable-binding-foundation));
 Stage 3B (deterministic bootstrap-source discovery and selection: the `BootstrapSourceSelector`
 that selects an eligible, authenticated bootstrap-source candidate from the current discovery
 membership, reusing the existing discovery manager and the production
 `peertls.BootstrapSourceObserver`, with bounded execution and typed selection outcomes) is
-implemented and locally tested
+implemented, committed, CI-validated, and **cluster-verified via Stage 3E**
 (see [Stage 3B — deterministic bootstrap-source discovery and selection](#stage-3b--deterministic-bootstrap-source-discovery-and-selection));
 Stage 3C.1 (bounded, caller-driven bootstrap sweep and progress accounting: the `BootstrapSweep`
 that composes multiple Stage 2 `FetchBootstrapBaseline` page transfers into a bounded, resumable
 inventory sweep pinned to a fixed source and authoritative target, with 9 typed outcomes,
 in-memory cursor progression, and concurrent-execution busy-rejection), and Stage 3C.2 (bounded retry
 coordination, exponential backoff, and authenticated source failover via `ReconstructionCoordinator`)
-are implemented, committed, and CI-validated; Stage 3C.3 (the caller-driven initial catch-up and
-completion evidence via `CatchUpOrchestrator`) is implemented, committed, and CI-validated
-(`1be7250`); Stage 3D (synchronization-completion `READY` promotion: the session-bound
-`PromotionCapability` one-shot capability minted by the real `CatchUpOrchestrator` at its guarded
-evidence-publication boundary and the `PromoteAfterCatchUp` atomic promotion boundary) — the
-controlled promotion is implemented and locally tested (not yet cluster-verified); the production
-orchestration worker (`ReconstructionWorker`: a single context-owned goroutine driving authorized
-join and reconstruction through the actual `AuthorizeJoin`, `CatchUpOrchestrator`, and
-`PromoteAfterCatchUp` paths with a cancellable timer, bounded backoff, a retained orchestrator,
-and fail-closed behavior on terminal conditions) is implemented and locally tested (not yet
-cluster-verified); Stage 3E (end-to-end Kubernetes reconstruction verification) is designed but
-not implemented.
+are implemented, committed, CI-validated, and **cluster-verified via Stage 3E**; Stage 3C.3 (the
+caller-driven initial catch-up and completion evidence via `CatchUpOrchestrator`) is implemented,
+committed, CI-validated, and **cluster-verified via Stage 3E** (`1be7250`); Stage 3D
+(synchronization-completion `READY` promotion: the session-bound `PromotionCapability` one-shot
+capability minted by the real `CatchUpOrchestrator` at its guarded evidence-publication boundary and
+the `PromoteAfterCatchUp` atomic promotion boundary) — the controlled promotion is implemented,
+committed, CI-validated, and **cluster-verified via Stage 3E**; the production orchestration worker
+(`ReconstructionWorker`: a single context-owned goroutine driving authorized join and reconstruction
+through the actual `AuthorizeJoin`, `CatchUpOrchestrator`, and `PromoteAfterCatchUp` paths with a
+cancellable timer, bounded backoff, a retained orchestrator, and fail-closed behavior on terminal
+conditions) is implemented, committed, CI-validated, and **cluster-verified via Stage 3E**;
+Stage 3E (end-to-end Kubernetes reconstruction verification) is **complete** (2026-12-03; see the
+[execution results](stage-3e-results.md)).
 
 This document supersedes the `Milestone 5B` and `Milestone 5C` sections of
 [architecture.md](architecture.md) where the two disagree. For a learning-oriented walkthrough of
@@ -1074,7 +1075,7 @@ qa`.
 
 ## Stage 3A — authorized joining and durable binding foundation
 
-**Status:** Implemented, committed `e4d09f6`, and locally tested (not yet cluster-verified).
+**Status:** Implemented, committed `e4d09f6`, CI-validated; **cluster-verified via Stage 3E** (2026-12-03).
 
 ### What Stage 3A implements
 
@@ -1335,7 +1336,7 @@ All tests are deterministic and run under `go test` and `go test -race` as part 
 
 ## Stage 3B — deterministic bootstrap-source discovery and selection
 
-**Status:** Implemented, committed `ab0ba37`, and locally tested (not yet cluster-verified).
+**Status:** Implemented, committed `ab0ba37`, CI-validated; **cluster-verified via Stage 3E** (2026-12-03).
 
 ### What Stage 3B implements
 

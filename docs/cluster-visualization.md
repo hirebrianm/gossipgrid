@@ -127,7 +127,7 @@ A new page tab ("Cluster View") in the existing browser UI, alongside the existi
 "Diagnostics" tabs. The cluster view renders:
 
 - A **header** showing the cluster ID, epoch ID, generation, and aggregation timestamp.
-- A **grid** of replica cards (one per expected peer), each showing: node ID, lifecycle state
+- A **grid** of replica cards (one per observed or known expected identity), each showing: node ID, lifecycle state
   (color-coded: green = READY, yellow = SYNCING/DEGRADED, red = RECOVERY_REQUIRED, grey =
   unreachable), message count, and readiness.
 - A **convergence indicator**: a simple "All replicas report the same message count" badge (green
@@ -197,13 +197,28 @@ visual design document is the reference; no redesign or new palette is introduce
   discovery and reachability per peer; readiness and lifecycle state per replica; epoch
   consistency indicator (all reachable replicas in the same cluster/epoch); diagnostic
   uncertainty indicators (unreachable peers, stale discovery, missing metadata).
-- **Acceptance criteria:** A browser operator sees all five replicas (or the configured count)
-  in a single view with correct lifecycle states; an unreachable peer is shown as grey with an
-  error reason (not omitted); epoch mismatch across replicas is visible; the view refreshes via
-  bounded polling (≤ 15 s) without blocking the web handler; no peer data is fabricated — a
-  field is shown as "unknown" when the peer did not report it. The existing aggregation, data
-  model, tests, template, and wiring design (documented above) are implementation tasks within
-  this stage.
+- **Dynamic cluster topology requirement:** The visualization must render a **dynamic cluster
+  topology based on actual observed membership**, not a fixed five-node layout. Five nodes are a
+  verification configuration, not a fixed visualization constraint. The topology must support
+  variable node counts (any configured replica count), adaptive positioning that adjusts to the
+  number of nodes present, live membership changes (a replacement pod appearing in discovery
+  after discovery reports it; an unreachable node remains visible with its last known identity
+  and an unreachable or stale indication; remove nodes only when membership evidence supports
+  removal), stable visual identities
+  where practical (a node's position and color are preserved across refreshes when its identity
+  is unchanged), and clear distinction between **expected** (configured but not yet observed),
+  **discovered** (observed in the discovery snapshot), **reachable** (responded to the peer
+  status request), and **READY** (lifecycle state is READY) replicas.
+- **Acceptance criteria:** A browser operator sees the observed replicas and known expected identities (not a fixed
+  count of five) in a single view with correct lifecycle states; an unreachable peer is shown
+  as grey with an error reason (not omitted); epoch mismatch across replicas is visible; the
+  view refreshes via bounded polling (≤ 15 s) without blocking the web handler; no peer data
+  is fabricated — a field is shown as "unknown" when the peer did not report it. The topology
+  adapts to a different node count (e.g. 3, 7, or 10 replicas) without layout breakage; a
+  replacement pod appears in the topology on refresh after discovery reports it; stable visual
+  identities are preserved across refreshes for unchanged nodes. The existing aggregation,
+  data model, tests, template, and wiring design (documented above) are implementation tasks
+  within this stage.
 
 #### Stage 2 — Native telemetry foundation
 

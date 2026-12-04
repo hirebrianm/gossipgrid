@@ -96,8 +96,8 @@ Implemented, committed, and locally tested (Milestones 5A, 5B Stages 0–2). The
 lives in `internal/lifecycle`. The authoritative specifications are:
 
 - [Milestone 5A — what is enforced vs. deferred to 5B](../gossip-and-bootstrap.md#milestone-5a--what-is-enforced-vs-deferred-to-5b)
-- [Durable local binding](../gossip-and-bootstrap.md#durable-local-binding)
-- [Metadata authority](../gossip-and-bootstrap.md#metadata-authority)
+- [Durable local binding](../lifecycle-metadata-and-genesis.md#stage-3a--authorized-joining-and-durable-binding-foundation)
+- [Metadata authority](../lifecycle-metadata-and-genesis.md#stage-0--read-only-configmap-metadata-provider)
 - [Milestone 5B, Stage 2 — Bootstrap replication admission](../gossip-and-bootstrap.md#milestone-5b-stage-2--bootstrap-replication-admission-implemented-2026-11-24-committed-209cec1)
 - [One-time genesis authorization](../lifecycle-metadata-and-genesis.md#1-one-time-genesis-authorization)
 
@@ -230,7 +230,7 @@ guarded evidence-publication boundary, claims the session through a concrete
 the `SYNCING → READY` transition. Stages 3C.3 and 3D do not imply
 unrestricted self-promotion (Stage 3C.2 retry coordination is implemented but caller-driven and
 does not promote; the automatic production orchestration worker within Stage 3D is implemented
-and locally tested, not yet cluster-verified). The
+and **cluster-verified via Stage 3E** (2026-12-03)). The
 request-purpose header is untrusted — it only selects which admission check the serving replica
 applies; it never grants a privilege. mTLS and epoch validation apply regardless of the header.
 

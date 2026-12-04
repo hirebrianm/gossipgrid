@@ -93,7 +93,8 @@ the replacement-pod initialization and stale-epoch rejection flow is in
 [lifecycle-recovery-sequence](diagrams/generated/lifecycle-recovery-sequence.svg). The
 **Stage 3E Kubernetes verification runbook** (the controlled, operator-authorized end-to-end verification of
 the lifecycle-enabled reconstruction workflow in an isolated namespace) is in
-[stage-3e-verification.md](stage-3e-verification.md) (planned; not yet executed).
+[stage-3e-verification.md](stage-3e-verification.md) (**complete**, 2026-12-03; see the
+[execution results](stage-3e-results.md)).
 
 ## Failure-safe probes
 

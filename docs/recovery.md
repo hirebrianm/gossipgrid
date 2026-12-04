@@ -13,7 +13,7 @@ authenticated source eligibility — committed `e4d09f6`), 3B (deterministic boo
 selection — committed `ab0ba37`), 3C.1 (bounded, caller-driven bootstrap sweep — committed `3b40409`),
 3C.2 (bounded retry coordination, backoff, and authenticated source failover via `ReconstructionCoordinator`
 — committed `203a933`), and 3C.3 (initial catch-up and completion evidence via `CatchUpOrchestrator`
-— committed `1be7250`) are implemented, committed, and CI-validated (not yet cluster-verified). Stage 3D
+— committed `1be7250`) are implemented, committed, and CI-validated. Stage 3D
 (synchronization-completion `READY` promotion: session-bound `PromotionCapability` claimed through a
 concrete `ControllerIdentity` binding and established via the restricted
 `PromotionSessionHandle.Complete` at the orchestrator's guarded evidence-publication boundary +
@@ -24,15 +24,15 @@ bootstrap authority and rejects invalid registration without retiring the existi
 caller context and the controller context are re-checked inside the session mutex immediately
 before the `SYNCING → READY` transition; no test-only minting functions)
 — the controlled promotion and the production orchestration worker
-(`ReconstructionWorker`) are implemented, committed (`54c0532`), and CI-validated (not yet
-cluster-verified).
-Stage 3E (end-to-end Kubernetes reconstruction verification) is **designed and prepared** (the
-[verification runbook](stage-3e-verification.md) is complete) but **not yet executed**.
+(`ReconstructionWorker`) are implemented, committed (`54c0532`), and CI-validated.
+Stage 3E (end-to-end Kubernetes reconstruction verification) is **complete** (2026-12-03; all
+three experiments passed; retained evidence independently accepted by the architect; see the
+[verification runbook](stage-3e-verification.md) and the [execution results](stage-3e-results.md)).
 
 Milestone 5C (operator recovery/reset authorization, catastrophic data-loss handling) is **designed but not
-implemented**. The reconstruction workflow through Stage 3D is implemented, committed (`54c0532`), and
-CI-validated (not yet cluster-verified); Stage 3E (end-to-end Kubernetes verification) and Milestone 5C
-(operator recovery) remain planned.
+implemented**. The reconstruction workflow through Stage 3D is implemented, committed (`54c0532`),
+CI-validated, and **cluster-verified via Stage 3E**; Milestone 5C (operator recovery) remains
+planned.
 
 ## Why this matters
 
@@ -47,15 +47,16 @@ durable binding provenance (5B Stage 3A), deterministic bootstrap-source discove
 bounded, caller-driven bootstrap sweep and progress accounting (5B Stage 3C.1), and bounded retry
 coordination, exponential backoff, and authenticated source failover (5B Stage 3C.2) are implemented and locally
 tested; initial catch-up and completion evidence (5B Stage 3C.3) are implemented, locally tested, and
-CI-validated (committed `1be7250`; not yet cluster-verified); controlled `READY` promotion (5B Stage 3D: session-bound
+CI-validated (committed `1be7250`); controlled `READY` promotion (5B Stage 3D: session-bound
 `PromotionCapability` claimed through a concrete `ControllerIdentity` binding and established via the
 restricted `PromotionSessionHandle.Complete` at the orchestrator's guarded evidence-publication
 boundary; `Register` validates against the controller's actual current bootstrap authority; the
 production composition function `NewControllerWithPromotionSession` returns the controller and a
 restricted `ReconstructionSessionRegistrar`; no test-only minting functions) is implemented,
-committed (`54c0532`), and CI-validated (not yet cluster-verified); end-to-end Kubernetes
-reconstruction verification (5B Stage 3E; the [verification runbook](stage-3e-verification.md) is
-prepared but not yet executed) and operator recovery/reset (5C) are designed but not yet implemented.
+committed (`54c0532`), and CI-validated; end-to-end Kubernetes reconstruction verification
+(5B Stage 3E; **complete**, 2026-12-03; see the
+[verification runbook](stage-3e-verification.md) and [execution results](stage-3e-results.md))
+and operator recovery/reset (5C) are designed; 5C is not yet implemented.
 Metadata observation alone does not create a binding: with no durable binding, fresh initialized
 metadata only moves the replica to `DISCOVERING` (no binding is created), and a metadata read
 failure invalidates authority and fails closed without necessarily changing the lifecycle state.
@@ -93,7 +94,8 @@ stateDiagram-v2
   RECOVERY_REQUIRED --> DISCOVERING: Matching authority restored
   note right of READY
       Legal transitions only; not all exercised in production code (3D
-      promotion implemented, locally tested; not cluster-verified).
+      promotion implemented, committed, CI-validated; exercised workflow
+      cluster-verified via Stage 3E).
       READY and DEGRADED are readiness-eligible.
       M5C operator recovery (planned) re-enters DISCOVERING.
   end note
@@ -124,13 +126,16 @@ behind each transition are:
   lockout merely because cluster/epoch IDs match, and a new epoch alone cannot
   clear a conflicting durable binding.
 + **`SYNCING → READY`** (synchronization complete) is Stage 3D — the
-  controlled promotion is implemented and locally tested (not yet
-  cluster-verified); the production orchestration worker
-  (`ReconstructionWorker`) is implemented and locally tested (not yet
-  cluster-verified). Ordinary retry and failover remain within `SYNCING`; the
-  `SYNCING → DISCOVERING` state transition is not part of the current 5A state
-  machine (it is shown as a dashed, labeled `planned` edge in the recovery
-  diagram and is not exercised in production code). Restoring matching
+  controlled promotion is implemented, committed (`54c0532`), and CI-validated;
+  the production orchestration worker
+  (`ReconstructionWorker`) is implemented, committed (`54c0532`), and
+  CI-validated. The exercised reconstruction workflow (authorized join, baseline
+  reconstruction, initial catch-up, controlled READY promotion) is
+  **cluster-verified via Stage 3E** (2026-12-03). Ordinary retry and failover
+  remain within `SYNCING`; the `SYNCING → DISCOVERING` state transition is not
+  part of the current 5A state machine (it is shown as a dashed, labeled
+  `planned` edge in the recovery diagram and is not exercised in production
+  code). Restoring matching
   authority does **not** revive an invalidated reconstruction session.
   Stage 3C.3
   provides the initial catch-up and completion evidence. Stage 3C.2
@@ -268,7 +273,7 @@ reconstruction workflow: the three parts are independent examples.
   `DISCOVERING`; an unchanged, revoked genesis-authorization observation does not. Authorized joining is
   **Stage 3A (implemented)**, **Stage 3C.1 (implemented)**, and **Stage 3C.2 (implemented)**; the full
   reconstruction orchestration (catch-up, `READY` promotion) is **Stage 3D** (implemented, committed
-  `54c0532`, and CI-validated; not yet cluster-verified); Stage 3C.3 provides the initial catch-up
+  `54c0532`, CI-validated; **cluster-verified via Stage 3E**); Stage 3C.3 provides the initial catch-up
   and completion evidence.
 + **Independent Stage 2 example (implemented, explicit prerequisites).** This assumes a caller-supplied
   eligible source and all required authorization prerequisites: the requester is already durably bound and
@@ -383,7 +388,7 @@ testbed intentionally provides.
   (`GOSSIPGRID_LIFECYCLE_ENABLED=true` and `GOSSIPGRID_LIFECYCLE_METADATA_KUBERNETES=true`); the default
   configuration does not activate it, in which case the controller uses a no-op source that always reports
   metadata unavailable. When lifecycle enforcement is enabled without an authoritative metadata source,
-  admission fails closed. The provider is not yet cluster-verified.
+  admission fails closed. The provider is **cluster-verified via Stage 3E** (2026-12-03).
 + No automatic genesis: a fresh replica with no binding cannot automatically initialize an empty epoch.
   *(5B Stages 1A and 1B already implement operator-controlled genesis authorization and finalization.
   Stage 3C.2 (implemented) adds bounded retry coordination and authenticated source failover; Stage 3C.3
@@ -402,15 +407,15 @@ testbed intentionally provides.
   (Stage 3A), deterministic bootstrap-source discovery and selection (Stage 3B), and the bounded, caller-driven
   bootstrap sweep and progress accounting (Stage 3C.1), and bounded retry coordination with source failover
   (Stage 3C.2), and the caller-driven initial catch-up and completion evidence (Stage 3C.3, implemented,
-  locally tested, not yet cluster-verified) are also implemented. *(Stage 3D adds the
+  committed, CI-validated; **cluster-verified via Stage 3E** (2026-12-03)) are also implemented. *(Stage 3D adds the
   synchronization-completion `READY` promotion (session-bound `PromotionCapability` claimed through a
   concrete `ControllerIdentity` binding and established via the restricted
   `PromotionSessionHandle.Complete`; `Register` validates against the controller's actual current
   bootstrap authority; the production composition function
   `NewControllerWithPromotionSession` returns the controller and a restricted
   `ReconstructionSessionRegistrar`; no test-only minting functions); the production orchestration
-  worker that schedules the catch-up is Stage 3D (implemented, committed `54c0532`, and CI-validated;
-  not yet cluster-verified).)*
+  worker that schedules the catch-up is Stage 3D (implemented, committed `54c0532`, CI-validated;
+  **cluster-verified via Stage 3E** (2026-12-03)).)*
 + 5A alone does **not** make GossipGrid safe for catastrophic cluster recovery. It provides the fencing and
   admission framework; the full recovery protocol requires the 5B metadata provider (wired into the running
   application), retry coordination and catch-up orchestration, and the 5C operator recovery procedures.

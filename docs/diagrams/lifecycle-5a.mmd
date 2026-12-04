@@ -18,7 +18,8 @@ stateDiagram-v2
   RECOVERY_REQUIRED --> DISCOVERING: Matching authority restored
   note right of READY
       Legal transitions only; not all exercised in production code (3D
-      promotion implemented, locally tested; not cluster-verified).
+      promotion implemented, committed, CI-validated; exercised workflow
+      cluster-verified via Stage 3E).
       READY and DEGRADED are readiness-eligible.
       M5C operator recovery (planned) re-enters DISCOVERING.
   end note
