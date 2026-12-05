@@ -579,6 +579,152 @@ func run() (retErr error) {
 		)
 	}
 
+	// Milestone 6B Stage 1 (corrected): construct the shared peer client
+	// BEFORE the web handler is built, and fully initialize it here —
+	// credentials are already loaded (peerMgr.Start above), and the general
+	// epoch provider, bootstrap epoch provider, and request timeout are
+	// configured before the client is handed to any consumer. The cluster
+	// view aggregator receives this fully initialized dependency; there is
+	// no mutable capture and no post-listener assignment. The same client
+	// instance is shared by the cluster view, gossip, and anti-entropy
+	// (no duplicate peer client or transport).
+	var peerClient *peertls.Client
+	if peerMgr != nil {
+		peerClient = peertls.NewClient(peerMgr)
+		// Milestone 5A: source the outbound epoch context from the lifecycle
+		// controller's CURRENT authorization decision, not a one-time startup
+		// copy. The provider returns the authorized cluster/epoch when the
+		// snapshot is authorized (ready state + fresh, valid, matching
+		// observation + matching durable binding, no lockout, not stopped),
+		// and an error otherwise (a lockout or no fresh observation blocks
+		// outbound requests). A metadata change between two requests is
+		// reflected in the next request (or the request is blocked), rather
+		// than using a stale startup copy.
+		if lifeCtrl != nil {
+			peerClient.SetEpochProvider(newControllerEpochProvider(lifeCtrl))
+			// Milestone 5B, Stage 2, Issue 3: set the DEDICATED bootstrap
+			// authorization provider on the peer client. This enforces the
+			// full bootstrapAuthorized predicate (SYNCING-only, epoch-bound,
+			// narrowly scoped) at the transport boundary, not just the
+			// general authorized predicate (READY/DEGRADED). A replica that
+			// leaves SYNCING cannot issue subsequent bootstrap requests.
+			peerClient.SetBootstrapEpochProvider(&controllerBootstrapProvider{ctrl: lifeCtrl})
+		}
+		// Milestone 5B Stage 2: give each bootstrap HTTP operation (initial
+		// fetch, partial-404 retry) its own per-request timeout budget,
+		// subject to cancellation and the caller's overall parent deadline.
+		// The value matches the anti-entropy engine's RequestTimeout.
+		if cfg.AntiEntropyRequestTimeout > 0 {
+			peerClient.SetRequestTimeout(cfg.AntiEntropyRequestTimeout)
+		}
+	}
+
+	// Milestone 6B Stage 1: wire the cluster view aggregator into the web
+	// handler. The aggregator is registered for ALL supported
+	// configurations (standalone, lifecycle-enabled, and lifecycle-disabled)
+	// so local diagnostics remain available everywhere. When peer TLS is
+	// disabled, remote observations cannot be performed and are represented
+	// explicitly as locally blocked — never as confirmed network failures,
+	// and never over an insecure-HTTP fallback.
+	webCfg.ClusterViewAggregator = web.NewClusterViewAggregator(
+		func() web.ClusterViewLocal {
+			d := web.ClusterViewLocal{
+				NodeID:  cfg.NodeID,
+				Version: Version,
+			}
+			if peerMgr != nil {
+				d.CertFingerprint = peerMgr.Diagnostics().CertFingerprint
+			}
+			// ONE coherent local authorization snapshot: every lifecycle
+			// diagnostic field AND the effective readiness decision are
+			// derived from a single point-in-time AuthorizationSnapshot, so
+			// the state, metadata, and authorization decision reported here
+			// cannot interleave inconsistently.
+			var lifeSnap *lifecycle.AuthorizationSnapshot
+			if lifeCtrl != nil {
+				s := lifeCtrl.Authorization()
+				lifeSnap = &s
+				d.LifecycleEnabled = true
+				d.LifecycleState = s.State.String()
+				d.LifecycleReason = s.Reason
+				d.LifecycleAuthorized = s.Authorized()
+				if s.Metadata != nil {
+					d.ClusterID = s.Metadata.ClusterID
+					d.EpochID = s.Metadata.EpochID
+					d.Generation = s.Metadata.Generation
+				}
+				if s.State.IsBootstrapSourceEligible() && s.Authorized() {
+					t := true
+					d.BootstrapSourceEligible = &t
+				}
+			}
+			// Effective local readiness mirrors the established
+			// diagnostics/readyz decision: lifecycle authorization
+			// (vacuously true when lifecycle enforcement is disabled) AND
+			// the initial-sync barrier (vacuously complete when the
+			// barrier is disabled). The barrier state is reported
+			// independently when it is enabled.
+			lifecycleAuthorized := true
+			if lifeSnap != nil && lifeCtrl.Admission().Enabled() {
+				lifecycleAuthorized = lifeSnap.Authorized()
+			}
+			barrierComplete := true
+			if initialSyncTracker != nil && initialSyncTracker.Enabled() {
+				d.InitialSyncKnown = true
+				ist := initialSyncTracker.Status()
+				d.InitialSyncComplete = ist.Complete
+				d.InitialSyncExpected = ist.Expected
+				barrierComplete = ist.Complete
+			}
+			d.Ready = lifecycleAuthorized && barrierComplete
+			d.ReadinessKnown = true
+			return d
+		},
+		func() web.ClusterViewDiscovery {
+			ds := discMgr.Snapshot()
+			peers := make([]web.ClusterViewPeer, 0, len(ds.Peers))
+			for _, p := range ds.Peers {
+				id := p.PodIdentity
+				if id == "" {
+					id = p.Hostname
+				}
+				peers = append(peers, web.ClusterViewPeer{
+					Identity:    id,
+					DialAddr:    p.Address,
+					PodIdentity: p.PodIdentity,
+				})
+			}
+			expected := make([]string, len(ds.ExpectedIdentities))
+			for i, id := range ds.ExpectedIdentities {
+				expected[i] = id.Hostname
+			}
+			var localNodeID string
+			if ds.LocalNode != nil {
+				localNodeID = ds.LocalNode.PodIdentity
+			}
+			n, _ := strconv.Atoi(cfg.ExpectedReplicas)
+			return web.ClusterViewDiscovery{
+				Mode:               string(ds.Mode),
+				Stale:              ds.Stale,
+				LastUpdated:        ds.LastUpdated,
+				ExpectedReplicas:   n,
+				ExpectedIdentities: expected,
+				DiscoveredPeers:    peers,
+				LocalNodeID:        localNodeID,
+			}
+		},
+		func(ctx context.Context, dialAddr, expectedIdentity string) (*peertls.PeerStatusInfo, error) {
+			// peerClient is fully initialized before this aggregator is
+			// exposed to requests, and the aggregator only invokes this
+			// closure when remote observation is enabled — which implies
+			// peerMgr != nil, hence peerClient != nil.
+			return peerClient.GetStatus(ctx, dialAddr, expectedIdentity)
+		},
+		cfg.PeerIdentitySuffix,
+		peerMgr != nil,
+		nil,
+	)
+
 	publicHandler := web.NewHandler(webCfg)
 	srv := server.NewServer(cfg.HTTPAddr, publicHandler)
 
@@ -617,40 +763,12 @@ func run() (retErr error) {
 		)
 	}
 
-	// Milestone 4B/5A: create the peer client (shared by gossip and
-	// anti-entropy). When lifecycle protection is enabled, set the
-	// client's local epoch context so that all replication requests carry
-	// the caller's accepted cluster and epoch headers.
-	var peerClient *peertls.Client
-	if peerMgr != nil {
-		peerClient = peertls.NewClient(peerMgr)
-		// Milestone 5A: source the outbound epoch context from the lifecycle
-		// controller's CURRENT authorization decision, not a one-time startup
-		// copy. The provider returns the authorized cluster/epoch when the
-		// snapshot is authorized (ready state + fresh, valid, matching
-		// observation + matching durable binding, no lockout, not stopped),
-		// and an error otherwise (a lockout or no fresh observation blocks
-		// outbound requests). A metadata change between two requests is
-		// reflected in the next request (or the request is blocked), rather
-		// than using a stale startup copy.
-		if lifeCtrl != nil {
-			peerClient.SetEpochProvider(newControllerEpochProvider(lifeCtrl))
-			// Milestone 5B, Stage 2, Issue 3: set the DEDICATED bootstrap
-			// authorization provider on the peer client. This enforces the
-			// full bootstrapAuthorized predicate (SYNCING-only, epoch-bound,
-			// narrowly scoped) at the transport boundary, not just the
-			// general authorized predicate (READY/DEGRADED). A replica that
-			// leaves SYNCING cannot issue subsequent bootstrap requests.
-			peerClient.SetBootstrapEpochProvider(&controllerBootstrapProvider{ctrl: lifeCtrl})
-		}
-		// Milestone 5B Stage 2: give each bootstrap HTTP operation (initial
-		// fetch, partial-404 retry) its own per-request timeout budget,
-		// subject to cancellation and the caller's overall parent deadline.
-		// The value matches the anti-entropy engine's RequestTimeout.
-		if cfg.AntiEntropyRequestTimeout > 0 {
-			peerClient.SetRequestTimeout(cfg.AntiEntropyRequestTimeout)
-		}
-	}
+	// The shared peer client (Milestone 4B/5A) was constructed and fully
+	// initialized before the web handler was built (see the Milestone 6B
+	// Stage 1 wiring above): it carries the lifecycle controller's current
+	// epoch context, the dedicated bootstrap authorization provider, and
+	// the request timeout. Gossip and anti-entropy reuse that same client
+	// instance below — there is no second client or transport.
 
 	// Milestone 4B: start the gossip engine now that the peer client and
 	// discovery are available. Set the delivery transport and snapshot
@@ -995,6 +1113,10 @@ func run() (retErr error) {
 			}
 		default:
 		}
+		// Cancel in-flight cluster-view aggregations at shutdown. This does
+		// NOT change HTTP graceful-shutdown semantics: cancelled
+		// aggregations simply return their explicit partial results.
+		webCfg.ClusterViewAggregator.Shutdown()
 		// Shut down the other listener (it may have started or not).
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
@@ -1007,6 +1129,10 @@ func run() (retErr error) {
 			slog.String("node", cfg.NodeID),
 			slog.String("reason", "signal received"),
 		)
+		// Cancel in-flight cluster-view aggregations at shutdown. This does
+		// NOT change HTTP graceful-shutdown semantics: cancelled
+		// aggregations simply return their explicit partial results.
+		webCfg.ClusterViewAggregator.Shutdown()
 		// Give in-flight requests the configured grace period to complete.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()

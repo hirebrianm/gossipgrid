@@ -124,7 +124,7 @@ deliberate part of the testbed design.
 | Credential reload without restart; password rotation invalidates sessions immediately (no overlap window) | ✅ Milestone 6 (local) |
 | Session-bound CSRF protection (HMAC of the session SID) | ✅ Milestone 6 (local) |
 | Secure credential CLI (`init`/`rotate`/`verify`; interactive hidden prompts, no password in args) | ✅ Milestone 6 (local) |
-| Cluster visualization: authenticated diagnostics, interactive SVG topology, native telemetry, replication/lifecycle visualization (4 feature stages) | 🔜 Milestone 6B (designed; no implementation started) |
+| Cluster visualization: authenticated diagnostics, interactive SVG topology, native telemetry, replication/lifecycle visualization (4 feature stages) | 🔜 Milestone 6B (Stage 1 implemented and locally tested 2026-12-04, corrected after architect review; not cluster-verified; Stages 2–4 designed only — see [cluster-visualization.md](docs/cluster-visualization.md)) |
 | Kubernetes staging: five-replica StatefulSet, `emptyDir` SQLite, peer + web Services, shared Cilium Gateway | ✅ Milestone 7A (deployed and smoke-tested; full acceptance pending) |
 | cert-manager Vault PKI, per-pod mTLS via CSI, VSO-managed auth Secret | ✅ Milestone 7A (deployed and verified in cluster) |
 | Helm packaging, Argo CD deployment via immutable image from private GitLab registry | ✅ Milestone 7A (deployed) |

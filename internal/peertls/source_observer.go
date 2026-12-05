@@ -186,14 +186,19 @@ func (o *BootstrapSourceObserver) Observe(ctx context.Context, dialAddr, expecte
 		return lifecycle.SourceObservationResult{}, fmt.Errorf("source observation: peer %s reports lifecycle state %q (must be READY or DEGRADED to be an eligible bootstrap source)", expectedIdentity, out.LifecycleState)
 	}
 
-	// BootstrapSourceEligible must be true.
-	if !out.BootstrapSourceEligible {
-		return lifecycle.SourceObservationResult{}, fmt.Errorf("source observation: peer %s does not report bootstrap source eligibility (BootstrapSourceEligible=false)", expectedIdentity)
+	// BootstrapSourceEligible must be explicitly reported and true. An
+	// absent field (nil pointer) is rejected exactly as a false value was
+	// before presence-aware decoding: an unreported eligibility is not
+	// evidence of eligibility.
+	if out.BootstrapSourceEligible == nil || !*out.BootstrapSourceEligible {
+		return lifecycle.SourceObservationResult{}, fmt.Errorf("source observation: peer %s does not report bootstrap source eligibility (BootstrapSourceEligible absent or false)", expectedIdentity)
 	}
 
-	// Readiness must be true (consistent with an eligible READY/DEGRADED source).
-	if !out.Readiness {
-		return lifecycle.SourceObservationResult{}, fmt.Errorf("source observation: peer %s reported readiness=false (inconsistent with an eligible READY/DEGRADED source)", expectedIdentity)
+	// Readiness must be explicitly reported and true (consistent with an
+	// eligible READY/DEGRADED source). An absent field is rejected, exactly
+	// as a false value was before presence-aware decoding.
+	if out.Readiness == nil || !*out.Readiness {
+		return lifecycle.SourceObservationResult{}, fmt.Errorf("source observation: peer %s reported readiness absent or false (inconsistent with an eligible READY/DEGRADED source)", expectedIdentity)
 	}
 
 	// The peer must not be the local replica: compare the AUTHENTICATED
@@ -226,7 +231,9 @@ func (o *BootstrapSourceObserver) Observe(ctx context.Context, dialAddr, expecte
 
 	// Build the result with the bounded observation lifetime.
 	now := o.now()
-	return lifecycle.NewSourceObservationResult(now, BootstrapSourceObservationTTL, expected, expectedIdentity, out.PodID, out.LifecycleState, out.ClusterID, out.EpochID, out.BootstrapSourceEligible, out.Readiness), nil
+	// Both pointers are non-nil here: the checks above rejected an absent
+	// (nil) value before this point.
+	return lifecycle.NewSourceObservationResult(now, BootstrapSourceObservationTTL, expected, expectedIdentity, out.PodID, out.LifecycleState, out.ClusterID, out.EpochID, *out.BootstrapSourceEligible, *out.Readiness), nil
 }
 
 // doStatusObservationRequest performs the purpose-specific, authenticated

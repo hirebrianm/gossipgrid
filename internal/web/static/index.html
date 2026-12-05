@@ -18,6 +18,62 @@
 
     <div class="banner" id="banner"></div>
 
+    <!-- Cluster View (Milestone 6B Stage 1) -->
+    <div class="panel cluster-view-panel">
+      <div class="cluster-view-header">
+        <h2>Cluster Topology</h2>
+        <div class="cluster-view-controls">
+          <button type="button" id="cv-refresh" class="btn-secondary">Refresh</button>
+          <label class="cv-auto-label">
+            <input type="checkbox" id="cv-auto" checked>
+            <span>Auto (15s)</span>
+          </label>
+          <button type="button" id="cv-zoom-out" class="btn-secondary" aria-label="Zoom out" title="Zoom out">−</button>
+          <button type="button" id="cv-zoom-in" class="btn-secondary" aria-label="Zoom in" title="Zoom in">+</button>
+          <button type="button" id="cv-fit" class="btn-secondary" title="Fit the diagram to the current membership">Fit view</button>
+        </div>
+      </div>
+      <div class="cluster-view-summary" id="cv-summary">
+        <span class="cv-summary-item" id="cv-observer">Observer: …</span>
+        <span class="cv-summary-item" id="cv-epoch">Epoch: …</span>
+        <span class="cv-summary-item" id="cv-discovery">Discovery: …</span>
+        <span class="cv-summary-item" id="cv-counts">…</span>
+        <span class="cv-summary-item" id="cv-aggregated-at">Aggregated: …</span>
+        <span class="cv-summary-item cv-partial" id="cv-partial" hidden>⚠ Partial</span>
+        <span class="cv-summary-item cv-stale" id="cv-stale" hidden>⚠ Stale</span>
+      </div>
+      <div class="cv-warning" id="cv-warning" hidden></div>
+      <div class="cluster-view-body">
+        <div class="cluster-topology-container" id="cv-topology-container">
+          <svg id="cv-topology" role="img" aria-label="Cluster topology diagram"
+               viewBox="0 0 800 400" preserveAspectRatio="xMidYMid meet">
+            <g id="cv-nodes"></g>
+            <g id="cv-edges"></g>
+          </svg>
+          <div class="cv-topology-overlay" id="cv-topology-overlay" hidden>
+            <span id="cv-overlay-text">Loading…</span>
+          </div>
+        </div>
+        <div class="cluster-detail-panel" id="cv-detail">
+          <div class="cv-detail-empty">Select a node to see details.</div>
+        </div>
+      </div>
+      <p class="cv-caption">Interact: click or press Enter/Space on a node to inspect it; drag to pan;
+        scroll or use +/− to zoom; “Fit view” frames the current membership. Dashed lines show status
+        observations made by the local replica — they are not gossip traffic.</p>
+      <div class="cluster-view-legend" id="cv-legend">
+        <span class="cv-legend-item"><span class="cv-dot local"></span> Local</span>
+        <span class="cv-legend-item"><span class="cv-dot ready"></span> Ready</span>
+        <span class="cv-legend-item"><span class="cv-dot degraded"></span> Syncing / Degraded</span>
+        <span class="cv-legend-item"><span class="cv-dot recovery"></span> Recovery required</span>
+        <span class="cv-legend-item"><span class="cv-dot unreachable"></span> Unreachable / incomplete</span>
+        <span class="cv-legend-item"><span class="cv-dot blocked"></span> Blocked locally</span>
+        <span class="cv-legend-item"><span class="cv-dot rejected"></span> Rejected / invalid</span>
+        <span class="cv-legend-item"><span class="cv-dot unknown-state"></span> Observed, state unknown</span>
+        <span class="cv-legend-item"><span class="cv-dot not-observed"></span> Not observed / missing</span>
+      </div>
+    </div>
+
     <div class="layout">
       <!-- Left column: messages -->
       <div>

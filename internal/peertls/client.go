@@ -486,12 +486,19 @@ type peerStatusResponse struct {
 	CertFingerprint string `json:"cert_fingerprint,omitempty"`
 
 	// Lifecycle fields (Milestone 5A).
+	//
+	// Readiness and BootstrapSourceEligible are decoded as pointers so the
+	// client can distinguish "the peer reported false" from "the peer did
+	// not report the field at all" (the server omits false values with
+	// omitempty). A peer with lifecycle protection disabled, or an
+	// uninitialized peer, may omit these fields entirely; callers must not
+	// interpret an omitted field as a known false (Milestone 6B Stage 1).
 	ClusterID               string `json:"cluster_id,omitempty"`
 	EpochID                 string `json:"epoch_id,omitempty"`
 	Generation              int    `json:"generation,omitempty"`
 	LifecycleState          string `json:"lifecycle_state,omitempty"`
-	Readiness               bool   `json:"readiness,omitempty"`
-	BootstrapSourceEligible bool   `json:"bootstrap_source_eligible,omitempty"`
+	Readiness               *bool  `json:"readiness,omitempty"`
+	BootstrapSourceEligible *bool  `json:"bootstrap_source_eligible,omitempty"`
 	DiagnosticReason        string `json:"diagnostic_reason,omitempty"`
 }
 
@@ -506,11 +513,21 @@ type PeerStatusInfo struct {
 
 	// Lifecycle fields (Milestone 5A). Empty/zero when the remote peer has
 	// lifecycle protection disabled.
+	//
+	// ReadinessKnown and BootstrapKnown (Milestone 6B Stage 1) report whether
+	// the peer's response actually carried the readiness and
+	// bootstrap-source-eligibility fields. A false value here means the
+	// field was absent from the response (e.g. the peer has lifecycle
+	// protection disabled, or is uninitialized): callers MUST NOT interpret
+	// Readiness/BootstrapSourceEligible as a known false in that case — the
+	// value is unknown, not negative.
 	ClusterID               string
 	EpochID                 string
 	Generation              int
 	LifecycleState          string
 	Readiness               bool
+	ReadinessKnown          bool
+	BootstrapKnown          bool
 	BootstrapSourceEligible bool
 	DiagnosticReason        string
 }
@@ -1025,7 +1042,12 @@ func (c *Client) GetStatus(ctx context.Context, dialAddr, expectedIdentity strin
 	}
 	var out peerStatusResponse
 	if err := json.Unmarshal(respBody, &out); err != nil {
-		return nil, fmt.Errorf("decoding peer status: %w", err)
+		// A malformed status response is a protocol-level incompatibility,
+		// not proof that the remote node is offline. It is reported as a
+		// typed PeerAckError so callers (e.g. the cluster view) can
+		// distinguish "invalid/incompatible response" from a transport
+		// failure without string-matching the error (Milestone 6B Stage 1).
+		return nil, &PeerAckError{identity: expectedIdentity, reason: fmt.Sprintf("decoding peer status: %v", err)}
 	}
 
 	// Validate the diagnostic-status response envelope (Milestone 5A). The
@@ -1041,19 +1063,30 @@ func (c *Client) GetStatus(ctx context.Context, dialAddr, expectedIdentity strin
 		return nil, &PeerAckError{identity: expectedIdentity, reason: err.Error()}
 	}
 
-	return &PeerStatusInfo{
-		NodeID:                  out.NodeID,
-		Version:                 out.Version,
-		PodID:                   out.PodID,
-		CertFingerprint:         out.CertFingerprint,
-		ClusterID:               out.ClusterID,
-		EpochID:                 out.EpochID,
-		Generation:              out.Generation,
-		LifecycleState:          out.LifecycleState,
-		Readiness:               out.Readiness,
-		BootstrapSourceEligible: out.BootstrapSourceEligible,
-		DiagnosticReason:        out.DiagnosticReason,
-	}, nil
+	info := &PeerStatusInfo{
+		NodeID:           out.NodeID,
+		Version:          out.Version,
+		PodID:            out.PodID,
+		CertFingerprint:  out.CertFingerprint,
+		ClusterID:        out.ClusterID,
+		EpochID:          out.EpochID,
+		Generation:       out.Generation,
+		LifecycleState:   out.LifecycleState,
+		DiagnosticReason: out.DiagnosticReason,
+	}
+	// Presence-aware mapping: a nil pointer means the peer's response did
+	// not carry the field (ReadinessKnown/BootstrapKnown stay false). The
+	// value-form fields keep false in that case, but callers must gate on
+	// the Known flags before treating the value as authoritative.
+	if out.Readiness != nil {
+		info.Readiness = *out.Readiness
+		info.ReadinessKnown = true
+	}
+	if out.BootstrapSourceEligible != nil {
+		info.BootstrapSourceEligible = *out.BootstrapSourceEligible
+		info.BootstrapKnown = true
+	}
+	return info, nil
 }
 
 // SendMessage posts an existing message to a specific expected peer over mTLS.

@@ -324,7 +324,7 @@ DIAGRAM_DOC_MAP := \
   concept-eventual-consistency:docs/concepts/eventual-consistency.md \
   concept-gossip-vs-antientropy:docs/concepts/anti-entropy.md \
   concept-epoch-fencing:docs/concepts/epoch-fencing.md \
-  concept-operator-genesis:docs/lifecycle-metadata-and-genesis.md \
+  concept-operator-genesis:docs/lifecycle-metadata-and-genesis.md,docs/concepts/operator-controlled-genesis.md \
   concept-bootstrap-admission:docs/gossip-and-bootstrap.md \
   concept-bootstrap-privilege-isolation:docs/concepts/distributed-authority.md \
   concept-transactional-install:docs/concepts/concurrency-and-linearization.md \

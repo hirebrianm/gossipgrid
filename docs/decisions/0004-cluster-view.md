@@ -1,6 +1,14 @@
 # ADR-0004: Cluster view as a composed read-only aggregation
 
-**Status:** Proposed · **Date:** 2026-11-24
+**Status:** Implemented (Stage 1) · **Date:** 2026-11-24 (proposed) · **Implemented:** 2026-12-04
+
+**Post-implementation correction (2026-12-04):** this ADR's wording was amended after architect
+review to match the shipped behavior: the aggregation budget is 9 s (not 10 s) and starts before
+admission; overload is rejected promptly with HTTP 503; concurrent peer requests are bounded
+process-wide; and observation failures are classified into explicit outcomes rather than
+collapsed into `unreachable`. The corrected Stage 1 description lives in
+[cluster-visualization.md](../cluster-visualization.md). Stage 1 remains not cluster-verified and
+not marked fully accepted.
 
 ## Context
 
@@ -31,9 +39,14 @@ Key constraints:
 
 - **Read-only.** The cluster view does not expose any mutation endpoint. It reads the same data
   the existing diagnostics and peer status endpoints already expose.
-- **Bounded.** A per-peer timeout (3 s) and a total aggregation timeout (10 s) prevent the web
-  handler from blocking indefinitely. An unreachable peer is reported as `unreachable`, not an
-  error for the page as a whole.
+- **Bounded.** A per-peer timeout (3 s) and a total aggregation budget (9 s — below the public
+  server's 10 s `WriteTimeout` and started before admission to aggregate work) prevent the web
+  handler from blocking indefinitely. At most two aggregations run simultaneously and a third is
+  rejected promptly with HTTP 503 (no waiting queue); at most five peer status requests are in
+  flight process-wide. Failure modes are classified explicitly — `unreachable` only for confirmed
+  transport failures, with `peer_rejected`, `incomplete`, `local_blocked`, `invalid_response`,
+  `not_attempted`, and `missing_discovery` for the rest — so an unobservable peer is reported as
+  such, never as an error for the page as a whole.
 - **Eventual, not continuous.** The view reflects the state at the moment of aggregation. A
   page reload or a bounded auto-refresh (15 s, vanilla JS `setTimeout`) is the update mechanism.
   No WebSocket, no SSE, no polling tighter than 5 s.

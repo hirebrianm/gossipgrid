@@ -128,6 +128,12 @@ type Config struct {
 	// existing readiness behavior is preserved exactly.
 	InitialSyncTracker readiness.TrackerProvider
 
+	// ClusterViewAggregator is the bounded, read-only cluster status
+	// aggregator (Milestone 6B Stage 1). When non-nil, GET /api/clusterview
+	// is registered (authenticated when auth is on, unauthenticated when
+	// disabled). When nil, the endpoint returns 503.
+	ClusterViewAggregator *ClusterViewAggregator
+
 	// Clock (for tests; nil uses time.Now).
 	Now func() time.Time
 }
@@ -212,6 +218,15 @@ func NewHandler(cfg Config) *Handler {
 		h.mux.Handle("GET /api/diagnostics", h.requireAuthCSRF(http.HandlerFunc(h.diagnostics)))
 	} else {
 		h.mux.HandleFunc("GET /api/diagnostics", h.diagnostics)
+	}
+
+	// Cluster view (Milestone 6B Stage 1): read-only, bounded aggregation.
+	// Authenticated when auth is on; unauthenticated when disabled (same
+	// semantics as diagnostics).
+	if h.authOn {
+		h.mux.Handle("GET /api/clusterview", h.requireAuth(http.HandlerFunc(h.handleClusterView)))
+	} else {
+		h.mux.HandleFunc("GET /api/clusterview", h.handleClusterView)
 	}
 
 	// The message API and the root UI page are authenticated when auth is on.
