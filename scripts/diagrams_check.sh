@@ -506,8 +506,9 @@ done
 # computes the relative prefix for arbitrary document nesting.
 
 # Build a list of all .md files (exclude docs/diagrams/ which is not doc
-# content, and exclude .git/).
-md_files=$(find . -name '*.md' -not -path './.git/*' -not -path './docs/diagrams/*' 2>/dev/null | sort)
+# content, .git/, and the private .qwen/ agent workspace, which is not
+# version-controlled and is never project documentation).
+md_files=$(find . -name '*.md' -not -path './.git/*' -not -path './.qwen/*' -not -path './docs/diagrams/*' 2>/dev/null | sort)
 
 for doc in $md_files; do
   validate_doc "$doc" "$DIAGRAM_DIR" || status=1

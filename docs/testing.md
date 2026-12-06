@@ -244,7 +244,7 @@ tests assert that directly.
 
 `scripts/test_gossipgrid_3e_evidence.py` (run by `make test-evidence`) is a standard-library-only
 `unittest` suite for the Stage 3E operator tool
-`scripts/gossipgrid-3e-evidence.py`. It runs **95 tests** against local HTTP fixtures (real `http.server`
+`scripts/gossipgrid-3e-evidence.py`. It runs **96 tests** against local HTTP fixtures (real `http.server`
 instances on localhost ports) and fake kubectl subprocesses that establish real localhost fixture
 endpoints:
 
@@ -316,7 +316,7 @@ tests. These checks validate the *rendered* manifest without needing a cluster.
 
 ## Documentation and diagram validation
 
-- `make docs-lint` — lints all repository Markdown with goldmark-lint (config: `.markdownlint.yml`);
+- `make docs-lint` — lints all repository Markdown with goldmark-lint (config: `.markdownlint-cli2.yml`);
   read-only, fails on violations.
 - `make diagrams-check` — verifies the native Mermaid blocks embedded in the documentation match the
   authoritative `docs/diagrams/*.mmd` sources (source-sync check), plus malformed-note and
@@ -352,21 +352,45 @@ The two CI systems map the `make qa` constituent checks onto their execution mod
 
 | Job | Makefile targets |
 | --- | --- |
-| `static-checks` | `fmt-check`, `vet`, `lint`, `security`, `docs-lint`, `diagrams-check`, `helm-lint`, `deploy-checks` |
-| `go-tests` | `test` |
-| `go-tests-race` | `test-race` |
+| `static-checks` | `fmt-check`, `vet`, `lint`, `security` (gosec), `security-deps` (govulncheck), `docs-lint`, `diagrams-check`, `helm-lint`, `deploy-checks` |
+| `go-tests` | `test` (browser suite explicitly skipped via `GOSSIPGRID_SKIP_BROWSER_TESTS=1`) |
+| `go-tests-race` | `test-race` (browser suite explicitly skipped) |
+| `browser-tests` | `test-browser` — the **required** frontend behavioral gate: Node.js (pinned `actions/setup-node`) and Chrome are provisioned/verified explicitly; `GOSSIPGRID_REQUIRE_BROWSER_TESTS=1` turns every prerequisite, launch, results, and scenario failure into a hard failure; `-count=1` forces a **fresh** execution (a cached result from an earlier run is never accepted as the gate); result-set completeness is validated — the results must contain exactly the 50 harness-defined scenarios with unique nonempty names, so a truncated results file holding only successful scenarios fails |
 | `tools` | `test-evidence`, `test-version-injection`, `test-deploy-pipefail`, `test-coverage-makexpansion` |
-| `build` (gated on all four) | `build` |
+| `build` (gated on all five) | `build` |
 
-The four validation jobs run **concurrently** on separate `ubuntu-latest` runners; the `build` job
-starts only after all four pass. No job runs the `make qa` aggregate — the constituent targets are
-invoked directly, so no check is executed twice.
+The five validation jobs run **concurrently** on separate `ubuntu-latest` runners; the `build` job
+starts only after all five pass. No job runs the `make qa` aggregate — the constituent targets are
+invoked directly, so no check is executed twice. The browser behavioral suite runs **exactly once**
+per pipeline (in `browser-tests`); the general test jobs set the skip flag so it is not executed
+redundantly even though the runner's prerequisites may happen to be present.
+
+The browser prerequisite policy has three modes (environment-selected, regression-tested by
+`TestBrowserTestPolicy` in `internal/web`): **optional** (default — the suite skips with an explicit
+reason when Node.js ≥ 22 or Chrome is absent, so backend developers need neither), **required**
+(`GOSSIPGRID_REQUIRE_BROWSER_TESTS=true` — used by the CI gate), and **skipped**
+(`GOSSIPGRID_SKIP_BROWSER_TESTS=true` — used where the suite runs exactly once elsewhere in the
+same pipeline). Setting both required and skip is a contradiction and fails. The `make test-browser`
+invocation passes `-count=1`, so the required gate always executes a **fresh** run (a cached result
+is never accepted). Result-set **completeness** is validated in every mode: the harness results must
+contain exactly the 50 harness-defined scenarios with unique nonempty names, so a truncated results
+file holding only successful scenarios fails (`TestBrowserScenarioResultValidation` pins the
+validation rules).
 
 **GitLab CI** (`.gitlab-ci.yml`) — the runner executes one job at a time, so splitting `make qa`
 into multiple jobs would multiply container preparation and tool installation without reducing
-elapsed time. The single `qa` job runs `make qa` (all checks in one process), followed by the
-sequential `build` job (which installs only minimal CGO dependencies — no lint tools or Helm).
-Go module and build caches are stored on the runner's persistent `/cache` volume.
+elapsed time. The single `qa` job runs `make security-deps` (govulncheck; separate step because it
+needs network access to the vulnerability database, which `make qa` itself must not require) and
+then `make qa` (all other checks in one process), followed by the sequential `build` job (which
+installs only minimal CGO dependencies — no lint tools or Helm). Go module and build caches are
+stored on the runner's persistent `/cache` volume.
+
+**Where optional skips remain possible:** the browser behavioral suite skips on the GitLab runner
+(no Node.js/Chrome there, by design — the constrained runner is not loaded with a duplicate browser
+gate) and in any local `make test` / `make qa` run on a machine without Node.js ≥ 22 or Chrome. A
+green GitLab pipeline therefore does NOT establish that the browser suite executed; only the
+GitHub `browser-tests` job does. Everything else (Go unit + integration + race, lint, security,
+docs, diagrams, Helm, deploy checks, Python utility tests) runs in both pipelines.
 
 **Caching:**
 
@@ -432,6 +456,15 @@ make test-evidence
 # The full artifact-free validation suite (what CI runs)
 make qa
 
+# The frontend browser behavioral suite with prerequisites REQUIRED
+# (fails on missing Node.js >= 22 / Chrome; this is the CI browser gate)
+make test-browser
+
+# Known-vulnerability assessment (govulncheck; needs network for the vuln DB;
+# runs under the SAME FIPS/CGO/build-tag configuration as the production
+# build: GOFIPS140 from FIPS_MODULE, CGO_ENABLED=1, sqlite_omit_load_extension)
+make security-deps
+
 # Statement coverage (module-wide; artifacts written to a temp dir outside the repo)
 make coverage
 
@@ -452,9 +485,10 @@ binaries.
 
 ## Measured statement coverage
 
-Recorded **2026-12-02** against HEAD `54c0532` (branch `main`). The measurement
-**includes uncommitted changes** (the Stage 3E preparation work is in the working tree
-at the time of measurement).
+Recorded **2026-12-06** against HEAD `3d4dc6e` (branch `main`) plus the **uncommitted
+Milestone 6B Stage 2 engineering-closure working-tree changes** (browser CI gate, telemetry
+configuration tests, composition-root wiring tests, lifecycle reason-code vocabulary, and
+dependency updates). The measurement is `make coverage` from that tree.
 
 - Go toolchain: `go1.27.4 darwin/amd64`
 - FIPS config: `GOFIPS140=v1.0.0` (FIPS-enabled build), `CGO_ENABLED=1`
@@ -471,7 +505,62 @@ at the time of measurement).
   instrumented block (deduplicated by file:position) contributes its **statement count** to the
   package total; a block is covered when any of its duplicates has a positive hit count.
 
-**Overall module-wide statement coverage: 74.4%** (statement-weighted, from `go tool cover -func`).
+**Overall module-wide statement coverage: 76.7%** (statement-weighted, from `go tool cover -func`).
+
+| Package | Covered statements | Total statements | Coverage | Δ vs 2026-12-02 baseline |
+| --- | --- | --- | --- | --- |
+| `cmd/gossipgrid` | 388 | 1014 | 38.3% | +5.1 pp |
+| `internal/antientropy` | 1581 | 1998 | 79.1% | +0.3 pp |
+| `internal/auth` | 266 | 329 | 80.9% | unchanged |
+| `internal/config` | 349 | 467 | 74.7% | +1.5 pp |
+| `internal/discovery` | 254 | 274 | 92.7% | unchanged |
+| `internal/gossip` | 416 | 461 | 90.2% | +2.9 pp |
+| `internal/lifecycle` | 1660 | 2105 | 78.9% | +0.6 pp |
+| `internal/lifecycle/genesis` | 178 | 240 | 74.2% | unchanged |
+| `internal/lifecycle/k8smetadata` | 124 | 146 | 84.9% | unchanged |
+| `internal/peertls` | 1208 | 1484 | 81.4% | +1.8 pp |
+| `internal/retention` | 90 | 95 | 94.7% | unchanged |
+| `internal/server` | 144 | 169 | 85.2% | +1.2 pp |
+| `internal/store` | 364 | 495 | 73.5% | unchanged |
+| `internal/telemetry` | 322 | 355 | 90.7% | **new package** (Stage 2) |
+| `internal/web` | 589 | 705 | 83.5% | +19.2 pp |
+| **Total (statement-weighted)** | **7933** | **10337** | **76.7%** | **+2.3 pp** |
+
+### Comparison to the 2026-12-02 baseline
+
+The previous measurement (2026-12-02, HEAD `54c0532`) recorded **74.4%** (6808/9152
+statement-weighted). It **predates Milestone 6B Stages 1–2** (committed 2026-12-04 and
+2026-12-05): it has no `internal/telemetry` row, and its `internal/web` row (144/224 statements)
+predates the cluster-view and telemetry-aggregation code. The total instrumented-statement count
+therefore grew from 9152 to 10337 between the two measurements.
+
+The honest reading of the comparison:
+
+- `internal/web` (+19.2 pp) and `cmd/gossipgrid` (+5.1 pp) improved the most, but part of that
+  delta is compositional: the new M6B code landed **with** its regression tests (cluster-view
+  bounds, telemetry aggregator, endpoint security, wiring tests), so the new statements arrive
+  largely covered. This is not a like-for-like regression-test improvement on the same code.
+- `internal/telemetry` enters at **90.7%** from its first measurement (recorder and
+  ring/cursor reference-model tests, wire format, incremental stream semantics, disabled-state
+  behavior).
+- Unchanged rows (auth, discovery, genesis, k8smetadata, retention, store) confirm the measurement
+  methodology is stable across runs.
+- The module total rose **74.4% → 76.7%** (+2.3 pp) with the instrumented surface growing by
+  ~13%. No package regressed.
+- Isolating the closure work itself: a refresh measurement taken at the start of the Stage 2
+  closure work (same HEAD `3d4dc6e`, before the closure test additions) recorded **75.7%**
+  (7824/10335). The closure work accounts for the remaining **~+1.0 pp**, concentrated exactly
+  where it was aimed: `cmd/gossipgrid` 31.4% → 38.3% (composition-root wiring tests) and
+  `internal/config` 70.3% → 74.7% (telemetry configuration tests + the 32-bit narrowing guard).
+
+The baseline profile and log are retained outside the repository (operator evidence workspace);
+the final profile is likewise retained there (`coverage-final.out`).
+
+### Historical baseline (2026-12-02, HEAD `54c0532`)
+
+Recorded before Milestone 6B Stages 1–2; superseded by the measurement above but retained for
+trend comparison. Same methodology and toolchain. Overall **74.4%** (6808/9152,
+statement-weighted).
 
 | Package | Covered statements | Total statements | Coverage |
 | --- | --- | --- | --- |
@@ -522,15 +611,26 @@ profile, not inferred from filenames.
   authorization regression tests target exactly these "executed but wrong" cases.
 - **It is not a correctness or security score.** The security model (session-bound CSRF, epoch
   fencing, authorization-bound promotion) is validated by specific regression tests, not by the
-  percentage of lines touched. A low number on `internal/web` (64.3%) reflects UI handlers that are
-  hard to unit-drive, not an untested security property — the auth paths are regression-tested.
+  percentage of lines touched. A low number on `cmd/gossipgrid` (38.3%) reflects composition-root
+  wiring and startup code that is hard to unit-drive, not an untested security property — the auth
+  and authorization paths are regression-tested, and the browser-facing handlers are covered by the
+  required behavioral suite.
 - **It is not assertion quality.** Coverage counts *execution*, not whether an assertion actually
   checked the right invariant. Two tests can cover the same lines with very different assertion
   value.
 - **Go coverage ≠ Python utility results ≠ live Kubernetes verification.** The Go percentage says
-  nothing about the operator tool (a separate track, 95 functional tests) or about whether a live
+  nothing about the operator tool (a separate track, 96 functional tests) or about whether a live
   cluster reconstructs (Stage 3E, **complete** (2026-12-03); see
   [execution results](stage-3e-results.md)). Conflating them would overstate confidence.
 
 These numbers are reported without arbitrary thresholds: they are a measured baseline for trend, not a
 gate. No threshold is enforced in `make qa`.
+
+## Milestone completion standard
+
+Before a milestone or stage is described as complete, walk the milestone completion
+checklist and status-terminology ladder in
+[development-plan.md](development-plan.md#milestone-completion-standard) and record the
+outcome of each applicable item. In particular: a passing CI pipeline is not evidence
+that an optional skipped test executed, and coverage baselines are refreshed at
+milestone boundaries (not after every minor correction).

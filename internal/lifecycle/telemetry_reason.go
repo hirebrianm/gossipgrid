@@ -50,6 +50,18 @@ const (
 	// RECOVERY_REQUIRED.
 	ReasonCodeEpochMismatch = "epoch_mismatch"
 
+	// ReasonCodeMetadataDiscovered: the first startup metadata read found
+	// cluster metadata with no local binding; the replica moved to
+	// DISCOVERING awaiting authorization. The initialized vs
+	// not-yet-initialized distinction stays in the durable transition
+	// log; the telemetry code is deliberately the same for both.
+	ReasonCodeMetadataDiscovered = "metadata_discovered"
+
+	// ReasonCodeReevaluation: a matching durable binding was observed
+	// (e.g. the metadata ConfigMap was restored) and the replica
+	// reconciled back to DISCOVERING for re-evaluation.
+	ReasonCodeReevaluation = "reevaluation"
+
 	// ReasonCodeUnclassified: the reason did not match a known
 	// production prefix (including test-only and future reasons). The
 	// transition is still reported (previous and resulting states are
@@ -67,6 +79,8 @@ var telemetryReasonPrefixes = []struct{ prefix, code string }{
 	{"seed restart:", ReasonCodeSeedRestart},
 	{"synchronization complete:", ReasonCodePromotionReady},
 	{"epoch mismatch:", ReasonCodeEpochMismatch},
+	{"metadata available;", ReasonCodeMetadataDiscovered},
+	{"metadata restored with matching epoch;", ReasonCodeReevaluation},
 	{"join authorized", ReasonCodeJoin},
 	{"join:", ReasonCodeJoin},
 }

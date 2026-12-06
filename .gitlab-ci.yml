@@ -1,7 +1,13 @@
 # GitLab CI — GossipGrid
 #
-# Pipeline: QA (fmt, vet, lint, security, tests, race detection) + build.
+# Pipeline: QA (fmt, vet, lint, security, govulncheck known-vulnerability
+# assessment, tests, race detection) + build.
 # FIPS-enabled builds by default (FIPS_MODULE=v1.0.0).
+#
+# Test-scope note: the frontend browser behavioral suite (CDP harness in
+# internal/web) is NOT run here — the constrained runner has no Node.js or
+# Chrome. It skips gracefully (optional mode) inside `make qa`, and the one
+# REQUIRED browser gate executes in the GitHub Actions browser-tests job.
 #
 # Tool versions are pinned here, not in the Makefile.
 # The Makefile's check_tool targets report missing tools; CI installs them.
@@ -16,6 +22,7 @@ variables:
   GO_VERSION: "1.27"
   GOLANGCI_LINT_VERSION: "v2.15.0"
   GOSEC_VERSION: "v2.30.0"
+  GOVULNCHECK_VERSION: "v1.10.0"
   GOLDMARK_LINT_VERSION: "v0.6.3"
   HELM_VERSION: "v3.22.1"
   FIPS_MODULE: "v1.0.0"
@@ -74,6 +81,7 @@ qa:
     - apk add --no-cache python3 py3-yaml
     - go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}
     - go install github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}
+    - go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}
     - go install github.com/mrueg/goldmark-lint/cmd/goldmark-lint@${GOLDMARK_LINT_VERSION}
     # Install a pinned Helm release (used by `make helm-lint` and `make
     # deploy-checks`). The golang alpine image has no `helm` binary, so it is
@@ -89,6 +97,11 @@ qa:
     - |
       start=$(date +%s)
       rc=0
+      # security-deps (govulncheck) is run as a separate step rather than
+      # being added to `make qa`: it needs network access to fetch the
+      # vulnerability database, and `make qa` must stay offline-capable.
+      # The runner already has network access (it downloads Helm above).
+      make security-deps || rc=$?
       make qa || rc=$?
       echo "qa: $(( $(date +%s) - start ))s (exit $rc)"
       exit "$rc"

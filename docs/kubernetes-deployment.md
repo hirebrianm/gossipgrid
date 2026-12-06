@@ -96,6 +96,43 @@ the lifecycle-enabled reconstruction workflow in an isolated namespace) is in
 [stage-3e-verification.md](stage-3e-verification.md) (**complete**, 2026-12-03; see the
 [execution results](stage-3e-results.md)).
 
+## Canonical deployment record (2026-12-04)
+
+The current canonical GossipGrid Kubernetes deployment was successfully exercised in-cluster on
+**December 4, 2026 (CST)**. This record is distinct from the **historical Milestone 7A staging
+deployment** described above and in [STAGING-RUNBOOK](../deploy/STAGING-RUNBOOK.md), which ran with
+lifecycle enforcement **disabled**. The canonical deployment runs with **lifecycle enforcement and
+initial synchronization enabled**.
+
+| Fact | Value |
+| --- | --- |
+| Application revision | `aea7ef4fcd93f519bf9a870190574a62681373c1` |
+| Image digest | `sha256:559d2921a275ceece0cc13ebef1e7f0043c50af1f78c7aa8ecfe317b50fe3d33` |
+| Namespace | `gossipgrid` |
+| Public hostname | `gossipgrid.k8s.lan` |
+| Replicas | Five READY, zero restarts |
+| Lifecycle enforcement | Enabled |
+| Initial synchronization | Enabled |
+| Genesis | Operator-controlled grant and finalization succeeded (one-time, per [genesis-runbook](genesis-runbook.md)) |
+
+Observed during the deployment exercise:
+
+- All five replicas were observed through the authenticated cluster view over peer mTLS.
+- Epoch consistency was displayed (a single consistent epoch across the replicas).
+- Invalid-password feedback was visible in the browser login flow.
+- A message created on one replica was observed on another replica (cross-replica propagation).
+
+Cleanup status and outstanding items:
+
+- The temporary `gossipgrid-3e` Kubernetes resources (the Stage 3E verification namespace) were
+  retired. The historical Stage 3E evidence remains retained and unchanged
+  (see [stage-3e-results.md](stage-3e-results.md)).
+- Deletion of the temporary **Vault** resources used for Stage 3E has **not** been independently
+  verified.
+- **Full Milestone 7B acceptance remains outstanding.**
+- **Live Stage 2 telemetry verification remains outstanding** (see
+  [stage-2-telemetry-acceptance.md](stage-2-telemetry-acceptance.md)).
+
 ## Failure-safe probes
 
 - **Liveness:** server/event loop is alive. Peer outage must not trigger restart storms.
@@ -595,6 +632,10 @@ documented here, not automated workflows.
 
 ## Tests to demonstrate
 
+> **Scope note:** the 7A list below describes the **historical lifecycle-disabled staging
+> deployment**. The **current canonical deployment** (2026-12-04) runs lifecycle-enabled — see the
+> [canonical deployment record](#canonical-deployment-record-2026-12-04) above.
+
 **Milestone 7A (lifecycle disabled, reduced safety guarantees) — initial smoke tests confirmed, full acceptance
 tests pending:**
 
@@ -615,6 +656,11 @@ tests pending:**
     eventual, not instantaneous — the rotation window is measured, not assumed). 🔜 Pending
 
 **Milestone 7B (lifecycle enabled, full safety guarantees):**
+
+> The canonical 2026-12-04 deployment exercised the lifecycle-enabled baseline (genesis grant and
+> finalization, five READY replicas with zero restarts, mTLS-observed cluster view, epoch
+> consistency, cross-replica message propagation). **Full 7B acceptance remains outstanding** —
+> the tests below have not all been executed.
 
 1. Scale 5 → 7; newly added pods synchronize before becoming ready (snapshot-source eligibility enforced;
    `SYNCING` pods are never eligible as bootstrap data sources).

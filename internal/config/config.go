@@ -663,8 +663,14 @@ func load(lookup envFunc) (*Config, error) {
 		capacity, cerr := parseInt64Env(lookup, EnvTelemetryCapacity, 0)
 		if cerr != nil {
 			errs = append(errs, cerr)
+		} else if capacity != 0 && (capacity < 1 || capacity > 8192) {
+			// The bound check runs on the int64 value BEFORE the int cast,
+			// so an out-of-range value can never be narrowed into range on
+			// 32-bit builds (where int(capacity) would wrap).
+			errs = append(errs, fmt.Errorf("%s: telemetry capacity must be between 1 and 8192 (got %d); 0 or unset selects the default", EnvTelemetryCapacity, capacity))
+		} else {
+			cfg.TelemetryCapacity = int(capacity)
 		}
-		cfg.TelemetryCapacity = int(capacity)
 		retention, rerr := parseDurationEnv(lookup, EnvTelemetryRetention, 0)
 		if rerr != nil {
 			errs = append(errs, rerr)

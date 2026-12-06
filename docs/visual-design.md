@@ -153,7 +153,7 @@ semantic mapping in GossipGrid diagrams.
 | mTLS transport | dotted | violet `#8b5cf6` | peer mTLS, browser HTTPS-to-workload |
 | Observed relationship (measured, verified) | solid | the plane color | a verified edge |
 | Inferred / potential relationship | dashed | the plane color, lighter | a relationship that is designed but not yet wired |
-| Planned / not implemented | dashed, labeled `planned` | slate `#64748b` | M5C, M6B, M9 features |
+| Planned / not implemented | dashed, labeled `planned` | slate `#64748b` | M5C, M6B Stages 3–4, M9 features |
 | Asynchronous event | dotted, arrow head | blue `#3b82f6` | callback re-enqueue, poll detection |
 | Rejection / failure path | solid, red | red `#dc2626` | 409, 403, 503, permanent rejection |
 | Success path | solid, green | green `#16a34a` | 200, authorized, committed |
@@ -305,7 +305,7 @@ the diamond.
   observation.
 - **Inferred / potential** (dashed, lighter): the relationship is part of the design but depends on a
   not-yet-implemented stage, or is a conditional path.
-- **Planned** (dashed, slate, labeled `planned`): the relationship belongs to a future milestone (M5C, M6B, M9).
+- **Planned** (dashed, slate, labeled `planned`): the relationship belongs to a future milestone (M5C, M6B Stages 3–4, M9).
   Always label planned edges so a reader does not mistake them for implemented behavior.
 
 ## Planned vs. implemented functionality
@@ -416,14 +416,15 @@ defined here, where practical:
 - **Planned vs. implemented:** M6B features that are still in design are shown with the dashed, slate,
   `planned` style; implemented features are solid.
 - **Observed, not fabricated:** live visualization must represent **actual observed application events**
-  (from the existing `PeerStatusInfo` and the proposed Stage 2 telemetry), not fabricated animations.
+  (from the existing `PeerStatusInfo` and the implemented Stage 2 telemetry), not fabricated animations.
   An animation that does not correspond to a real event is a violation of the design.
 
-This section is a **reference** for M6B, not an implementation. M6B's four-stage roadmap (cluster
-status/topology, native telemetry foundation, replication visualization, lifecycle/resilience
-visualization) is unchanged; see [cluster-visualization.md](cluster-visualization.md) and
-[ADR-0004](decisions/0004-cluster-view.md). No frontend code, telemetry collection, new endpoints, or
-application visualization features are implemented by this document.
+This section is a **design reference** for M6B, not itself an implementation. M6B's four-stage
+roadmap (cluster status/topology, native telemetry foundation, replication visualization,
+lifecycle/resilience visualization) is unchanged; see [cluster-visualization.md](cluster-visualization.md)
+and [ADR-0004](decisions/0004-cluster-view.md). M6B Stages 1–2 (cluster view/topology and the native
+telemetry foundation, including its UI panel and endpoints) have since been implemented and locally
+tested; Stages 3–4 remain design-only.
 
 ## Rendering hosts
 

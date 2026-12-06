@@ -1,0 +1,18 @@
+# goldmark-lint configuration for GossipGrid.
+
+ignores:
+  - ".qwen/**"
+
+config:
+  default: true
+
+  # Relax line length for technical documentation while
+  # exempting tables, fenced code blocks, and long links.
+  MD013:
+    line_length: 120
+    heading_line_length: 120
+    code_block_line_length: 120
+    strict: false
+    stern: false
+    tables: false
+    code_blocks: false

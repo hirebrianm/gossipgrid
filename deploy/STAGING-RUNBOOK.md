@@ -5,16 +5,33 @@ staging deployment, the **deployment and smoke-test commands**, and the
 **exact blockers** that require operator action. It is a guide for the
 operator; it does **not** automatically run any test or deploy anything.
 
+**Scope note — historical 7A versus the current canonical deployment.** This
+runbook documents the **historical Milestone 7A staging scope with lifecycle
+enforcement DISABLED**. The current canonical GossipGrid Kubernetes
+deployment (exercised 2026-12-04 CST; namespace `gossipgrid`, hostname
+`gossipgrid.k8s.lan`, application revision `aea7ef4fcd93f519bf9a870190574a62681373c1`)
+runs with **lifecycle enforcement and initial synchronization ENABLED** — see
+the canonical deployment record in `docs/kubernetes-deployment.md`. Procedures
+below that assume lifecycle-disabled behavior (for example, the Test 13
+readiness expectation and the best-effort anti-entropy semantics of Section 4)
+do **not** describe the current canonical deployment: there, `/readyz`
+additionally requires lifecycle authorization (READY/DEGRADED), and pod
+replacement follows the lifecycle-gated reconstruction path. Full Milestone
+7B acceptance remains outstanding.
+
 **Milestone 7A constraint (repeated for emphasis):** lifecycle enforcement is
 **disabled** (`GOSSIPGRID_LIFECYCLE_ENABLED=false`, the default) because
-Milestones 5B (Kubernetes metadata provider) and 5C (operator recovery
-procedure) are not yet implemented. The staging phase therefore has
-**reduced safety guarantees**: a pod replacement loses its local SQLite data
-and is re-reconciled by anti-entropy (a best-effort test, **not** an
-authoritative-snapshot guarantee). Do **not** claim authoritative initial
-snapshot synchronization, safe operator-controlled one-time genesis,
-lifecycle-based readiness authorization, or catastrophic recovery guarantees
-— those capabilities belong to later milestones (5B/5C/7B).
+Milestone 5C (operator recovery procedure) is not yet implemented. (Milestone
+5B — the Kubernetes metadata provider, initial snapshot transfer, and
+snapshot-source eligibility — is implemented, CI-validated, and was exercised
+in-cluster by Stage 3E; lifecycle-**enabled** staging acceptance is Milestone
+7B scope.) The staging phase therefore has **reduced safety guarantees**: a
+pod replacement loses its local SQLite data and is re-reconciled by
+anti-entropy (a best-effort test, **not** an authoritative-snapshot
+guarantee). Do **not** claim authoritative initial snapshot synchronization,
+safe operator-controlled one-time genesis, lifecycle-based readiness
+authorization, or catastrophic recovery guarantees for THIS staging phase —
+those capabilities belong to Milestones 5C and 7B.
 
 ## 0. Pre-deployment prerequisites (verify first)
 
@@ -137,9 +154,12 @@ restarts (the restart count in `kubectl get pods -o wide` is 0).
 
 ```sh
 # Create a message on gossipgrid-0 (via the public API, authenticated).
-# First, get a session cookie (login) — see Test 8.
-# Then, POST a message to gossipgrid-0's web Service (load-balanced).
-curl -k -s -c /tmp/cookies.txt -X POST \
+# First, obtain a session cookie by logging in per Test 8 (successful login
+# returns 303; use a disposable cookie jar and the Test 8 credential rules —
+# no password in argv, cookie file removed when done). The jar path is $JAR.
+# Then, POST a message to gossipgrid-0's web Service (load-balanced), with
+# trusted TLS:
+curl --cacert <path-to-browser-CA> -s -b "$JAR" -X POST \
   -H "Content-Type: application/json" \
   -d '{"body":"test-msg-0"}' \
   https://<publicFQDN>/api/messages
@@ -152,7 +172,8 @@ for i in 0 1 2 3 4; do
   PF_PID_$i=$!
   sleep 1
   echo "=== gossipgrid-$i ==="
-  curl -s -b /tmp/cookies.txt http://localhost:18080/api/messages | jq '.[] | .id, .body, .origin'
+  # GET /api/messages returns {"messages": [...], "total", "limit", "offset"}
+  curl -s -b "$JAR" http://localhost:18080/api/messages | jq '.messages[] | .id, .body, .origin'
   kill $PF_PID_$i
 done
 ```
@@ -182,24 +203,46 @@ application's discovery log shows 5 peers discovered (including itself).
 
 ### Test 4: Peer mTLS connections succeed
 
+**The production image is a minimal `scratch` image with NO shell, NO `curl`,
+and NO `sqlite3`.** Commands of the form `kubectl exec <pod> -- curl ...`
+CANNOT run against a GossipGrid pod — do not attempt them (they will fail with
+"executable file not found" and prove nothing). The per-pod certificate paths
+(`/certs/tls.crt`, `/certs/tls.key`, `/certs-ca/ca-bundle.pem`) exist inside
+the pod, but there is no tool in the image to use them.
+
+Verify peer mTLS from the application's own observable behavior instead:
+
 ```sh
-# From a GossipGrid pod, make an mTLS request to another pod's peer endpoint.
-# The per-pod certificate is at /certs/tls.crt, the key at /certs/tls.key,
-# and the trust bundle at /certs-ca/ca-bundle.pem.
-kubectl -n gossipgrid exec gossipgrid-0 -- \
-  curl -s --cert /certs/tls.crt --key /certs/tls.key \
-  --cacert /certs-ca/ca-bundle.pem \
-  https://gossipgrid-1.gossipgrid-headless.gossipgrid.svc.cluster.local:8443/internal/status
+# 1. Peer connection health from the application logs: every replica should
+#    report established, authorized peer connections and NO TLS/mTLS errors.
+for i in 0 1 2 3 4; do
+  echo "=== gossipgrid-$i ==="
+  kubectl -n gossipgrid logs gossipgrid-$i | grep -iE "mtls|tls|peer.*(error|fail|reject|unauthorized)" | tail -20
+done
+# Expected: peer connections established; no handshake failures, no
+# certificate errors, no unauthorized-identity rejections.
+
+# 2. Cross-replica evidence: the cluster view (authenticated web UI ->
+#    GET /api/clusterview) aggregates each peer's GET /internal/status over
+#    mTLS. If the cluster view shows every peer as reachable/observed (not
+#    "unreachable"), the mTLS peer path is working end-to-end. Open
+#    https://<publicFQDN>, log in, and inspect the cluster view.
 ```
 
-**PASS criteria:** the request returns 200 with the peer's status JSON (node ID
-`gossipgrid-1`, version, etc.). The mTLS handshake succeeds (TLS 1.3, mutual
-auth, identity authorized). Check the application log for any mTLS errors.
+**PASS criteria:** the application logs show established, authorized peer
+connections with no TLS errors on all 5 replicas, AND the cluster view reports
+every peer as observed/reachable (proving the mTLS `/internal/status` fetch
+succeeded from every replica to every peer). The mTLS handshake is TLS 1.3
+with mutual authentication and per-pod identity authorization.
 
-**Negative test (verify identity authorization):** attempt an mTLS request with
-a certificate for the wrong pod identity (e.g. a cert for `gossipgrid-99` or a
-cert from a different StatefulSet). The handshake should be **rejected**
-(403 or connection reset) because the identity check fails.
+**Negative test (verify identity authorization):** a certificate for the wrong
+pod identity (e.g. `gossipgrid-99` or a cert from a different StatefulSet)
+must be **rejected** (403 or connection reset). This negative path is covered
+by the repository's real-mTLS Go test suite (identity-authorization
+regressions in `internal/peertls`); it is not reproducible from the scratch
+image without issuing a foreign certificate. Record it as verified-by-test-
+suite unless an operator actually performs it from a workstation with a
+client certificate.
 
 ### Test 5: Messages propagate between replicas
 
@@ -234,23 +277,43 @@ shows the creating pod.
 # records. A message deleted from one pod's local store should be
 # re-fetched from a peer that still has it.
 #
-# NOTE: deleting a message from the local SQLite is a manual intervention
-# (not a normal operation). This test validates the anti-entropy
-# reconciliation path.
-kubectl -n gossipgrid exec gossipgrid-2 -- \
-  /bin/sh -c 'sqlite3 /data/gossipgrid.db "DELETE FROM messages WHERE id=\"<message-id>\""' 2>/dev/null || \
-  # The scratch image may not have sqlite3; use the application's API or a
-  # debug container. This is a manual test step.
-  echo "sqlite3 not available in scratch image; use a debug container"
+# NOTE: deleting a message from the local SQLite is a DESTRUCTIVE database
+# modification and a manual intervention (not a normal operation). It requires
+# SEPARATE EXPLICIT AUTHORIZATION before it is performed — record the
+# authorization (who, when, scope) before running the deletion. This test
+# validates the anti-entropy reconciliation path.
+#
+# The production scratch image has NO shell and NO sqlite3, so the deletion
+# CANNOT be performed with `kubectl exec` against the pod. It requires an
+# ephemeral debug container that can reach the pod's storage and carries
+# sqlite3. With a shared PID namespace (--target), the app container's
+# filesystem is reachable via /proc/<pid>/root:
+#
+#   kubectl -n gossipgrid debug -it gossipgrid-2 \
+#     --image=<an-image-that-provides-sqlite3-and-a-shell> \
+#     --target=gossipgrid -- sh
+#   # inside the debug container:
+#   PID=$(pgrep -f gossipgrid | head -1)   # the app process PID
+#   sqlite3 /proc/$PID/root/data/gossipgrid.db \
+#     "DELETE FROM messages WHERE id='<message-id>'"
+#
+# Whether /proc/<pid>/root is accessible depends on the cluster's Pod
+# security policy (restricted policies may block it). If the deletion cannot
+# actually be performed, this test CANNOT be executed — record it as BLOCKED
+# (with the reason), not as PASS. Do NOT substitute a no-op fallback: a test
+# whose mutation step never ran proves nothing about anti-entropy
+# reconciliation.
 
 sleep 45  # allow one anti-entropy cycle (default 30s interval)
 # Re-run the per-pod GET /api/messages and confirm the deleted message is
 # back on gossipgrid-2 (re-fetched from a peer).
 ```
 
-**PASS criteria:** a message deleted from one pod's local store is re-fetched
-by anti-entropy within ~60 seconds (one cycle + fetch delay). The message
-appears on the pod again (idempotent insert — `ON CONFLICT DO NOTHING`).
+**PASS criteria:** a message deleted from one pod's local store (via the debug
+container above — the deletion must have actually occurred) is re-fetched by
+anti-entropy within ~60 seconds (one cycle + fetch delay). The message appears
+on the pod again (idempotent insert — `ON CONFLICT DO NOTHING`). If the
+deletion could not be performed, the test is **BLOCKED**, not PASS.
 
 **Note:** in 7A (lifecycle disabled), anti-entropy is best-effort reconciliation
 within the provisional trust model. This test does NOT validate authoritative
@@ -260,26 +323,43 @@ initial snapshot synchronization or safe genesis.
 
 ```sh
 # Access the public FQDN over HTTPS (the Cilium Gateway terminates TLS).
-# The browser CA must be installed in the trust store (use -k to skip
-# verification for the test; in production, the CA is pre-installed).
-curl -k -s https://<publicFQDN>/
+# Use TRUSTED TLS in normal procedures: the browser CA must be installed in
+# the workstation trust store, or passed explicitly with --cacert. Do NOT use
+# curl -k (which disables verification and proves nothing about the
+# certificate chain) except as a clearly-labelled one-off diagnostic when a
+# trust-store problem is suspected — and record that it was a diagnostic.
+curl --cacert <path-to-browser-CA> -s https://<publicFQDN>/
 # Expected: the GossipGrid web UI (HTML) or a 401 (authentication required).
 #
 # Verify the TLS certificate (the browser cert issued by the Vault browser CA).
-curl -k -s -v https://<publicFQDN>/ 2>&1 | grep -A5 "SSL certificate\|subject\|issuer"
+curl --cacert <path-to-browser-CA> -s -v https://<publicFQDN>/ 2>&1 | grep -A5 "SSL certificate\|subject\|issuer"
 ```
 
 **PASS criteria:** the public FQDN is reachable over HTTPS (443) via the
-Cilium Gateway; the TLS certificate is issued by the Vault browser CA (the
-subject CN / SAN is the public FQDN); the response is the GossipGrid web UI
-or a 401 (authentication required, see Test 8).
+Cilium Gateway **with certificate verification enabled** (trusted CA, not
+`-k`); the TLS certificate is issued by the Vault browser CA (the subject CN /
+SAN is the public FQDN); the response is the GossipGrid web UI or a 401
+(authentication required, see Test 8).
 
 ### Test 8: Web authentication is enforced
 
 ```sh
+# Credential-handling rules for every procedure in this runbook:
+#   - NEVER put the admin password in command arguments (argv): it becomes
+#     visible in `ps` output and shell history. Pass it via a mode-600 file
+#     (shown below) or an interactive hidden read, and delete the file
+#     immediately after use.
+#   - NEVER retain session-cookie files unnecessarily. Create the cookie jar
+#     in a fresh mode-700 temporary directory and delete it (and the
+#     directory) as soon as the test is done — do not leave /tmp/cookies.txt
+#     lying around between runs.
+#   - Use trusted TLS (--cacert with the browser CA, or the system trust
+#     store), not `curl -k`.
+
 # Without a session cookie, the API endpoints should return 401 (authentication
 # required) — not 200 (unauthenticated access).
-curl -k -s -o /dev/null -w "%{http_code}\n" https://<publicFQDN>/api/messages
+curl --cacert <path-to-browser-CA> -s -o /dev/null -w "%{http_code}\n" \
+  https://<publicFQDN>/api/messages
 # Expected: 401 (or 503 if the credential file is not yet loaded — see the
 # fail-closed note below).
 
@@ -287,22 +367,37 @@ curl -k -s -o /dev/null -w "%{http_code}\n" https://<publicFQDN>/api/messages
 # First, log in (POST /login with the admin password — the password is NOT
 # stored in Git or in the K8s Secret; it is only in the credential file's
 # verifier, which is PBKDF2-hashed).
-curl -k -s -c /tmp/cookies.txt -X POST \
-  -H "Content-Type: application/json" \
-  -d '{"password":"<admin-password>"}' \
+#
+# IMPORTANT: the login handler parses a FORM body (ParseForm /
+# FormValue("password")), NOT JSON. A JSON body yields 400 "password is
+# required". Use a form-encoded body. To keep the password out of argv,
+# write it to a mode-600 file and let curl read it from there:
+umask 077
+PWFILE=$(mktemp) && printf '%s' '<admin-password>' > "$PWFILE" && chmod 600 "$PWFILE"
+JAR=$(mktemp -d)/cookies.txt
+curl --cacert <path-to-browser-CA> -s -c "$JAR" -X POST \
+  --data-urlencode "password@$PWFILE" \
+  -o /dev/null -w "%{http_code}\n" \
   https://<publicFQDN>/login
-# Expected: 200 with a session cookie set (the cookie is HttpOnly, Secure,
-# SameSite=Strict; no password or verifier in the cookie).
+shred -u "$PWFILE" 2>/dev/null || rm -f "$PWFILE"
+# Expected: 303 (See Other — the handler redirects to the dashboard on
+# success; it is NOT 200) with a session cookie set (the cookie is HttpOnly,
+# Secure, SameSite=Strict; no password or verifier in the cookie).
 
 # Now, use the cookie to GET /api/messages.
-curl -k -s -b /tmp/cookies.txt https://<publicFQDN>/api/messages
+curl --cacert <path-to-browser-CA> -s -b "$JAR" https://<publicFQDN>/api/messages
 # Expected: 200 with the message list.
+
+# Cleanup: remove the session-cookie file and its directory when the test is
+# complete (do not retain them).
+rm -f "$JAR" && rmdir "$(dirname "$JAR")"
 ```
 
 **PASS criteria:** unauthenticated requests to `/api/messages` return 401 (or
-503 if the credential file is not yet loaded — fail-closed); authenticated
-requests (with a valid session cookie) return 200. The `/healthz` and `/readyz`
-endpoints are always unauthenticated (200).
+503 if the credential file is not yet loaded — fail-closed); a successful
+login returns **303** (See Other redirect to the dashboard) with a session
+cookie; authenticated requests (with a valid session cookie) return 200. The
+`/healthz` and `/readyz` endpoints are always unauthenticated (200).
 
 **Fail-closed note:** if the `gossipgrid-auth` K8s Secret is not yet
 provisioned by VSO, authenticated requests return 503 (fail-closed — no
@@ -325,8 +420,9 @@ for i in 0 1 2 3 4; do
   PF_PID=$!
   sleep 1
   echo "=== gossipgrid-$i ==="
-  # Use the SAME session cookie (from Test 8) on each pod.
-  curl -s -b /tmp/cookies.txt http://localhost:18080/api/messages -o /dev/null -w "HTTP %{http_code}\n"
+  # Use the SAME session cookie (the Test 8 jar, $JAR — obtain it per the
+  # Test 8 credential rules; remove it when the test is done) on each pod.
+  curl -s -b "$JAR" http://localhost:18080/api/messages -o /dev/null -w "HTTP %{http_code}\n"
   kill $PF_PID
 done
 ```
@@ -361,7 +457,17 @@ kubectl -n gossipgrid get pods -l app.kubernetes.io/name=gossipgrid -o wide
 **PASS criteria:** after the Vault write, the `gossipgrid-auth` Secret's
 resourceVersion changes (VSO updated it); the pod logs show a credential reload
 (new generation loaded); the pod restart count does NOT increase (no restart).
-The new password works (login with the new password returns 200).
+The new password works (login with the new password returns **303** — the
+successful-login redirect — see Test 8).
+
+> **Credential-handling caution (Test 10 step 2):** `vault kv put ... admin="$(cat <new>)"`
+> expands the credential file content into the `vault` process's argv, where it
+> is briefly visible in `ps` output and is retained in shell history. Prefer an
+> input method that keeps the secret out of argv (an interactive Vault session,
+> or a file/stdin input if your Vault CLI version supports one); if command
+> substitution is unavoidable, treat the shell as sensitive: clear the command
+> from history afterwards and delete the temporary credential file
+> (`shred -u` or equivalent) as soon as the write succeeds.
 
 ### Test 11: Old credentials and sessions are rejected after each replica adopts the new generation
 
@@ -370,20 +476,23 @@ The new password works (login with the new password returns 200).
 # IMMEDIATELY once a replica loads the new generation (no overlap window —
 # generation binding).
 #
-# 1. Get a session cookie with the OLD password (before rotation) — if you
-#    still have it from Test 8/9.
+# 1. Get a session cookie with the OLD password (before rotation) — the old
+#    jar from Test 8/9 ($JAR), obtained per the Test 8 credential rules. Do
+#    not retain extra cookie copies beyond what this test needs; remove them
+#    when done.
 # 2. After rotation, use the OLD session cookie on each replica.
 for i in 0 1 2 3 4; do
   kubectl -n gossipgrid port-forward pod/gossipgrid-$i 18080:8080 &
   PF_PID=$!
   sleep 1
   echo "=== gossipgrid-$i (old session) ==="
-  curl -s -b /tmp/old-cookies.txt http://localhost:18080/api/messages -o /dev/null -w "HTTP %{http_code}\n"
+  curl -s -b "$JAR" http://localhost:18080/api/messages -o /dev/null -w "HTTP %{http_code}\n"
   kill $PF_PID
 done
 #
-# 3. Get a new session cookie with the NEW password and verify it works on
-#    all replicas.
+# 3. Get a new session cookie with the NEW password (per the Test 8 credential
+#    rules — password via a mode-600 file, disposable jar) and verify it works
+#    on all replicas.
 ```
 
 **PASS criteria:** the old-generation session cookie returns 401 (rejected) on
@@ -427,7 +536,11 @@ done
 
 **PASS criteria:** `/healthz` returns 200 on all 5 pods (the HTTP event loop is
 alive); `/readyz` returns 200 on all 5 pods (in 7A with lifecycle disabled,
-/readyz returns 200 once the listeners are up). The pod Conditions show
+/readyz returns 200 once the listeners are up — **this expectation is
+historical**: in the current canonical lifecycle-enabled deployment, `/readyz`
+additionally requires lifecycle authorization, returning 503 until the
+replica reaches READY or DEGRADED, and with initial synchronization enabled it
+also requires the initial-sync barrier to be complete). The pod Conditions show
 `Ready: True`. The pods are not being restarted by the liveness probe (a peer
 outage does NOT trigger a restart storm — the liveness probe only checks
 /healthz).
@@ -436,21 +549,21 @@ outage does NOT trigger a restart storm — the liveness probe only checks
 
 ```sh
 # The peer mTLS endpoints (/internal/status, /internal/messages,
-# /internal/sync/*) are registered ONLY on the peer listener (port 8443, TLS
-# 1.3, mTLS) and are NOT registered on the public router (port 8080). They
-# are not exposed through the public Gateway.
+# /internal/telemetry, /internal/sync/*) are registered ONLY on the peer
+# listener (port 8443, TLS 1.3, mTLS) and are NOT registered on the public
+# router (port 8080). They are not exposed through the public Gateway.
 #
 # 1. Try to reach /internal/status on the public FQDN (port 443, via the
 #    Gateway). It should NOT be reachable (the public router does not
-#    register /internal/*).
-curl -k -s -o /dev/null -w "%{http_code}\n" https://<publicFQDN>/internal/status
+#    register /internal/*). Use trusted TLS (--cacert), not -k.
+curl --cacert <path-to-browser-CA> -s -o /dev/null -w "%{http_code}\n" https://<publicFQDN>/internal/status
 # Expected: 404 (not found on the public router) — NOT 200.
 #
 # 2. Try to reach the peer port (8443) from outside the cluster (via the
 #    public FQDN). The peer port is NOT exposed through the Gateway (only
 #    port 443 -> 8080 is routed). The peer Service is a headless ClusterIP
 #    (no external access).
-curl -k -s -o /dev/null -w "%{http_code}\n" https://<publicFQDN>:8443/internal/status
+curl --cacert <path-to-browser-CA> -s -o /dev/null -w "%{http_code}\n" https://<publicFQDN>:8443/internal/status
 # Expected: connection refused (the peer port is not exposed externally).
 #
 # 3. Verify the NetworkPolicy restricts the peer port to GossipGrid pods only
@@ -494,9 +607,11 @@ fetches missing messages from peers that still have them.
 
 This is **NOT** an authoritative initial snapshot synchronization, safe
 operator-controlled one-time genesis, or lifecycle readiness gating guarantee.
-Those capabilities belong to Milestones 5B (Kubernetes metadata provider,
-initial snapshot transfer, snapshot-source eligibility) and 7B (lifecycle-aware
-staging).
+Those capabilities exist in the codebase (Milestone 5B — Kubernetes metadata
+provider, initial snapshot transfer, snapshot-source eligibility — is
+implemented and was exercised in-cluster by Stage 3E), but they are **not
+active in this lifecycle-disabled staging phase**; enabling and accepting them
+in staging is Milestone 7B scope (with 5C operator recovery).
 
 **Do not claim** that a replaced pod "safely re-syncs from an authoritative
 snapshot" in 7A. The actual behavior is: the new pod starts with an empty

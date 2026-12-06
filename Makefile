@@ -169,6 +169,26 @@ test: ## Run all Go tests (unit and integration)
 test-race: ## Run all Go tests (unit and integration) with race detection
 	$(GOFIPS140_ENV) CGO_ENABLED=1 go test -tags $(GO_TAGS) -race -timeout $(GO_TEST_TIMEOUT) ./...
 
+# test-browser runs the frontend behavioral suite (real headless Chrome via
+# the CDP harness in internal/web/testdata/frontend) with browser testing
+# REQUIRED: GOSSIPGRID_REQUIRE_BROWSER_TESTS=1 turns every prerequisite check
+# into a failure (missing/unsupported Node.js >= 22, missing Chrome/Chromium,
+# harness launch failure, missing/malformed/incomplete results — the result
+# set must contain exactly the 50 harness-defined scenarios with unique
+# nonempty names, so a truncated all-passing file never passes — and failed
+# scenarios). -count=1 forces a FRESH execution: a cached "ok" result from an
+# earlier run must not stand in for the required gate. This is the target CI
+# uses as the browser gate (GitHub browser-tests job); plain `make test` /
+# `make qa` keep the optional skip behavior so backend developers do not need
+# Chrome. The policy regression tests (TestBrowserTestPolicy,
+# TestBrowserScenarioResultValidation) run alongside the suite.
+.PHONY: test-browser
+test-browser: ## Run the frontend browser behavioral suite with prerequisites REQUIRED (fails on missing Node.js/Chrome)
+	$(call check_tool,node,install Node.js >= 22: https://nodejs.org)
+	GOSSIPGRID_REQUIRE_BROWSER_TESTS=1 $(GOFIPS140_ENV) CGO_ENABLED=1 go test \
+		-tags $(GO_TAGS) -count=1 -timeout 10m -v \
+		-run 'TestFrontendBehavioralChrome|TestBrowserTestPolicy|TestBrowserScenarioResultValidation' ./internal/web/
+
 # test-evidence runs the GossipGrid Stage 3E operator utility functional tests
 # (scripts/test_gossipgrid_3e_evidence.py) against local HTTP fixtures and
 # doubles that replace subprocess execution. It uses only the Python 3
@@ -207,12 +227,35 @@ security: ## Run gosec security scan (fails on actionable findings)
 	$(call check_tool,gosec,go install github.com/securego/gosec/v2/cmd/gosec@latest)
 	gosec ./...
 
-# Markdown linting uses the .markdownlint.yml configuration explicitly (no
+# security-deps runs the official Go vulnerability checker (govulncheck):
+# unlike the gosec static lint (make security), it matches the module graph
+# and call traces against the known-vulnerability database
+# (https://vuln.go.dev). It FAILS (non-zero exit) only when a vulnerable
+# symbol is REACHABLE from the code under analysis; module-level findings
+# without a call trace are reported but do not fail the gate.
+#
+# The analysis uses the SAME build configuration as the production application
+# build (make build): GOFIPS140 from FIPS_MODULE, CGO_ENABLED=1, and the
+# sqlite_omit_load_extension build tag — a vulnerability reachable only in
+# the production build configuration must be visible to this gate.
+#
+# Unlike the other qa targets, this one requires network access to fetch the
+# vulnerability database (cached in the Go module cache afterwards). It is
+# deliberately NOT part of `make qa` (qa stays offline-capable); CI runs it
+# as an explicit step (GitHub static-checks job, GitLab qa job).
+#
+# Pinned tool version: govulncheck v1.10.0 (golang.org/x/vuln v1.10.0).
+.PHONY: security-deps
+security-deps: ## Run govulncheck known-vulnerability assessment (needs network for the vuln DB)
+	$(call check_tool,govulncheck,go install golang.org/x/vuln/cmd/govulncheck@v1.10.0)
+	$(GOFIPS140_ENV) CGO_ENABLED=1 govulncheck -tags $(GO_TAGS) ./...
+
+# Markdown linting uses the .markdownlint-cli2.yml configuration explicitly (no
 # auto-discovery) and --no-cache (no generated cache file). docs-lint is the
 # read-only check used by qa; docs-fix-preview only shows the fixes --fix would
 # apply without modifying any file (goldmark-lint v0.6.3 `--fix` mangles literal
 # angle-bracket placeholders, so fixes are never applied automatically).
-MD_LINT_CONFIG := .markdownlint.yml
+MD_LINT_CONFIG := .markdownlint-cli2.yml
 
 # Architecture diagrams: docs/diagrams/*.mmd are the authoritative Mermaid
 # sources, each rendered to a pair of outputs under docs/diagrams/generated/:

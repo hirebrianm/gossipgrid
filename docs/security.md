@@ -14,9 +14,17 @@ with per-pod certificates confirmed, browser HTTPS access through the shared Cil
 Vault-managed credentials loaded, the Go FIPS module enabled in the running application, Kubernetes
 NetworkPolicy and CiliumNetworkPolicy protections deployed, and non-root container configuration in place.
 The **remaining acceptance tests** (cross-replica convergence, recovery after pod replacement, live
-password rotation, fault tolerance) are pending. The M5A lifecycle functionality is implemented in code but
-**intentionally disabled** in the current M7A Kubernetes staging deployment
-(`GOSSIPGRID_LIFECYCLE_ENABLED=false`) because the 7A deployment predates the M5B lifecycle-enabled rollout.
+password rotation, fault tolerance) are pending. The **historical Milestone 7A deployment** ran with
+the M5A lifecycle functionality **intentionally disabled** (`GOSSIPGRID_LIFECYCLE_ENABLED=false`)
+because it predates the M5B lifecycle-enabled rollout. The **current canonical deployment** —
+successfully exercised in Kubernetes on 2026-12-04 (CST) at application revision
+`aea7ef4fcd93f519bf9a870190574a62681373c1` (image digest
+`sha256:559d2921a275ceece0cc13ebef1e7f0043c50af1f78c7aa8ecfe317b50fe3d33`), namespace `gossipgrid`,
+hostname `gossipgrid.k8s.lan` — runs with **lifecycle enforcement and initial synchronization
+enabled**: five READY replicas with zero restarts, operator-controlled genesis grant and finalization
+succeeded, all five replicas observed over mTLS, and epoch consistency displayed. See the
+[canonical deployment record](kubernetes-deployment.md#canonical-deployment-record-2026-12-04).
+**Full Milestone 7B acceptance remains outstanding**, as does live Stage 2 telemetry verification.
 Milestone 5B is **implemented, committed, and CI-validated** (the exercised reconstruction workflow is
 cluster-verified via Stage 3E). Stages 0 (read-only Kubernetes metadata provider), 1A (Kubernetes genesis grant),
 1B (operator-authorized genesis finalization), 2 (bootstrap replication admission),
@@ -750,7 +758,9 @@ Adapt it after review; it is not copied into the initial documentation-only comm
 
 ## Security exercises and verification status
 
-The following security controls are **deployed in the staging cluster** (Milestone 7A) but have not yet been
+The following security controls are **deployed in the staging cluster** (the historical Milestone 7A
+deployment; the current canonical deployment is lifecycle-enabled — see the
+[canonical deployment record](kubernetes-deployment.md#canonical-deployment-record-2026-12-04)) but have not yet been
 exhaustively verified through dedicated security testing:
 
 - **Kubernetes NetworkPolicy** restricting peer traffic and ingress (deployed; verification testing pending).

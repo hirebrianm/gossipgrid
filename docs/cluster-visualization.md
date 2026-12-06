@@ -1,9 +1,18 @@
-# Cluster Visualization and Observability (Milestone 6B — proposed design)
+# Cluster Visualization and Observability (Milestone 6B)
 
 **Status:** Stage 1 implemented and locally tested, corrected after architect review, and
-final-targeted corrections applied (2026-12-04); not cluster-verified and not marked fully
-accepted. This document defines the design for a
-cluster-wide view that composes per-replica diagnostics into a single operator-facing dashboard. It is
+final-targeted corrections applied (2026-12-04); Stage 2 implemented and locally tested
+(2026-12-05, including architect-review corrections). Stage 1 was **successfully exercised in the
+canonical lifecycle-enabled Kubernetes deployment on 2026-12-04 (CST)** (application revision
+`aea7ef4fcd93f519bf9a870190574a62681373c1`; image digest
+`sha256:559d2921a275ceece0cc13ebef1e7f0043c50af1f78c7aa8ecfe317b50fe3d33`; see the
+[canonical deployment record](kubernetes-deployment.md#canonical-deployment-record-2026-12-04)).
+Stage 2 is **not** cluster-verified (live Stage 2 telemetry acceptance is outstanding — see
+[stage-2-telemetry-acceptance.md](stage-2-telemetry-acceptance.md)). Neither stage is marked fully
+accepted; full Milestone 7B acceptance remains outstanding. Stages 3–4 remain designed but not
+implemented. This document defines the
+design for a cluster-wide view that composes per-replica diagnostics into a single operator-facing
+dashboard. It is
 **not** a new authorization mechanism, **not** a new transport, and **not** a new synchronization
 engine — it reuses the existing `GET /api/diagnostics` endpoint, the private peer
 `GET /internal/status` endpoint, and the existing discovery snapshot.
@@ -12,8 +21,13 @@ engine — it reuses the existing `GET /api/diagnostics` endpoint, the private p
 
 Stage 1 is implemented and locally tested. This section is the authoritative description of the
 shipped behavior; where a design section below describes a proposal that differs from what
-shipped, this section prevails. Stage 1 has **not** been exercised in a live Kubernetes cluster
-and is **not** marked fully accepted.
+shipped, this section prevails. Stage 1 was **successfully exercised in the canonical
+lifecycle-enabled Kubernetes deployment on 2026-12-04 (CST)** at application revision
+`aea7ef4fcd93f519bf9a870190574a62681373c1` (image digest
+`sha256:559d2921a275ceece0cc13ebef1e7f0043c50af1f78c7aa8ecfe317b50fe3d33`): all five replicas
+were observed through the cluster view over peer mTLS and epoch consistency was displayed (see the
+[canonical deployment record](kubernetes-deployment.md#canonical-deployment-record-2026-12-04)).
+Stage 1 is **not** marked fully accepted: full Milestone 7B acceptance remains outstanding.
 
 ### Production wiring and identity
 
@@ -215,7 +229,8 @@ Eight explicit outcomes, never collapsed into a single "unreachable" bucket: `ob
 - Frontend behavioral tests execute the real `app.js` in headless Chrome over the DevTools
   protocol with zero npm dependencies (prerequisites: Node ≥ 22 and a Chrome/Chromium binary,
   overridable via `CHROME_PATH` / `GOSSIPGRID_CHROME`; the suite skips with an explicit reason
-  when either is missing). Twenty-four scenarios cover login feedback and duplicate-submission
+  when either is missing). The Stage 1 suite defined twenty-four scenarios covering login
+  feedback and duplicate-submission
   guarding, rendering and legend, layout adaptation and fit, identity-stable positions, missing
   and blocked replicas, degraded coloring, selection preservation, keyboard access, explicit
   unknown rendering, partial/stale warnings, refresh-failure snapshot retention, overlapping
@@ -227,8 +242,11 @@ Eight explicit outcomes, never collapsed into a single "unreachable" bucket: `ob
 - Visual acceptance: ten screenshots of the real embedded static assets rendered against
   clearly-labelled **synthetic fixture data** (never live Kubernetes observations), captured
   under the work directory and inspected individually.
-- **Not verified:** live Kubernetes rendering of the cluster view. No in-cluster acceptance is
-  claimed for Stage 1.
+- **Not verified:** nothing further for Stage 1 beyond the 2026-12-04 canonical-deployment
+  exercise — full Milestone 7B acceptance (including the in-cluster acceptance checks of
+  [stage-2-telemetry-acceptance.md](stage-2-telemetry-acceptance.md) for Stage 2 telemetry) is
+  **not** claimed. (The Stage 1 browser suite has since grown to 50 scenarios with the Stage 2
+  messages/telemetry coverage — see [testing.md](testing.md).)
 
 ## Motivation
 
@@ -562,7 +580,7 @@ deliverables and acceptance criteria below:
     (`committed` per batch, `complete` at sweep end) with correctly named typed counts — the
     synchronized-peer count is a typed field, never a records-retained field;
   - `lifecycle` — committed state transitions via a post-commit hook (never for rejected
-    transitions) with a bounded, deliberately selected reason-code vocabulary (eight codes;
+    transitions) with a bounded, deliberately selected reason-code vocabulary (ten codes;
     the raw internal reason string is never passed through);
   - `initial_sync` — initial-synchronization barrier completion (one-shot on the
     pending→complete flip) with the synchronized-peer count.
@@ -806,13 +824,18 @@ production p99 evidence remains unverified).
   counters); bounded collection (the telemetry must not block or interfere with replication
   correctness — a slow consumer is dropped, not queued unboundedly); slow-consumer handling
   (when the buffer is full, new events are dropped and the counter increments, no back-pressure
-  on the replication path); authenticated read-only access (telemetry is served under the
+  on the replication path) *[superseded — the shipped behavior is rolling retention: a full ring
+  overwrites the OLDEST retained event with `evicted_capacity` accounting; the non-blocking
+  producer still drops on contention with `dropped_contention` accounting — see the Stage 2
+  implementation notes above]*; authenticated read-only access (telemetry is served under the
   existing M6 authentication); explicit resource budgets (max buffer size, max event size,
   max retention window — all configurable and bounded); graceful degradation (when telemetry
   is unavailable or the buffer is full, the UI shows "telemetry unavailable" rather than
   fabricating data).
 - **Acceptance criteria:** No event buffer exceeds its configured size under sustained load;
-  dropped-event count is accurate (unit test: fill the buffer, verify the drop counter);
+  dropped-event count is accurate (unit test: fill the buffer, verify the drop counter)
+  *[superseded — the shipped regression tests fill the ring and verify the capacity-eviction
+  (`evicted_capacity`) accounting, per the implementation notes above]*;
   no message bodies or credentials are ever included in telemetry events (code review +
   static analysis); the replication path's p99 latency is not measurably degraded by telemetry
   collection (benchmarks before/after); the UI correctly shows dropped events and "unknown"
@@ -835,6 +858,16 @@ production p99 evidence remains unverified).
   FetchBootstrapBaseline result (inserted, already-present, expired, conflict counts); the
   visualization works identically when lifecycle is disabled (no lifecycle-specific fields
   are required).
+- **Known identity-vocabulary caveat (Stage 2 implementation, carried into Stage 3):** peer
+  identity is NOT a single vocabulary across telemetry producers. The anti-entropy engine's
+  per-peer bookkeeping key (`peerKey` in `internal/antientropy`) is the canonical pod identity
+  when known, but falls back to the full DNS expected identity when `PeerTarget.PodIdentity`
+  is empty (before discovery has confirmed a pod identity). The same logical peer can
+  therefore appear under two spellings (short pod name vs full DNS FQDN) depending on when
+  the event was recorded. This is deliberate and bounded (never a raw network address), and
+  changing the recorded identity now would alter the Stage 2 contract; Stage 3 correlation
+  must canonicalize both spellings through the same identity canonicalization the cluster
+  view uses for membership, and must never treat the two spellings as distinct peers.
 
 #### Stage 4 — Lifecycle and resilience visualization
 
@@ -866,8 +899,11 @@ production p99 evidence remains unverified).
   `peertls.Client`).
 - **M5B Stage 2** (bootstrap admission) — **not** a dependency. The cluster view does not
   interact with bootstrap; it is pure observability.
-- **M7A** (Kubernetes deployment) — the cluster view works in the staging cluster without any
-  additional configuration; no new Helm values are required.
+- **M7A** (Kubernetes deployment) — the cluster view (Stage 1) works in the staging cluster
+  without any additional configuration and required no new Helm values (exercised in the canonical
+  lifecycle-enabled deployment, 2026-12-04); Stage 2 telemetry adds
+  the opt-in `telemetry.enabled` / `telemetry.capacity` / `telemetry.retention` Helm values
+  (disabled by default), so a telemetry-enabled deployment sets them explicitly.
 
 ## ADR
 

@@ -29,3 +29,6 @@ M6_SECURITY_CORRECTIONS_REPORT.md
 .DS_Store
 *.swp
 *~
+
+# Local Qwen workspace
+/.qwen/

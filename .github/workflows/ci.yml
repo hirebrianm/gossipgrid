@@ -5,11 +5,20 @@
 # FIPS-enabled builds by default (FIPS_MODULE=v1.0.0).
 #
 # Job structure (concurrent unless gated):
-#   static-checks  — fmt, vet, lint, security, docs, diagrams, helm, deploy checks
-#   go-tests       — go test ./... (unit + integration)
-#   go-tests-race  — go test -race ./... (unit + integration under race detector)
+#   static-checks  — fmt, vet, lint, security (gosec), security-deps
+#                    (govulncheck), docs, diagrams, helm, deploy checks
+#   go-tests       — go test ./... (unit + integration; browser suite skipped)
+#   go-tests-race  — go test -race ./... (unit + integration under race detector;
+#                    browser suite skipped)
+#   browser-tests  — REQUIRED frontend behavioral suite (make test-browser):
+#                    Node.js >= 22 and Chrome are provisioned/verified
+#                    explicitly; missing prerequisites, launch failure, or
+#                    failed scenarios fail the job. This is the one required
+#                    browser gate; the general test jobs set
+#                    GOSSIPGRID_SKIP_BROWSER_TESTS=1 so the suite is not run
+#                    redundantly in every job.
 #   tools          — Python utility tests, version-injection, pipefail, coverage expansion
-#   build          — gated on all four above; compiles the binary and uploads it
+#   build          — gated on all five above; compiles the binary and uploads it
 #
 # All jobs share the same Makefile targets (no duplicated implementation in YAML).
 # No `make qa` aggregate is run in CI: the constituent checks are the jobs themselves.
@@ -39,8 +48,10 @@ permissions:
 
 env:
   GO_VERSION: "1.27"
+  NODE_VERSION: "22"
   GOLANGCI_LINT_VERSION: "v2.15.0"
   GOSEC_VERSION: "v2.30.0"
+  GOVULNCHECK_VERSION: "v1.10.0"
   GOLDMARK_LINT_VERSION: "v0.6.3"
   FIPS_MODULE: "v1.0.0"
 
@@ -73,19 +84,30 @@ jobs:
         run: |
           go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}
           go install github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}
+          go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}
           go install github.com/mrueg/goldmark-lint/cmd/goldmark-lint@${GOLDMARK_LINT_VERSION}
 
       - name: Run static checks
+        # security-deps is the known-vulnerability gate (govulncheck): it
+        # matches the module graph and call traces against vuln.go.dev and
+        # fails only on REACHABLE vulnerabilities. Complements the gosec
+        # static lint (make security); the two are not interchangeable.
         run: |
           start=$SECONDS
           rc=0
-          make fmt-check vet lint security docs-lint diagrams-check helm-lint deploy-checks || rc=$?
+          make fmt-check vet lint security security-deps docs-lint diagrams-check helm-lint deploy-checks || rc=$?
           echo "static-checks: $(( SECONDS - start ))s (exit $rc)"
           exit "$rc"
 
   go-tests:
     name: Go tests (unit + integration)
     runs-on: ubuntu-latest
+    env:
+      # The frontend browser behavioral suite runs exactly once per pipeline,
+      # in the required browser-tests job. Skip it here even though the
+      # runner's prerequisites may happen to be present, so the suite is not
+      # executed redundantly in every job.
+      GOSSIPGRID_SKIP_BROWSER_TESTS: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -113,6 +135,10 @@ jobs:
   go-tests-race:
     name: Go tests (race detector)
     runs-on: ubuntu-latest
+    env:
+      # See go-tests: the browser behavioral suite is gated once, in the
+      # browser-tests job; skipped here to avoid redundant execution.
+      GOSSIPGRID_SKIP_BROWSER_TESTS: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -135,6 +161,55 @@ jobs:
           rc=0
           make test-race || rc=$?
           echo "go-tests-race: $(( SECONDS - start ))s (exit $rc)"
+          exit "$rc"
+
+  browser-tests:
+    name: Browser behavioral tests (required)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install CGO dependencies
+        # The internal/web test binary links the CGO SQLite driver, so the
+        # compiler and SQLite dev headers must be present.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libsqlite3-dev
+
+      - name: Set up Node.js
+        # actions/setup-node v7.1.0 — provisions the Node.js runtime required
+        # by the CDP harness (>= 22 for the built-in WebSocket client).
+        # Explicitly provisioned; the harness does not rely on runner-image
+        # defaults, and `make test-browser` fails the suite when the Node.js
+        # version is missing or unsupported.
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Verify browser prerequisites
+        # Verify the runner provides a usable Chrome rather than assuming the
+        # image default. The required browser-test mode fails the suite when
+        # Chrome is missing or cannot launch.
+        run: |
+          node --version
+          google-chrome --version || { echo "ERROR: Google Chrome is not available on this runner; the required browser gate cannot run"; exit 1; }
+
+      - name: Run browser behavioral tests (required)
+        # GOSSIPGRID_REQUIRE_BROWSER_TESTS=1 (set by the Makefile target)
+        # turns every prerequisite and result check into a hard failure.
+        run: |
+          start=$SECONDS
+          rc=0
+          make test-browser || rc=$?
+          echo "browser-tests: $(( SECONDS - start ))s (exit $rc)"
           exit "$rc"
 
   tools:
@@ -166,7 +241,7 @@ jobs:
   build:
     name: Build binary
     runs-on: ubuntu-latest
-    needs: [static-checks, go-tests, go-tests-race, tools]
+    needs: [static-checks, go-tests, go-tests-race, browser-tests, tools]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

@@ -28,10 +28,30 @@ import (
 // assets from the Go embed FS together with switchable fixture API
 // responses and request counters.
 //
-// Prerequisites (documented; the test SKIPS with an explicit reason when
-// they are absent):
+// Prerequisites (documented):
 //   - Node.js >= 22 on PATH (built-in WebSocket client; no npm packages)
 //   - Google Chrome or Chromium (CHROME_PATH / GOSSIPGRID_CHROME override)
+//
+// Prerequisite policy (three modes, selected by environment):
+//
+//   - OPTIONAL (default, both variables unset/empty): the test SKIPS with an
+//     explicit reason when a prerequisite is absent, so backend developers do
+//     not need Chrome. When prerequisites ARE present the suite runs.
+//   - REQUIRED (GOSSIPGRID_REQUIRE_BROWSER_TESTS set to a true value): the
+//     prerequisites are mandatory — missing or unsupported Node.js, missing
+//     Chrome/Chromium, harness launch failure, missing/malformed/incomplete
+//     (truncated, empty, or duplicated-name) results, or failed scenarios all
+//     FAIL the test. CI sets this in the dedicated browser-tests job that
+//     gates the build.
+//   - SKIPPED (GOSSIPGRID_SKIP_BROWSER_TESTS set to a true value): the test
+//     skips even when prerequisites are present. CI sets this in the general
+//     test jobs so the behavioral suite runs exactly once per pipeline (in
+//     the required job) instead of redundantly.
+//
+// Values parse as Go booleans ("1", "t", "true", "TRUE", ...). Setting both
+// variables to true values is a contradiction and fails the test; a malformed
+// value is itself an error in every mode (a typo must not silently downgrade
+// a required gate to a skip). See .github/workflows/ci.yml for usage.
 //
 // The harness scenario list lives in testdata/frontend/harness.mjs; each
 // scenario asserts on actually rendered browser state.
@@ -801,15 +821,251 @@ func findChromeForTests() (string, bool) {
 	return "", false
 }
 
+// browserTestMode is the prerequisite policy selected by environment for
+// TestFrontendBehavioralChrome (see the policy comment at the top of this
+// file and browserTestPolicy for the variable semantics).
+type browserTestMode int
+
+const (
+	// browserTestOptional runs the suite when prerequisites are available and
+	// skips (with an explicit reason) when they are not. The default.
+	browserTestOptional browserTestMode = iota
+	// browserTestRequired makes every prerequisite mandatory: any absence,
+	// harness failure, missing/malformed/empty results, or failed scenario
+	// fails the test.
+	browserTestRequired
+	// browserTestSkipped skips the suite unconditionally, even when
+	// prerequisites are available (used where the suite runs exactly once
+	// elsewhere in the same pipeline).
+	browserTestSkipped
+)
+
+func (m browserTestMode) String() string {
+	switch m {
+	case browserTestOptional:
+		return "optional"
+	case browserTestRequired:
+		return "required"
+	case browserTestSkipped:
+		return "skipped"
+	default:
+		return fmt.Sprintf("unknown(%d)", int(m))
+	}
+}
+
+// parseBrowserTestFlag parses one policy environment variable: unset or empty
+// means false; otherwise the value must parse as a Go boolean. An unparseable
+// value is an error so a misconfigured gate is never silently misread.
+func parseBrowserTestFlag(name, value string) (bool, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false, nil
+	}
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s=%q is not a valid boolean (use 1/0, t/f, true/false, TRUE/FALSE)", name, value)
+	}
+	return parsed, nil
+}
+
+// browserTestPolicy resolves the prerequisite policy from the environment.
+// Setting both GOSSIPGRID_REQUIRE_BROWSER_TESTS and
+// GOSSIPGRID_SKIP_BROWSER_TESTS to true values is a contradiction and is
+// reported as an error.
+func browserTestPolicy() (browserTestMode, error) {
+	required, err := parseBrowserTestFlag("GOSSIPGRID_REQUIRE_BROWSER_TESTS", os.Getenv("GOSSIPGRID_REQUIRE_BROWSER_TESTS"))
+	if err != nil {
+		return browserTestOptional, err
+	}
+	skip, err := parseBrowserTestFlag("GOSSIPGRID_SKIP_BROWSER_TESTS", os.Getenv("GOSSIPGRID_SKIP_BROWSER_TESTS"))
+	if err != nil {
+		return browserTestOptional, err
+	}
+	if required && skip {
+		return browserTestOptional, fmt.Errorf("GOSSIPGRID_REQUIRE_BROWSER_TESTS and GOSSIPGRID_SKIP_BROWSER_TESTS are both true; contradictory browser-test policy")
+	}
+	switch {
+	case required:
+		return browserTestRequired, nil
+	case skip:
+		return browserTestSkipped, nil
+	default:
+		return browserTestOptional, nil
+	}
+}
+
+// TestBrowserTestPolicy pins the required-versus-optional-versus-skipped
+// prerequisite policy: unset/empty and false values mean optional, true
+// values select the named mode, a malformed value is an error, and setting
+// both required and skip to true is a contradiction.
+func TestBrowserTestPolicy(t *testing.T) {
+	const requireVar = "GOSSIPGRID_REQUIRE_BROWSER_TESTS"
+	const skipVar = "GOSSIPGRID_SKIP_BROWSER_TESTS"
+	cases := []struct {
+		name    string
+		require string // "" means unset
+		skip    string // "" means unset
+		want    browserTestMode
+		wantErr bool
+	}{
+		{name: "unset-is-optional", want: browserTestOptional},
+		{name: "empty-is-optional", require: "", skip: "", want: browserTestOptional},
+		{name: "require-1", require: "1", want: browserTestRequired},
+		{name: "require-true", require: "true", want: browserTestRequired},
+		{name: "require-TRUE", require: "TRUE", want: browserTestRequired},
+		{name: "require-false-is-optional", require: "false", want: browserTestOptional},
+		{name: "skip-1", skip: "1", want: browserTestSkipped},
+		{name: "skip-true", skip: "true", want: browserTestSkipped},
+		{name: "skip-false-is-optional", skip: "FALSE", want: browserTestOptional},
+		{name: "malformed-require", require: "yes", wantErr: true},
+		{name: "malformed-skip", skip: "banana", wantErr: true},
+		{name: "contradiction", require: "1", skip: "1", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(requireVar, tc.require)
+			t.Setenv(skipVar, tc.skip)
+			if tc.require == "" {
+				if err := os.Unsetenv(requireVar); err != nil {
+					t.Fatalf("unsetenv: %v", err)
+				}
+			}
+			if tc.skip == "" {
+				if err := os.Unsetenv(skipVar); err != nil {
+					t.Fatalf("unsetenv: %v", err)
+				}
+			}
+			got, err := browserTestPolicy()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("require=%q skip=%q: expected error, got mode=%v", tc.require, tc.skip, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("require=%q skip=%q: unexpected error: %v", tc.require, tc.skip, err)
+			}
+			if got != tc.want {
+				t.Fatalf("require=%q skip=%q: got mode=%v, want %v", tc.require, tc.skip, got, tc.want)
+			}
+		})
+	}
+}
+
+// --- Harness result completeness validation ---
+
+// expectedBrowserScenarioCount is the number of scenarios the CDP harness
+// (testdata/frontend/harness.mjs) defines. The browser gate treats the
+// result set as complete ONLY when it holds exactly this many uniquely named
+// scenarios: a truncated results file that happens to contain only successful
+// scenarios must never pass. Update this constant together with the harness
+// scenario list (the focused regression
+// TestBrowserScenarioResultValidation pins the validation semantics).
+const expectedBrowserScenarioCount = 50
+
+// browserScenarioResult is one harness scenario result.
+type browserScenarioResult struct {
+	Name   string `json:"name"`
+	Pass   bool   `json:"pass"`
+	Detail string `json:"detail"`
+}
+
+// validateBrowserScenarioResults enforces result-set completeness: exactly
+// expectedBrowserScenarioCount results, every name nonempty, and no duplicate
+// names. A partial (truncated), empty, or duplicated-name result set is an
+// error even when every recorded scenario passed.
+func validateBrowserScenarioResults(results []browserScenarioResult) error {
+	if len(results) != expectedBrowserScenarioCount {
+		return fmt.Errorf("harness reported %d scenarios; the harness defines %d; a partial or truncated result set never passes the browser gate",
+			len(results), expectedBrowserScenarioCount)
+	}
+	seen := make(map[string]int, len(results))
+	for i, r := range results {
+		name := strings.TrimSpace(r.Name)
+		if name == "" {
+			return fmt.Errorf("scenario at index %d has an empty name", i)
+		}
+		if prev, duplicate := seen[name]; duplicate {
+			return fmt.Errorf("duplicate scenario name %q at indices %d and %d", name, prev, i)
+		}
+		seen[name] = i
+	}
+	return nil
+}
+
+// TestBrowserScenarioResultValidation pins the completeness rules the browser
+// gate applies to the harness results file: the exact expected scenario count,
+// unique nonempty names, and rejection of truncated all-passing sets (a
+// results file cut short must not pass merely because everything recorded in
+// it succeeded).
+func TestBrowserScenarioResultValidation(t *testing.T) {
+	names := func(n int) []browserScenarioResult {
+		out := make([]browserScenarioResult, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, browserScenarioResult{Name: fmt.Sprintf("scenario-%03d", i), Pass: true})
+		}
+		return out
+	}
+	t.Run("complete-unique-set-passes", func(t *testing.T) {
+		if err := validateBrowserScenarioResults(names(expectedBrowserScenarioCount)); err != nil {
+			t.Fatalf("complete uniquely-named set rejected: %v", err)
+		}
+	})
+	t.Run("truncated-all-passing-set-fails", func(t *testing.T) {
+		if err := validateBrowserScenarioResults(names(expectedBrowserScenarioCount - 1)); err == nil {
+			t.Fatal("truncated all-passing result set was accepted")
+		}
+	})
+	t.Run("oversized-set-fails", func(t *testing.T) {
+		if err := validateBrowserScenarioResults(names(expectedBrowserScenarioCount + 1)); err == nil {
+			t.Fatal("oversized result set was accepted")
+		}
+	})
+	t.Run("empty-set-fails", func(t *testing.T) {
+		if err := validateBrowserScenarioResults(nil); err == nil {
+			t.Fatal("empty result set was accepted")
+		}
+	})
+	t.Run("duplicate-name-fails", func(t *testing.T) {
+		results := names(expectedBrowserScenarioCount)
+		results[10] = browserScenarioResult{Name: results[3].Name, Pass: true}
+		if err := validateBrowserScenarioResults(results); err == nil {
+			t.Fatal("duplicate scenario name was accepted")
+		}
+	})
+	t.Run("empty-name-fails", func(t *testing.T) {
+		results := names(expectedBrowserScenarioCount)
+		results[7] = browserScenarioResult{Name: "   ", Pass: true}
+		if err := validateBrowserScenarioResults(results); err == nil {
+			t.Fatal("empty scenario name was accepted")
+		}
+	})
+}
+
 // --- The behavioral test ---
 
 func TestFrontendBehavioralChrome(t *testing.T) {
+	mode, modeErr := browserTestPolicy()
+	if modeErr != nil {
+		t.Fatalf("invalid browser-test policy: %v", modeErr)
+	}
+	if mode == browserTestSkipped {
+		t.Skip("frontend behavioral tests explicitly skipped in this job (the suite runs in the required browser-tests CI job)")
+	}
+	required := mode == browserTestRequired
 	node, nodeErr := findNode()
 	if nodeErr != nil {
+		if required {
+			t.Fatalf("required browser testing: %v", nodeErr)
+		}
 		t.Skipf("frontend behavioral tests skipped: %v", nodeErr)
 	}
 	chrome, chromeOK := findChromeForTests()
 	if !chromeOK {
+		if required {
+			t.Fatal("required browser testing: no Chrome/Chromium binary found " +
+				"(install Google Chrome, or set CHROME_PATH / GOSSIPGRID_CHROME)")
+		}
 		t.Skip("frontend behavioral tests skipped: no Chrome/Chromium binary found " +
 			"(install Google Chrome, or set CHROME_PATH / GOSSIPGRID_CHROME)")
 	}
@@ -837,13 +1093,15 @@ func TestFrontendBehavioralChrome(t *testing.T) {
 	if readErr != nil {
 		t.Fatalf("harness produced no results (%v); harness output:\n%s", readErr, output.String())
 	}
-	var results []struct {
-		Name   string `json:"name"`
-		Pass   bool   `json:"pass"`
-		Detail string `json:"detail"`
-	}
+	var results []browserScenarioResult
 	if err := json.Unmarshal(data, &results); err != nil {
 		t.Fatalf("parsing harness results: %v\n%s", err, output.String())
+	}
+	// Result-set completeness is mandatory in every mode (including optional):
+	// a truncated, empty, or duplicated-name result set never passes, even if
+	// every recorded scenario succeeded.
+	if err := validateBrowserScenarioResults(results); err != nil {
+		t.Fatalf("harness result validation failed: %v; harness output:\n%s", err, output.String())
 	}
 
 	failed := 0
@@ -855,12 +1113,11 @@ func TestFrontendBehavioralChrome(t *testing.T) {
 			t.Errorf("FAIL %s: %s", r.Name, r.Detail)
 		}
 	}
-	if len(results) == 0 {
-		t.Fatalf("harness reported no scenarios; output:\n%s", output.String())
-	}
 	if runErr != nil {
 		t.Errorf("harness process: %v; output:\n%s", runErr, output.String())
 	}
+	t.Logf("frontend behavioral suite: %d scenarios executed, %d passed, %d failed (required mode: %v)",
+		len(results), len(results)-failed, failed, required)
 	if failed > 0 {
 		t.Errorf("%d/%d frontend behavioral scenarios failed", failed, len(results))
 	}

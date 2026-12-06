@@ -1,45 +1,124 @@
-GossipGrid deployed (Milestone 7A — lifecycle enforcement DISABLED).
+GossipGrid deployed to namespace {{ .Release.Namespace }}.
 
-Namespace: {{ .Release.Namespace }}
-Replicas:  {{ .Values.replicas }}
-Public FQDN: {{ .Values.publicFQDN }}
+Replicas:     {{ .Values.replicas }}
+Public FQDN:  {{ .Values.publicFQDN }}
+Image:        {{ .Values.image.repository }}:{{ .Values.image.tag }}{{- if .Values.image.digest }}@{{ .Values.image.digest }}{{ end }}
 
-To check pod status:
-  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/name=gossipgrid
+Configuration summary (rendered from the effective Helm values):
 
-To check the headless peer Service DNS records:
-  kubectl -n {{ .Release.Namespace }} get endpoints {{ .Values.peerServiceName }}
-
-To check the web Service:
-  kubectl -n {{ .Release.Namespace }} get service {{ .Values.webServiceName }}
-
-To check the Gateway (if enabled):
-  kubectl -n {{ .Release.Namespace }} get gateway {{ .Values.gateway.name }}
-  kubectl -n {{ .Release.Namespace }} get httproute {{ .Values.gateway.name }}-web
-
-To test the public HTTPS endpoint:
-  curl -k -s https://{{ .Values.publicFQDN }}/healthz
-
-To test peer mTLS (from a GossipGrid pod, using the per-pod certificate):
-  kubectl -n {{ .Release.Namespace }} exec gossipgrid-0 -- \
-    curl -s --cert /certs/tls.crt --key /certs/tls.key \
-    --cacert /certs/ca-bundle.pem \
-    https://gossipgrid-1.{{ include "gossipgrid.peerIdentitySuffix" . }}:{{ .Values.peerPort }}/internal/status
-
-IMPORTANT (Milestone 7A):
-- Lifecycle enforcement is DISABLED (GOSSIPGRID_LIFECYCLE_ENABLED=false).
-  This means the staging phase has REDUCED SAFETY GUARANTEES:
-  - A pod replacement loses its local SQLite data and is re-reconciled
-    by anti-entropy (best-effort, NOT an authoritative-snapshot guarantee).
+{{ if .Values.lifecycle.enabled -}}
+- Lifecycle enforcement: ENABLED.
+  Epoch fencing, snapshot-source eligibility checks, and recovery lockout are
+  active. The metadata source is
+  {{- if .Values.lifecycle.metadataKubernetes.enabled }} the authoritative
+  Kubernetes cluster-metadata ConfigMap
+  "{{ .Values.lifecycle.metadataKubernetes.configMapName }}"
+  {{- else }} the in-process metadata provider (no Kubernetes ConfigMap)
+  {{- end }}.
+{{- if .Values.initialSync.enabled }}
+- Initial synchronization: ENABLED. A replacement replica stays NotReady
+  (HTTP 503 from /readyz) until its initial anti-entropy synchronization
+  against the expected peer membership completes.
+{{- else }}
+- Initial synchronization: DISABLED. This removes ONLY the initial-sync
+  readiness barrier; it does NOT bypass lifecycle readiness. /readyz still
+  returns 503 until the lifecycle state authorizes readiness (READY or
+  DEGRADED), so a replacement replica is not gated on full initial recovery
+  but is still gated on lifecycle authorization.
+{{- end }}
+- Genesis is operator-controlled: this upgrade NEVER creates or re-runs a
+  genesis grant or finalization. For the FIRST lifecycle-enabled deployment,
+  the sequence is strictly ordered: run the genesis grant once; start the
+  seed replica so it observes the grant and binds its durable local metadata;
+  VERIFY the seed's durable binding; and only then run the finalization —
+  exactly once, in that order, per docs/genesis-runbook.md. Do NOT run
+  finalization before the seed replica is deployed and its durable binding is
+  verified: finalization requires a running seed with a verified durable
+  binding. Until genesis completes (and after any metadata reset), replicas
+  intentionally remain NotReady — that is the expected fail-closed
+  pre-genesis behavior, not a crash loop.
+- If an ALREADY-RUNNING cluster is missing its authority (for example the
+  metadata ConfigMap is absent, unreadable, or inconsistent with the
+  replicas), investigate the cause before taking any action. Do NOT issue
+  another genesis grant: genesis is a one-time establishment path, and a
+  grant against an existing cluster is fail-closed at best and a
+  replacement identity that discards the incident at worst.
+{{- else -}}
+- Lifecycle enforcement: DISABLED (historical Milestone 7A staging scope;
+  GOSSIPGRID_LIFECYCLE_ENABLED=false). This configuration has REDUCED SAFETY
+  GUARANTEES:
+  - A pod replacement loses its local SQLite data and is re-reconciled by
+    anti-entropy (best-effort, NOT an authoritative-snapshot guarantee).
   - There is no authoritative epoch fencing, no snapshot-source eligibility
     check, and no recovery lockout.
   - Pod replacement is NOT validated as authoritative initial snapshot
-    synchronization, safe genesis, or lifecycle readiness gating — those
-    guarantees belong to Milestones 5B and 7B.
-- The browser authentication credential file is delivered via Vault KV v2
-  -> Vault Secrets Operator -> Kubernetes Secret -> mounted volume.
-  If the Secret {{ .Values.auth.secretName }} is not yet provisioned by VSO,
-  authenticated requests will return 503 (fail-closed) until it is.
+    synchronization, safe genesis, or lifecycle readiness gating.
+{{- if .Values.initialSync.enabled }}
+- Initial synchronization: ENABLED (synchronization-aware readiness works
+  without lifecycle enforcement: /readyz stays 503 until initial
+  anti-entropy recovery completes).
+{{- else }}
+- Initial synchronization: DISABLED. /readyz returns 200 once the listeners
+  are up.
+{{- end }}
+{{- end }}
+{{ if .Values.telemetry.enabled -}}
+- Native event telemetry: ENABLED (bounded per-replica ring buffer, exposed
+  via the authenticated /api/telemetry diagnostic endpoint).
+  Capacity: {{ if .Values.telemetry.capacity }}{{ .Values.telemetry.capacity }} events{{ else }}application default (1024 events){{ end }};
+  retention: {{ if .Values.telemetry.retention }}{{ .Values.telemetry.retention }}{{ else }}application default (1h){{ end }}.
+  Telemetry is strictly observational and never affects replication,
+  lifecycle, storage, or authorization.
+{{- else -}}
+- Native event telemetry: DISABLED (opt-in; no telemetry environment
+  variables are rendered and the application records nothing).
+{{- end }}
+
+Diagnostics (operator-side):
+The production image is a minimal scratch image with NO shell and NO curl.
+Run all diagnostics from your workstation; commands cannot be executed
+inside a GossipGrid pod.
+
+Check pod status:
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/name=gossipgrid
+
+Check recent application logs (readiness, lifecycle, and sync state are logged):
+  kubectl -n {{ .Release.Namespace }} logs gossipgrid-0 --tail=100
+
+Check the headless peer Service DNS records:
+  kubectl -n {{ .Release.Namespace }} get endpoints {{ .Values.peerServiceName }}
+
+Check the web Service:
+  kubectl -n {{ .Release.Namespace }} get service {{ .Values.webServiceName }}
+
+{{- if .Values.gateway.enabled }}
+Check the Gateway (rendered by this chart because gateway.enabled is true;
+in deployments that use a pre-existing shared Gateway with
+gateway.enabled=false, these resources live in the GitOps repository, not in
+this release):
+  kubectl -n {{ .Release.Namespace }} get gateway {{ .Values.gateway.name }}
+  kubectl -n {{ .Release.Namespace }} get httproute {{ .Values.gateway.name }}-web
+{{- end }}
+
+Check public endpoint health (internal CA is trusted, so no TLS bypass is
+needed): open https://{{ .Values.publicFQDN }}/healthz in a browser, or from
+your workstation via port-forward (the web Service speaks HTTP behind the
+Gateway's HTTPS termination):
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Values.webServiceName }} 8080:{{ .Values.webPort }}
+  curl -s http://localhost:8080/healthz        # run on your workstation, not in a pod
+
+Cluster topology and telemetry are available through the AUTHENTICATED web
+UI and its /api endpoints (log in at https://{{ .Values.publicFQDN }} ). The
+peer listener (port {{ .Values.peerPort }}) requires a per-pod mTLS client
+certificate and is not probeable with plain HTTP; verify peer transport via
+replica readiness, pod events (CSI certificate issuance), and logs.
+
+Existing deployment requirements (must already exist in the namespace):
+{{- if .Values.auth.enabled }}
+- The browser authentication credential Secret {{ .Values.auth.secretName }}
+  must be provisioned by Vault Secrets Operator. If it is missing,
+  authenticated requests return 503 (fail-closed) until it is.
+{{- end }}
 - The peer mTLS trust bundle Secret {{ .Values.peerTLS.trustBundleSecretName }}
   must exist in the namespace before the pods start; a missing Secret causes
   the pods to fail at startup (fail-closed).

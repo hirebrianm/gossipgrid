@@ -28,6 +28,9 @@ func TestTelemetryReasonCodeProductionPrefixes(t *testing.T) {
 		{"synchronization complete: baseline and catch-up reconstruction established (cluster=c1, epoch=e1, session=s1); promotion to READY", ReasonCodePromotionReady},
 		{"join authorized", ReasonCodeJoin},
 		{"join: discovery for cluster=c1 epoch=e1", ReasonCodeJoin},
+		{"metadata available; no local binding; cluster initialized", ReasonCodeMetadataDiscovered},
+		{"metadata available; no local binding; cluster not yet initialized", ReasonCodeMetadataDiscovered},
+		{"metadata restored with matching epoch; re-evaluation", ReasonCodeReevaluation},
 	}
 	for _, tc := range cases {
 		if got := TelemetryReasonCode(tc.reason); got != tc.want {
@@ -73,10 +76,12 @@ func TestTelemetryReasonCodeVocabularyIsBounded(t *testing.T) {
 		ReasonCodeSeedRestart,
 		ReasonCodePromotionReady,
 		ReasonCodeEpochMismatch,
+		ReasonCodeMetadataDiscovered,
+		ReasonCodeReevaluation,
 		ReasonCodeUnclassified,
 	}
-	if len(vocabulary) != 8 {
-		t.Fatalf("vocabulary has %d entries, want 8 (update the test if the vocabulary changes)", len(vocabulary))
+	if len(vocabulary) != 10 {
+		t.Fatalf("vocabulary has %d entries, want 10 (update the test if the vocabulary changes)", len(vocabulary))
 	}
 	seen := map[string]bool{}
 	for _, code := range vocabulary {

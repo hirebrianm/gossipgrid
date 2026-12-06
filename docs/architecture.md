@@ -61,7 +61,10 @@ Stages 3C.3 (initial catch-up) and 3D (synchronization-completion
 Stage 3E (end-to-end Kubernetes reconstruction verification) is **complete** (2026-12-03; see
 [execution results](stage-3e-results.md)). Milestones 5C, 7B,
 and 9 are **designed but not implemented**. Milestone 6B is **partially implemented** (Stage 1
-cluster view and Stage 2 native telemetry foundation, locally tested). Milestone 8 is **partially
+cluster view and Stage 2 native telemetry foundation, locally tested; Stage 1 was successfully
+exercised in the canonical lifecycle-enabled Kubernetes deployment on 2026-12-04 (CST) — see the
+[canonical deployment record](kubernetes-deployment.md#canonical-deployment-record-2026-12-04) —
+while Stage 2 telemetry is not cluster-verified). Milestone 8 is **partially
 implemented**: immutable image publishing and Argo CD digest-pinned reconciliation work, but
 automated delivery and promotion are not complete.
 
@@ -71,8 +74,8 @@ automated delivery and promotion are not complete.
 | 5B | Kubernetes metadata authority, bootstrap replication admission (Stage 2), authorized joining (Stage 3A), deterministic source selection (Stage 3B), bounded sweep (Stage 3C.1), retry coordination and source failover (Stage 3C.2), catch-up (Stage 3C.3), `READY` promotion (Stage 3D), end-to-end Kubernetes verification (Stage 3E), operator-controlled one-time genesis | ✅ Implemented and CI-validated; exercised workflow cluster-verified via Stage 3E (2026-12-03; see [execution results](stage-3e-results.md)). Individual retry/failover/failure branches remain unverified in Kubernetes. M5C and full M7B acceptance are separate subsequent milestones. |
 | 5C | Operator recovery/reset authorization, catastrophic data-loss handling, epoch transitions, incident audit | 🔜 Designed but not implemented |
 | 6 | Web UI, single-administrator password authentication, credential reload (local; in-cluster Vault → VSO → mounted Secret is M7A) | ✅ Implemented and locally tested; in-cluster delivery deployed and verified in M7A |
-| 6B | Cluster visualization: authenticated diagnostics, interactive SVG topology, native telemetry, replication/lifecycle visualization (4 feature stages) | 🔜 Partial: Stage 1 (cluster view + interactive SVG topology) and Stage 2 (native telemetry foundation) implemented and locally tested; Stages 3–4 designed but not implemented. See [cluster-visualization.md](cluster-visualization.md) |
-| 7A | Kubernetes staging: StatefulSet, `emptyDir` SQLite, peer + web Services, shared Cilium Gateway, cert-manager, VSO, Helm, Argo CD | ✅ Deployed and smoke-tested; full acceptance tests pending |
+| 6B | Cluster visualization: authenticated diagnostics, interactive SVG topology, native telemetry, replication/lifecycle visualization (4 feature stages) | 🔜 Partial: Stage 1 (cluster view + interactive SVG topology) implemented, locally tested, and successfully exercised in the canonical lifecycle-enabled Kubernetes deployment 2026-12-04 (revision `aea7ef4`; full 7B acceptance outstanding); Stage 2 (native telemetry foundation) implemented and locally tested, not cluster-verified; Stages 3–4 designed but not implemented. See [cluster-visualization.md](cluster-visualization.md) |
+| 7A | Kubernetes staging: StatefulSet, `emptyDir` SQLite, peer + web Services, shared Cilium Gateway, cert-manager, VSO, Helm, Argo CD | ✅ Deployed and smoke-tested (historical lifecycle-disabled scope); full acceptance tests pending. The current canonical deployment is lifecycle-enabled (2026-12-04) — see the [canonical deployment record](kubernetes-deployment.md#canonical-deployment-record-2026-12-04) |
 | 7B | Lifecycle-aware staging: enable lifecycle enforcement, in-cluster recovery and partition tests | 🔜 Designed but not implemented |
 | 8 | GitOps delivery automation: immutable images, digest-based Argo CD reconciliation, automated promotion | 🔜 Partial: immutable image + Argo CD work; automation incomplete |
 | 9 | Resilience/security lab: fault injection, reset authorization, metrics, FIPS profile | 🔜 Designed but not implemented |

@@ -44,6 +44,14 @@
 #      rendered, explicit capacity/retention values are wired verbatim, and
 #      unset bounds are omitted so the application defaults (1024 events /
 #      1h) apply.
+#   16. NOTES.txt accuracy: the install notes are conditional on the actual
+#      rendered values (lifecycle enabled/disabled, metadata provider,
+#      initial synchronization, telemetry enabled/disabled with capacity and
+#      retention), document the pre-genesis NotReady behavior and the
+#      operator-controlled genesis procedure, and offer only operator-side
+#      diagnostics (the scratch production image has no shell or curl).
+#      NOTES.txt is rendered through a scratch chart copy outside the repo
+#      (helm template does not render NOTES.txt on its own).
 #
 # Usage: bash deploy/helm/gossipgrid/tests/deploy_checks.sh
 # Requires: helm (for rendering), grep, awk, sed. Read-only: no files modified.
@@ -100,6 +108,71 @@ TELEMETRY_DEFAULTS_RENDERED_OUTPUT=$(helm template "$RELEASE" "$CHART_DIR" --nam
 if [ $? -ne 0 ]; then
   echo "FATAL: helm template with telemetry enabled (defaults) failed:"
   echo "$TELEMETRY_DEFAULTS_RENDERED_OUTPUT"
+  exit 1
+fi
+
+# Render NOTES.txt under different value combinations. Neither `helm
+# template` nor (Helm 4) `helm install --dry-run=client` renders NOTES.txt,
+# so the chart is copied into a scratch directory OUTSIDE the repository and
+# NOTES.txt is additionally placed in templates/ so `helm template` renders
+# it as template output. NOTES.txt uses only .Values and the chart's own
+# helpers (both present in the copy), so the scratch rendering matches what
+# a real install would show. The scratch directory is removed on every exit
+# path; the repository is never modified.
+NOTES_SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/gossipgrid-notes-check-XXXXXX")
+cleanup_notes_scratch() { rm -rf "$NOTES_SCRATCH"; }
+trap cleanup_notes_scratch EXIT
+
+render_notes() {
+  rm -rf "$NOTES_SCRATCH"
+  mkdir -p "$NOTES_SCRATCH"
+  cp -R "$CHART_DIR/." "$NOTES_SCRATCH/"
+  # Wrap the rendered notes in a ConfigMap so the output stays valid YAML
+  # (Helm parses rendered template output; raw prose is not YAML). `tpl`
+  # renders NOTES.txt as a template with the chart context; `indent` keeps
+  # the block scalar well-formed. Both functions exist in Helm 3 and 4.
+  cat > "$NOTES_SCRATCH/templates/notes-render-check.yaml" <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: notes-render-check
+  namespace: {{ .Release.Namespace }}
+data:
+  notes.txt: |
+{{ tpl (.Files.Get "NOTES.txt") . | indent 4 }}
+EOF
+  helm template "$RELEASE" "$NOTES_SCRATCH" --namespace "$NAMESPACE" "$@" 2>&1
+}
+
+NOTES_DEFAULT_RENDERED=$(render_notes)
+if [ $? -ne 0 ]; then
+  echo "FATAL: NOTES rendering (default values) failed:"
+  echo "$NOTES_DEFAULT_RENDERED"
+  exit 1
+fi
+
+NOTES_LIFECYCLE_RENDERED=$(render_notes \
+  --set lifecycle.enabled=true \
+  --set lifecycle.metadataKubernetes.enabled=true \
+  --set initialSync.enabled=true 2>&1)
+if [ $? -ne 0 ]; then
+  echo "FATAL: NOTES rendering (lifecycle enabled) failed:"
+  echo "$NOTES_LIFECYCLE_RENDERED"
+  exit 1
+fi
+
+NOTES_TELEMETRY_RENDERED=$(render_notes --set telemetry.enabled=true 2>&1)
+if [ $? -ne 0 ]; then
+  echo "FATAL: NOTES rendering (telemetry enabled) failed:"
+  echo "$NOTES_TELEMETRY_RENDERED"
+  exit 1
+fi
+
+NOTES_TELEMETRY_EXPLICIT_RENDERED=$(render_notes \
+  --set telemetry.enabled=true --set telemetry.capacity=2048 --set telemetry.retention=30m 2>&1)
+if [ $? -ne 0 ]; then
+  echo "FATAL: NOTES rendering (telemetry explicit bounds) failed:"
+  echo "$NOTES_TELEMETRY_EXPLICIT_RENDERED"
   exit 1
 fi
 
@@ -1550,6 +1623,102 @@ if grep -q '^telemetry:' "$VALUES_FILE" && \
 else
   fail "values.yaml is missing the documented telemetry section"
 fi
+
+# ---------------------------------------------------------------------------
+# 16. NOTES.txt accuracy (conditional on rendered values; operator-safe)
+# ---------------------------------------------------------------------------
+echo ""
+echo "--- 16. NOTES.txt accuracy ---"
+
+# 16a. Default rendering (lifecycle disabled, telemetry disabled): the notes
+# must state the DISABLED configuration — the stale unconditional claim that
+# lifecycle enforcement is disabled in ALL renderings must be gone, and the
+# enabled-state text must not appear.
+if grep -q 'Lifecycle enforcement: DISABLED' <<< "$NOTES_DEFAULT_RENDERED"; then
+  pass "Default NOTES: lifecycle enforcement described as DISABLED"
+else
+  fail "Default NOTES: lifecycle-disabled description missing"
+fi
+if grep -q 'Lifecycle enforcement: ENABLED' <<< "$NOTES_DEFAULT_RENDERED"; then
+  fail "Default NOTES: stale 'Lifecycle enforcement: ENABLED' text present"
+else
+  pass "Default NOTES: no lifecycle-enabled text"
+fi
+if grep -q 'Native event telemetry: DISABLED' <<< "$NOTES_DEFAULT_RENDERED"; then
+  pass "Default NOTES: telemetry described as DISABLED"
+else
+  fail "Default NOTES: telemetry-disabled description missing"
+fi
+
+# 16b. Lifecycle-enabled rendering: the notes must describe ENABLED
+# enforcement, the metadata provider ConfigMap, and initial-sync state —
+# never the disabled-7A text.
+if grep -q 'Lifecycle enforcement: ENABLED' <<< "$NOTES_LIFECYCLE_RENDERED"; then
+  pass "Lifecycle NOTES: enforcement described as ENABLED"
+else
+  fail "Lifecycle NOTES: enabled description missing"
+fi
+if grep -q 'Lifecycle enforcement: DISABLED' <<< "$NOTES_LIFECYCLE_RENDERED"; then
+  fail "Lifecycle NOTES: stale disabled text present in an enabled rendering"
+else
+  pass "Lifecycle NOTES: no stale disabled text"
+fi
+if grep -q 'gossipgrid-cluster-metadata' <<< "$NOTES_LIFECYCLE_RENDERED"; then
+  pass "Lifecycle NOTES: metadata provider ConfigMap named"
+else
+  fail "Lifecycle NOTES: metadata provider ConfigMap not named"
+fi
+if grep -q 'Initial synchronization: ENABLED' <<< "$NOTES_LIFECYCLE_RENDERED"; then
+  pass "Lifecycle NOTES: initial synchronization described as ENABLED"
+else
+  fail "Lifecycle NOTES: initial-sync-enabled description missing"
+fi
+if grep -q 'genesis-runbook' <<< "$NOTES_LIFECYCLE_RENDERED"; then
+  pass "Lifecycle NOTES: operator genesis procedure referenced (no automatic genesis)"
+else
+  fail "Lifecycle NOTES: genesis-runbook reference missing"
+fi
+if grep -q 'remain NotReady' <<< "$NOTES_LIFECYCLE_RENDERED"; then
+  pass "Lifecycle NOTES: pre-genesis NotReady behavior documented"
+else
+  fail "Lifecycle NOTES: pre-genesis NotReady behavior not documented"
+fi
+
+# 16c. Telemetry-enabled renderings: state ENABLED with capacity/retention
+# (explicit values verbatim; application defaults named when unset).
+if grep -q 'Native event telemetry: ENABLED' <<< "$NOTES_TELEMETRY_RENDERED"; then
+  pass "Telemetry NOTES: described as ENABLED"
+else
+  fail "Telemetry NOTES: enabled description missing"
+fi
+if grep -q 'application default (1024 events)' <<< "$NOTES_TELEMETRY_RENDERED" && \
+   grep -q 'application default (1h)' <<< "$NOTES_TELEMETRY_RENDERED"; then
+  pass "Telemetry NOTES: application defaults (1024 events / 1h) named when unset"
+else
+  fail "Telemetry NOTES: application defaults not named when unset"
+fi
+if grep -q '2048 events' <<< "$NOTES_TELEMETRY_EXPLICIT_RENDERED" && \
+   grep -q 'retention: 30m' <<< "$NOTES_TELEMETRY_EXPLICIT_RENDERED"; then
+  pass "Telemetry NOTES: explicit capacity/retention values rendered verbatim"
+else
+  fail "Telemetry NOTES: explicit capacity/retention values missing"
+fi
+
+# 16d. Operator-safe diagnostics: the production image is a scratch image
+# with no shell or curl, so the notes must NOT instruct in-container curl or
+# `kubectl exec`, and must offer operator-side port-forward diagnostics.
+for NOTES_RENDERED in "$NOTES_DEFAULT_RENDERED" "$NOTES_LIFECYCLE_RENDERED"; do
+  if grep -q 'kubectl exec' <<< "$NOTES_RENDERED" || grep -q 'curl -s --cert' <<< "$NOTES_RENDERED"; then
+    fail "NOTES: in-container curl/exec diagnostic present (impossible in the scratch image)"
+  else
+    pass "NOTES: no in-container curl/exec diagnostics"
+  fi
+  if grep -q 'port-forward' <<< "$NOTES_RENDERED"; then
+    pass "NOTES: operator-side port-forward diagnostics offered"
+  else
+    fail "NOTES: port-forward diagnostics missing"
+  fi
+done
 
 # ---------------------------------------------------------------------------
 # Summary

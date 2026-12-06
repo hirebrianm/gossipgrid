@@ -7,8 +7,11 @@ review to match the shipped behavior: the aggregation budget is 9 s (not 10 s) a
 admission; overload is rejected promptly with HTTP 503; concurrent peer requests are bounded
 process-wide; and observation failures are classified into explicit outcomes rather than
 collapsed into `unreachable`. The corrected Stage 1 description lives in
-[cluster-visualization.md](../cluster-visualization.md). Stage 1 remains not cluster-verified and
-not marked fully accepted.
+[cluster-visualization.md](../cluster-visualization.md). Stage 1 was **successfully exercised in
+the canonical lifecycle-enabled Kubernetes deployment on 2026-12-04 (CST)** (application revision
+`aea7ef4fcd93f519bf9a870190574a62681373c1`; see the
+[canonical deployment record](../kubernetes-deployment.md#canonical-deployment-record-2026-12-04));
+full Milestone 7B acceptance remains outstanding, so Stage 1 is **not** marked fully accepted.
 
 ## Context
 
@@ -75,7 +78,8 @@ Key constraints:
   (M4C limitation). The view must be labelled accordingly. The message count is an observed
   telemetry value (M6B Stage 2), not a field in the current `PeerStatusInfo` struct.
 - The cluster view works identically in local development (static discovery) and in-cluster
-  (DNS discovery). No new Helm values are required.
+  (DNS discovery). Stage 1 required no new Helm values; Stage 2 telemetry adds the opt-in
+  `telemetry.*` Helm values (disabled by default).
 - The cluster view is Stage 1 of Milestone 6B (the complete M6B feature roadmap: Stage 1
   composed status aggregation — implemented; Stage 2 bounded telemetry event buffers —
   implemented 2026-12-05 and corrected after architect review the same day (fixed-length ring

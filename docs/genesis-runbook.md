@@ -29,6 +29,20 @@ a fresh cluster.** A grant against it would either find an existing record
 identity that discards the incident. Do **not** run this workflow against the
 existing 7A deployment.
 
+**Execution record (2026-12-04, CST).** The complete sequence — grant
+(Stage 1A), seed binding, and finalization (Stage 1B) — was executed
+successfully exactly once to establish the **current canonical
+lifecycle-enabled deployment** (namespace `gossipgrid`, hostname
+`gossipgrid.k8s.lan`, application revision
+`aea7ef4fcd93f519bf9a870190574a62681373c1`; five READY replicas with zero
+restarts — see the
+[canonical deployment record](kubernetes-deployment.md#canonical-deployment-record-2026-12-04)).
+The warning above about the data-bearing 7A deployment refers to the
+**historical lifecycle-disabled staging deployment**, not to this genesis
+execution. Finalization followed the required order: a running seed replica
+with a verified durable binding existed before the finalization Job ran.
+Retained evidence lives in the operator workspace outside the repository.
+
 **The complete manual sequence** (all steps are explicit, operator-invoked; none
 is automatic):
 

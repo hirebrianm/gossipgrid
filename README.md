@@ -30,9 +30,18 @@ cluster-verified; individual branches have not independently been exercised in K
 (operator recovery) and full Milestone 7B acceptance are separate subsequent milestones — M5C is the
 outstanding recovery scope, not missing 5B implementation. Milestone 7A (Kubernetes
 staging) is **deployed and initially smoke-tested in Kubernetes**; the remaining acceptance tests in
-[deploy/STAGING-RUNBOOK.md](deploy/STAGING-RUNBOOK.md) are pending. Lifecycle enforcement is disabled in 7A
-because the 7A deployment predates the M5B lifecycle-enabled rollout (Stage 3E is complete; Stage 3D is
-implemented, committed, and cluster-verified via Stage 3E).
+[deploy/STAGING-RUNBOOK.md](deploy/STAGING-RUNBOOK.md) are pending. The **historical 7A deployment** ran
+with lifecycle enforcement disabled because it predates the M5B lifecycle-enabled rollout. The **current
+canonical deployment** — successfully exercised in Kubernetes on 2026-12-04 (CST) at application revision
+`aea7ef4fcd93f519bf9a870190574a62681373c1` (image digest
+`sha256:559d2921a275ceece0cc13ebef1e7f0043c50af1f78c7aa8ecfe317b50fe3d33`), namespace `gossipgrid`,
+hostname `gossipgrid.k8s.lan` — runs with **lifecycle enforcement and initial synchronization enabled**:
+five READY replicas with zero restarts, operator-controlled genesis grant and finalization succeeded, all
+five replicas observed through the cluster view over mTLS, epoch consistency displayed, invalid-password
+feedback visible, and a message created on one replica observed on another. See the
+[canonical deployment record](docs/kubernetes-deployment.md#canonical-deployment-record-2026-12-04).
+**Full Milestone 7B acceptance and live Stage 2 telemetry verification remain outstanding** (Stage 3E is
+complete; Stage 3D is implemented, committed, and cluster-verified via Stage 3E).
 
 **Verified in the cluster** (operator-confirmed, 2026-11-22): five StatefulSet replicas running and ready with
 zero restarts; replicas distributed across two worker nodes; Kubernetes DNS peer discovery (4 remote peers + local
@@ -124,12 +133,12 @@ deliberate part of the testbed design.
 | Credential reload without restart; password rotation invalidates sessions immediately (no overlap window) | ✅ Milestone 6 (local) |
 | Session-bound CSRF protection (HMAC of the session SID) | ✅ Milestone 6 (local) |
 | Secure credential CLI (`init`/`rotate`/`verify`; interactive hidden prompts, no password in args) | ✅ Milestone 6 (local) |
-| Cluster visualization: authenticated diagnostics, interactive SVG topology, native telemetry, replication/lifecycle visualization (4 feature stages) | 🔜 Milestone 6B (Stages 1–2 implemented and locally tested: Stage 1 corrected after architect review 2026-12-04, Stage 2 corrected after architect review 2026-12-05; not cluster-verified; Stages 3–4 designed only — see [cluster-visualization.md](docs/cluster-visualization.md)) |
-| Kubernetes staging: five-replica StatefulSet, `emptyDir` SQLite, peer + web Services, shared Cilium Gateway | ✅ Milestone 7A (deployed and smoke-tested; full acceptance pending) |
+| Cluster visualization: authenticated diagnostics, interactive SVG topology, native telemetry, replication/lifecycle visualization (4 feature stages) | 🔜 Milestone 6B (Stages 1–2 implemented and locally tested: Stage 1 corrected after architect review 2026-12-04 and successfully exercised in the canonical lifecycle-enabled Kubernetes deployment 2026-12-04 CST (revision `aea7ef4`; see the [canonical deployment record](docs/kubernetes-deployment.md#canonical-deployment-record-2026-12-04)); Stage 2 corrected after architect review 2026-12-05, not cluster-verified; Stages 3–4 designed only — see [cluster-visualization.md](docs/cluster-visualization.md)) |
+| Kubernetes staging: five-replica StatefulSet, `emptyDir` SQLite, peer + web Services, shared Cilium Gateway | ✅ Milestone 7A (historical lifecycle-disabled deployment; deployed and smoke-tested; full acceptance pending — the current canonical deployment is lifecycle-enabled, 2026-12-04; see the [canonical deployment record](docs/kubernetes-deployment.md#canonical-deployment-record-2026-12-04)) |
 | cert-manager Vault PKI, per-pod mTLS via CSI, VSO-managed auth Secret | ✅ Milestone 7A (deployed and verified in cluster) |
 | Helm packaging, Argo CD deployment via immutable image from private GitLab registry | ✅ Milestone 7A (deployed) |
 | Live password-rotation demonstration (in-cluster) | 📦 Milestone 7A (deployed; not yet demonstrated) |
-| Lifecycle-aware Kubernetes staging (5B/5C enabled, in-cluster recovery tests) | 🔜 Milestone 7B |
+| Lifecycle-aware Kubernetes staging (5B/5C enabled, in-cluster recovery tests) | 🔜 Milestone 7B (the canonical lifecycle-enabled deployment was successfully exercised 2026-12-04; full 7B acceptance remains outstanding) |
 | GitOps delivery automation (digest-based Argo CD reconciliation, automated promotion) | 🔜 Milestone 8 (partial: immutable image publishing and digest-pinned Argo CD work; automated delivery not complete) |
 | Fault injection and resilience lab | 🔜 Milestone 9 |
 
@@ -306,6 +315,8 @@ make security    # run gosec security scan (fails on actionable findings)
 make test        # run all Go tests (unit and integration)
 make test-race   # run all Go tests (unit and integration) with race detection
 make test-evidence # run the Python operator utility functional tests (Stage 3E evidence tool)
+make test-browser # run the frontend browser behavioral suite with prerequisites REQUIRED (Node.js >= 22 + Chrome; the CI browser gate uses this target)
+make security-deps # run govulncheck known-vulnerability assessment (needs network for the vuln DB; not part of `make qa`)
 make coverage    # measure Go statement coverage (unit+integration) into a temp dir; prints profile + total
 make coverage-html # generate a source-level HTML coverage report into a temp dir; prints HTML report + profile paths
 make fmt         # format Go sources
@@ -406,6 +417,9 @@ make build FIPS_MODULE=off   # non-FIPS development build
 | `GOSSIPGRID_AUTH_COOKIE_SECURE` | (auto) | Override the session cookie `Secure` attribute. Default: `true` when the public listener has a TLS certificate, `false` otherwise |
 | `GOSSIPGRID_MESSAGE_RETENTION_TTL` | (empty) | Message retention TTL (e.g. `72h`, `168h`). When unset or `0`, retention is **disabled** (the default; messages are never expired or deleted). When set, messages with `created_at` older than `now - TTL` are excluded from the API, excluded from gossip/anti-entropy, and periodically deleted from SQLite. Must be >= `1m` when set. Uses Go's standard `time.ParseDuration` syntax (hours, minutes, seconds; no `d` suffix) |
 | `GOSSIPGRID_MESSAGE_RETENTION_INTERVAL` | `1h` | Periodic cleanup sweep interval (only used when `GOSSIPGRID_MESSAGE_RETENTION_TTL` is set and > 0). Range `1s`–`24h` |
+| `GOSSIPGRID_TELEMETRY_ENABLED` | `false` | Enable bounded native cluster event telemetry (Milestone 6B Stage 2). **Disabled by default** (opt-in). When enabled, a fixed-length in-memory ring buffer records application events (message acceptance, gossip delivery, inbound replication, anti-entropy progress, bootstrap progress, committed lifecycle transitions, initial-sync completion) with explicit loss accounting; exposed read-only via `GET /api/telemetry` and the mTLS-only `GET /internal/telemetry`. No message bodies or credentials are ever recorded |
+| `GOSSIPGRID_TELEMETRY_CAPACITY` | `1024` | Telemetry ring-buffer capacity (range 1–8192; `0` or unset selects the default 1024). Only meaningful when `GOSSIPGRID_TELEMETRY_ENABLED=true`. When full, the oldest retained event is overwritten (rolling retention) with explicit capacity-eviction accounting |
+| `GOSSIPGRID_TELEMETRY_RETENTION` | `1h` | Telemetry event retention window (range 1m–24h; `0` or unset selects the default 1h). Only meaningful when `GOSSIPGRID_TELEMETRY_ENABLED=true`. Events older than the window are evicted with explicit age-eviction accounting |
 
 When `GOSSIPGRID_AUTH_ENABLED=true` (the default) and the credential file is absent or malformed, the web
 endpoints **fail closed** with `503 Service Unavailable` (the browser UI and all API endpoints require
@@ -548,6 +562,14 @@ embedded UI to authenticated users and redirects an unauthenticated browser to `
 - `GET /api/messages` — list local messages (newest first, paginated; authenticated when auth is enabled)
 - `GET /api/messages/{id}` — retrieve a single message (authenticated when auth is enabled)
 - `GET /api/diagnostics` — (Milestone 6) safe runtime diagnostics (authenticated when auth is enabled)
+- `GET /api/clusterview` — (Milestone 6B Stage 1) read-only, bounded cluster-wide diagnostic
+  aggregation: membership, epoch-consistency assessment, and per-peer lifecycle/authority
+  observations (authenticated when auth is enabled)
+- `GET /api/telemetry` — (Milestone 6B Stage 2) read-only, bounded telemetry aggregation:
+  local recorder page plus per-peer pages fetched over mTLS from authorized discovery
+  destinations, with cursor-based incremental collection, explicit gap/loss accounting, and
+  per-row authority classification (authenticated when auth is enabled; telemetry is opt-in
+  via `GOSSIPGRID_TELEMETRY_ENABLED` and disabled by default)
 
 ### Peer discovery
 
@@ -787,11 +809,18 @@ or the cluster DNS). Those are pre-existing prerequisites owned by the cluster o
   downloads and compilation across runs. The build job installs only minimal CGO dependencies
   (no lint tools or Helm).
 - **GitHub Actions** (`.github/workflows/ci.yml`): public mirror pipeline — the `make qa`
-  constituent checks are split into four **concurrent** jobs (`static-checks`, `go-tests`,
-  `go-tests-race`, `tools`) that run in parallel on separate runners, gated by a `build` job that
-  starts only after all four pass. `actions/setup-go` provides native Go module and build cache
-  (keyed by `go.sum`); each job restores its own cache independently. No `make qa`
-  aggregate is run in CI. No Docker image builds.
+  constituent checks plus a **required** browser gate are split into five **concurrent** jobs
+  (`static-checks`, `go-tests`, `go-tests-race`, `browser-tests`, `tools`) that run in parallel on
+  separate runners, gated by a `build` job that starts only after all five pass. The
+  `browser-tests` job runs the frontend behavioral suite with prerequisites REQUIRED
+  (`make test-browser` → `GOSSIPGRID_REQUIRE_BROWSER_TESTS=1`; Node 22 + headless Chrome are
+  verified explicitly, and a missing prerequisite fails the gate), so a green pipeline always
+  includes an actual browser-suite execution. The general test jobs set
+  `GOSSIPGRID_SKIP_BROWSER_TESTS=1` so the suite is not run twice. `actions/setup-go` provides
+  native Go module and build cache (keyed by `go.sum`); each job restores its own cache
+  independently. No `make qa` aggregate is run in CI. No Docker image builds. Note: GitLab CI has
+  no Node/Chrome, so the browser suite skips there with an explicit reason — the GitHub
+  `browser-tests` job is the enforced browser gate.
 
 Both CIs print per-job elapsed time on completion for bottleneck identification. The Go test
 suite uses a configurable per-package timeout (`GO_TEST_TIMEOUT`, default 15m) to accommodate
@@ -812,22 +841,25 @@ execution, including the timeout policy.
 | --- | --- | --- |
 | 0–5A | Single replica, local storage, peer discovery, peer mTLS, message exchange, gossip, anti-entropy, lifecycle state machine | ✅ Implemented and locally tested |
 | 6 | Browser UI, single-administrator password authentication, credential reload | ✅ Implemented and locally tested |
-| 7A | Kubernetes staging: 5-replica StatefulSet, shared Cilium Gateway, cert-manager, VSO, Argo CD | ✅ Deployed and smoke-tested; full acceptance tests pending |
+| 7A | Kubernetes staging: 5-replica StatefulSet, shared Cilium Gateway, cert-manager, VSO, Argo CD | ✅ Deployed and smoke-tested (historical lifecycle-disabled scope); full acceptance tests pending |
 | 5B | Kubernetes metadata authority (ConfigMap), bootstrap replication admission, initial snapshot transfer, operator-controlled one-time genesis, snapshot-source eligibility | ✅ Implemented, committed, and CI-validated: Stages 0 (read-only provider), 1A (genesis grant), 1B (genesis finalization), 2 (bootstrap admission), 3A (authorized joining, durable binding provenance, authenticated source eligibility — committed `e4d09f6`), 3B (deterministic bootstrap-source discovery and selection — committed `ab0ba37`), 3C.1 (bounded, caller-driven bootstrap sweep — committed `3b40409`, CI-validated), 3C.2 (bounded retry coordination, exponential backoff, and authenticated source failover via `ReconstructionCoordinator` — committed `203a933`, CI-validated), 3C.3 (initial catch-up and completion evidence via `CatchUpOrchestrator` — committed `1be7250`, CI-validated), 3D (controlled synchronization-completion READY promotion and the production `ReconstructionWorker` orchestration — committed `54c0532`, CI-validated; cluster-verified via Stage 3E), 3E (end-to-end Kubernetes reconstruction verification — **complete**, 2026-12-03; see [Stage 3E execution results](docs/stage-3e-results.md)) |
-| 6B | Cluster visualization: composed status aggregation, telemetry event buffers, propagation/reconciliation visualization, lifecycle/resilience visualization | 🔜 Partial: Stage 1 (composed status aggregation + interactive topology) and Stage 2 (bounded native telemetry foundation, corrected after architect review 2026-12-05) implemented and locally tested, not cluster-verified; Stages 3–4 designed only |
+| 6B | Cluster visualization: composed status aggregation, telemetry event buffers, propagation/reconciliation visualization, lifecycle/resilience visualization | 🔜 Partial: Stage 1 (composed status aggregation + interactive topology) implemented, locally tested, and successfully exercised in the canonical lifecycle-enabled Kubernetes deployment 2026-12-04 (revision `aea7ef4`; full 7B acceptance outstanding); Stage 2 (bounded native telemetry foundation, corrected after architect review 2026-12-05) implemented and locally tested, not cluster-verified; Stages 3–4 designed only |
 | 5C | Operator recovery/reset authorization, catastrophic data-loss handling, epoch transitions, incident audit | 🔜 Designed but not implemented |
 | 7B | Lifecycle-aware staging: enable lifecycle enforcement, in-cluster recovery and partition tests | 🔜 Designed but not implemented |
 | 8 | GitOps delivery automation: digest-based Argo CD reconciliation, automated promotion | 🔜 Partial: immutable image + Argo CD work; automation incomplete |
 | 9 | Resilience/security lab: fault injection, metrics, FIPS profile verification | 🔜 Designed but not implemented |
 
-Milestone 7A has been deployed and initially smoke-tested in the staging cluster. The remaining acceptance tests
+Milestone 7A has been deployed and initially smoke-tested in the staging cluster (the historical
+lifecycle-disabled deployment). The remaining acceptance tests
 in [deploy/STAGING-RUNBOOK.md](deploy/STAGING-RUNBOOK.md) (cross-replica convergence, recovery after pod
 replacement, live password rotation, fault tolerance) are pending. Milestone 5B is **implemented, committed, and CI-validated**
 (Stages 0, 1A, 1B, 2, 3A, 3B, 3C.1, 3C.2, 3C.3, and 3D implemented, committed, and CI-validated;
 Stage 3E — end-to-end Kubernetes reconstruction verification — **complete** (2026-12-03); the
 exercised reconstruction workflow is cluster-verified in a dedicated `gossipgrid-3e` namespace).
-Milestone 5C is designed but not implemented (the outstanding recovery scope); it is required before
-lifecycle enforcement can be fully enabled in the existing 7A staging deployment (Milestone 7B). See
+Milestone 5C is designed but not implemented (the outstanding recovery scope). The **current canonical
+deployment** (lifecycle-enabled, exercised 2026-12-04 — see the
+[canonical deployment record](docs/kubernetes-deployment.md#canonical-deployment-record-2026-12-04))
+still awaits full Milestone 7B acceptance and live Stage 2 telemetry verification. See
 [docs/development-plan.md](docs/development-plan.md) for the full milestone breakdown,
 acceptance criteria, and dependencies.
 
