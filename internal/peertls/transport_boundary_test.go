@@ -23,6 +23,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"syscall"
 	"testing"
 	"time"
@@ -451,26 +452,30 @@ func TestTransportBoundary_ResponseBodyStall(t *testing.T) {
 	cert, key, trust := testCredentials(t, ca, "gossipgrid-0")
 	mgr := newTestManager(t, cert, key, trust, "gossipgrid-0", 50*time.Millisecond)
 
-	// A handler that flushes the response headers and then stalls the body:
-	// it sends the Content-Type header and calls Flush (committing the
-	// headers / 200 status), then blocks on the request context without
-	// writing any body bytes. The client has already received the headers
-	// and is blocked reading the body.
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Flush a real successful response, but keep its body open until the
+	// client returns. Waiting on r.Context().Done() would let the handler
+	// return a clean, empty body as soon as cancellation reached the server,
+	// racing the client's timeout and producing an invalid-JSON error.
+	headersFlushed := make(chan error, 1)
+	releaseBody := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		<-r.Context().Done()
+		headersFlushed <- http.NewResponseController(w).Flush()
+		<-releaseBody
 	})
 	addr, stop := startTestServer(t, mgr, handler)
-	defer stop()
+	defer func() {
+		// Release even on a failed assertion, before shutting down the server.
+		close(releaseBody)
+		stop()
+	}()
 
 	client := NewClient(mgr)
-	// A short per-request timeout so the request-local deadline expires well
-	// before the parent context (5s).
-	client.SetRequestTimeout(80 * time.Millisecond)
+	// Allow time for the real TLS handshake and header flush on loaded CI
+	// runners. Only this fixture's request budget changes; the production
+	// timeout is unchanged, and the parent context still has a larger budget.
+	client.SetRequestTimeout(time.Second)
 
 	parentCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -489,6 +494,21 @@ func TestTransportBoundary_ResponseBodyStall(t *testing.T) {
 	if !errors.As(err, &transportErr) {
 		t.Fatalf("expected *PeerTransportError for request-local read timeout (stalled body); got %T: %v", err, err)
 	}
+	// A timeout during Client.Do (dial, handshake, or headers) would also
+	// be a transport error, but would not exercise the response-body path.
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		t.Fatalf("expected a body-read error, not a request setup/header error: %v", err)
+	}
+	select {
+	case flushErr := <-headersFlushed:
+		if flushErr != nil {
+			t.Fatalf("response header flush failed: %v", flushErr)
+		}
+	case <-parentCtx.Done():
+		t.Fatal("server did not confirm response header flush before parent deadline")
+	}
+
 	// The request-local deadline (not the parent) must be the cause.
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("expected context.DeadlineExceeded in the error chain; got: %v", err)
