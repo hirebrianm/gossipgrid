@@ -26,6 +26,10 @@ variables:
   GOLDMARK_LINT_VERSION: "v0.6.3"
   HELM_VERSION: "v3.22.1"
   FIPS_MODULE: "v1.0.0"
+  # Package-wide budget for the constrained runner: the 2026-12-06
+  # normal cmd/gossipgrid suite exhausted 15m during fixture setup.
+  # Keep a finite ceiling without changing per-operation test deadlines.
+  GO_TEST_TIMEOUT: "30m"
 
 stages:
   - qa

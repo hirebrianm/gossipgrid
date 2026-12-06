@@ -42,6 +42,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.parse
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
@@ -889,11 +890,49 @@ class TestVerifyOnlyMode(unittest.TestCase):
             # clean incomplete subset (total=129).
             with run.stores[0].lock:
                 del run.stores[0].messages[0]
-            code, out, err = run.run("verify-only", reference=ref, replica="gossipgrid-0")
+            # Drive only the utility's convergence clock. Keep the real HTTP
+            # fixture, pagination, record comparisons and CLI orchestration.
+            # A real five-second deadline can expire during a later page on a
+            # loaded runner, replacing the incomplete finding with a budget
+            # exhaustion diagnostic. Model time elapsing between checks instead:
+            # two complete rounds, then the deadline. The clock is not patched
+            # globally, so the HTTP sockets still have real bounded timeouts.
+            elapsed = 0.0
+            observations = []
+            original_verify = gg3e.verify_replica
+
+            def monotonic():
+                return elapsed
+
+            def sleep(seconds):
+                nonlocal elapsed
+                # Model a scheduler delay during the retry sleep. Each round
+                # has at least 2.5 s of virtual budget for its HTTP requests.
+                elapsed += max(seconds, gg3e.CONVERGENCE_DEADLINE_S / 2)
+
+            def observe_verify(base_url, cookies, expected, label, remaining_s=None):
+                result = original_verify(base_url, cookies, expected, label, remaining_s)
+                observations.append((label, result[1]))
+                return result
+
+            clock = mock.Mock(spec=["monotonic", "sleep"])
+            clock.monotonic.side_effect = monotonic
+            clock.sleep.side_effect = sleep
+            with mock.patch.object(gg3e, "time", clock), mock.patch.object(
+                gg3e, "verify_replica", observe_verify
+            ):
+                code, out, err = run.run("verify-only", reference=ref, replica="gossipgrid-0")
             self.assertNotEqual(code, 0, "verify-only must not pass on an incomplete subset")
-            # The bounded convergence loop reported the retriable "temporarily
-            # incomplete" finding (not a fatal comparison finding).
+            # Assert the actual typed verdict and retry behavior, not just a
+            # diagnostic string. No successful verification may be published.
+            self.assertEqual(
+                observations,
+                [("gossipgrid-%d" % i, gg3e.Verdict.INCOMPLETE if i == 0 else gg3e.Verdict.MATCH)
+                 for _ in range(2) for i in range(5)],
+                err,
+            )
             self.assertTrue(any("temporarily incomplete" in l for l in err.splitlines()), err)
+            self.assertNotIn("verify-only complete", out)
         finally:
             run.teardown()
 
