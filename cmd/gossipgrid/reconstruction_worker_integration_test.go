@@ -1754,6 +1754,15 @@ func TestReconstructionWorker_Integration_Shutdown(t *testing.T) {
 		var (
 			cancelObserved atomic.Bool
 			isInventory    atomic.Bool
+			// cancelSeen is closed exactly once, AFTER the handler observed
+			// the request cancellation. Worker exit alone does NOT
+			// establish this: the handler goroutine observes the client's
+			// disconnect asynchronously, so the test waits for the
+			// handler's own signal (explicit bounded synchronization,
+			// never an arbitrary sleep) instead of reading the flag
+			// immediately after worker.Done().
+			cancelSeen = make(chan struct{})
+			cancelOnce sync.Once
 		)
 		var prodHandler http.Handler
 		prodHandler = installPeerHandler(t, top.seedNode, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1765,6 +1774,7 @@ func TestReconstructionWorker_Integration_Shutdown(t *testing.T) {
 				// context is cancelled via Stop).
 				<-r.Context().Done()
 				cancelObserved.Store(true)
+				cancelOnce.Do(func() { close(cancelSeen) })
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
@@ -1807,7 +1817,15 @@ func TestReconstructionWorker_Integration_Shutdown(t *testing.T) {
 		}
 		// --- Assert: the handler observed request cancellation (the client
 		// cancelled the in-flight inventory request when Stop cancelled the
-		// worker's context).
+		// worker's context). Worker exit does NOT establish that the
+		// handler already observed it — the handler goroutine notices the
+		// client's disconnect asynchronously — so wait explicitly (and
+		// bounded) for the handler's own cancellation-observation signal.
+		select {
+		case <-cancelSeen:
+		case <-time.After(15 * time.Second):
+			t.Fatal("the blocked inventory request's handler did not observe request cancellation")
+		}
 		if !cancelObserved.Load() {
 			t.Error("expected the handler to observe request cancellation of the blocked inventory request")
 		}

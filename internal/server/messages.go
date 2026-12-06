@@ -11,6 +11,7 @@ import (
 
 	"gossipgrid/internal/lifecycle"
 	"gossipgrid/internal/store"
+	"gossipgrid/internal/telemetry"
 )
 
 const (
@@ -38,6 +39,12 @@ type messageHandler struct {
 	// exactly as before. now is injectable for deterministic tests.
 	retentionTTL time.Duration
 	now          func() time.Time
+
+	// telemetry is the bounded native event recorder (Milestone 6B Stage
+	// 2). It is nil (collection disabled) unless wired via
+	// server.WithTelemetry. Recording is strictly observational: it never
+	// changes admission, storage, or response behavior.
+	telemetry *telemetry.Recorder
 }
 
 // newMessageHandler creates a messageHandler with the given store. The clock
@@ -126,8 +133,17 @@ func (h *messageHandler) postMessages(w http.ResponseWriter, r *http.Request) {
 	// controller's single consistent authorization snapshot (ready state plus
 	// a fresh, valid, matching authoritative observation plus a matching
 	// durable binding, no lockout, not stopped).
+	// The operation's authority context is derived from the SAME coherent
+	// snapshot as its admission decision (CheckWriteFromSnapshot): a
+	// separate later metadata read would not establish that it belongs to
+	// the decision that admitted the write, and the local write is recorded
+	// under the authority context that actually authorized it — not any
+	// context published afterwards. Lifecycle-disabled operation keeps an
+	// empty (unknown) context.
+	var authClusterID, authEpochID string
 	if h.lifecycleCtrl != nil {
-		decision := h.lifecycleCtrl.Admission().CheckWrite(r.Context())
+		snap := h.lifecycleCtrl.Authorization()
+		decision := h.lifecycleCtrl.Admission().CheckWriteFromSnapshot(snap)
 		if !decision.Allowed {
 			writeJSONError(w, http.StatusServiceUnavailable, decision.Reason)
 			return
@@ -137,12 +153,22 @@ func (h *messageHandler) postMessages(w http.ResponseWriter, r *http.Request) {
 		// the request at one point in time; this recheck catches a concurrent
 		// revocation (a state transition or metadata change) that occurred
 		// while the request body was being decoded. A request blocked before
-		// admission cannot reach a store mutation.
-		recheck := h.lifecycleCtrl.Admission().CheckWrite(r.Context())
+		// admission cannot reach a store mutation. The recheck reads its own
+		// coherent snapshot, and the recorded context is taken from THAT
+		// snapshot — the one whose decision gated the mutation — so the
+		// decision and the recorded context can never come from two
+		// different authorization states.
+		recheckSnap := h.lifecycleCtrl.Authorization()
+		recheck := h.lifecycleCtrl.Admission().CheckWriteFromSnapshot(recheckSnap)
 		if !recheck.Allowed {
 			writeJSONError(w, http.StatusServiceUnavailable,
 				"admission revoked while request was in flight: "+recheck.Reason)
 			return
+		}
+		// Admission success implies fresh, valid metadata in the recheck
+		// snapshot; the context is read from it, not assumed.
+		if m := recheckSnap.Metadata; m != nil {
+			authClusterID, authEpochID = m.ClusterID, m.EpochID
 		}
 	}
 
@@ -158,6 +184,14 @@ func (h *messageHandler) postMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+
+	// Milestone 6B Stage 2: record the local message creation ONLY after
+	// the successful storage operation (a failed or rejected POST never
+	// produces this event), under the authority context captured at the
+	// admission boundary above (unknown for lifecycle-disabled operation).
+	// Telemetry is strictly observational: a nil or disabled recorder is a
+	// no-op and recording never affects the response.
+	h.telemetry.RecordMessageLocalWithAuthority(msg.ID, authClusterID, authEpochID)
 
 	// Milestone 4B: notify the gossip engine of a new local message.
 	// The callback is non-blocking (it enqueues to a bounded channel).

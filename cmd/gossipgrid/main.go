@@ -37,6 +37,7 @@ import (
 	"gossipgrid/internal/retention"
 	"gossipgrid/internal/server"
 	"gossipgrid/internal/store"
+	"gossipgrid/internal/telemetry"
 	"gossipgrid/internal/web"
 )
 
@@ -152,6 +153,31 @@ func run() (retErr error) {
 		}
 	}()
 
+	// Milestone 6B Stage 2: the bounded native event telemetry recorder.
+	// Created once per process with a fresh crypto-random stream identity
+	// (a process restart never continues the previous stream's sequence).
+	// Collection is opt-in (GOSSIPGRID_TELEMETRY_ENABLED, default false):
+	// when disabled, the recorder is still wired into the subsystems but
+	// every recording call is an explicit, honest no-op, preserving the
+	// existing behavior exactly. Telemetry is strictly observational: it
+	// never affects replication, lifecycle, storage, or authorization.
+	telRec, telErr := telemetry.NewRecorder(cfg.NodeID, telemetry.Config{
+		Enabled:         cfg.TelemetryEnabled,
+		Capacity:        cfg.TelemetryCapacity,
+		RetentionWindow: cfg.TelemetryRetention,
+	})
+	if telErr != nil {
+		return fmt.Errorf("initializing telemetry recorder: %w", telErr)
+	}
+	if cfg.TelemetryEnabled {
+		telCap, telWindow := telRec.Retention()
+		logger.Info("native event telemetry enabled",
+			slog.String("stream_id", telRec.StreamID()),
+			slog.Int("capacity", telCap),
+			slog.Duration("retention_window", telWindow),
+		)
+	}
+
 	logger.Info("starting gossipgrid",
 		slog.String("version", Version),
 		slog.String("node", cfg.NodeID),
@@ -194,6 +220,9 @@ func run() (retErr error) {
 		if gEngine == nil {
 			return fmt.Errorf("gossip engine initialization failed (see logs)")
 		}
+		// Milestone 6B Stage 2: wire the telemetry recorder into the gossip
+		// engine's delivery path (attempt/acknowledged/failed boundaries).
+		gEngine.SetTelemetry(telRec)
 		// Defer gossip engine shutdown (after the HTTP servers are stopped).
 		gStop = gEngine.Stop
 		defer func() {
@@ -256,6 +285,24 @@ func run() (retErr error) {
 		// its epoch and must remain unready.
 		if cfg.LifecycleEnabled {
 			machine := lifecycle.NewMachine(nil)
+			// Milestone 6B Stage 2: observe validated lifecycle transitions
+			// at the state machine's single authoritative transition point.
+			// The hook is purely observational (the recorder's record path
+			// is non-blocking); transitions never depend on it. Installed
+			// only when collection is enabled.
+			//
+			// Reason-code contract (section 5): the state machine's
+			// transition reasons are developer-authored diagnostic
+			// sentences that embed cluster/epoch identities. They are
+			// mapped through lifecycle.TelemetryReasonCode to a bounded,
+			// deliberately selected code BEFORE recording — the raw
+			// reason text (which may contain interpolated internal
+			// details) never reaches the telemetry stream.
+			if cfg.TelemetryEnabled {
+				machine.SetTransitionHook(func(prev, next, reason string) {
+					telRec.RecordLifecycle(prev, next, lifecycle.TelemetryReasonCode(reason))
+				})
+			}
 			// Build the authoritative metadata source.
 			//
 			// In Milestone 5A (the 7A default) there is no production
@@ -340,6 +387,22 @@ func run() (retErr error) {
 				defer cancel()
 				lifeCtrl.Stop(shutdownCtx)
 			}()
+			// Milestone 6B Stage 2 (section 5): publish the established
+			// authority context to the telemetry recorder so recorded
+			// events are stamped with the cluster/epoch authority in
+			// effect AT RECORD TIME. The observer is invoked by the
+			// controller outside its lock when fresh, valid metadata is
+			// accepted; SetAuthority is a nonblocking atomic store and
+			// never retroactively relabels already-recorded events. When
+			// collection is disabled no observer is installed (the
+			// recorder is a no-op), and when the lifecycle is disabled
+			// the authority context is simply never published — unknown
+			// authority remains unknown (empty fields).
+			if cfg.TelemetryEnabled {
+				lifeCtrl.SetAuthorityObserver(func(clusterID, epochID string) {
+					telRec.SetAuthority(clusterID, epochID)
+				})
+			}
 			if err := lifeCtrl.Start(ctx); err != nil {
 				return fmt.Errorf("starting lifecycle controller: %w", err)
 			}
@@ -432,6 +495,14 @@ func run() (retErr error) {
 		}
 	}
 
+	// Milestone 6B Stage 2: wire the telemetry recorder into the peer
+	// server's inbound message-exchange path (inserted/duplicate/conflict/
+	// expired boundaries). Observational only; a disabled recorder is a
+	// no-op.
+	if peerSrv != nil {
+		peerSrv.SetTelemetry(telRec)
+	}
+
 	// Milestone 6: build the browser authentication reloader and the web
 	// handler. Authentication is enabled by default (fail-closed): when
 	// cfg.AuthEnabled is true and the insecure development mode is off, the
@@ -487,6 +558,9 @@ func run() (retErr error) {
 	if cfg.InitialSyncBarrierEnabled {
 		expected := expectedReplicaIdentities(cfg.StatefulSetName, cfg.ExpectedReplicas)
 		initialSyncTracker = antientropy.NewInitialSyncTracker(expected, cfg.NodeID)
+		// Milestone 6B Stage 2: the barrier's single pending -> complete
+		// flip publishes an initial_sync completion event. Observational.
+		initialSyncTracker.SetTelemetry(telRec)
 		logger.Info("initial anti-entropy synchronization barrier enabled",
 			slog.Int("expected_remote_peers", initialSyncTracker.Status().Expected),
 			slog.String("local", cfg.NodeID),
@@ -509,6 +583,10 @@ func run() (retErr error) {
 		CookieSecure:       cfg.AuthCookieSecure,
 		RetentionTTL:       cfg.MessageRetentionTTL,
 		InitialSyncTracker: initialSyncTracker,
+		// Milestone 6B Stage 2: the recorder backs the authenticated web
+		// telemetry API (GET /api/telemetry) and the message_local
+		// instrumentation of the public message mux.
+		Telemetry: telRec,
 	}
 	// Bridge discovery.Snapshot into web.DiscoverySnapshot (avoiding an import
 	// cycle and decoupling the web package from discovery's internal types).
@@ -626,6 +704,43 @@ func run() (retErr error) {
 	// disabled, remote observations cannot be performed and are represented
 	// explicitly as locally blocked — never as confirmed network failures,
 	// and never over an insecure-HTTP fallback.
+	// The discovery bridge closure is shared by the cluster view and the
+	// telemetry aggregator (Milestone 6B Stage 2): one discovery snapshot
+	// semantic, one membership source for both aggregations.
+	clusterDiscovery := func() web.ClusterViewDiscovery {
+		ds := discMgr.Snapshot()
+		peers := make([]web.ClusterViewPeer, 0, len(ds.Peers))
+		for _, p := range ds.Peers {
+			id := p.PodIdentity
+			if id == "" {
+				id = p.Hostname
+			}
+			peers = append(peers, web.ClusterViewPeer{
+				Identity:    id,
+				DialAddr:    p.Address,
+				PodIdentity: p.PodIdentity,
+			})
+		}
+		expected := make([]string, len(ds.ExpectedIdentities))
+		for i, id := range ds.ExpectedIdentities {
+			expected[i] = id.Hostname
+		}
+		var localNodeID string
+		if ds.LocalNode != nil {
+			localNodeID = ds.LocalNode.PodIdentity
+		}
+		n, _ := strconv.Atoi(cfg.ExpectedReplicas)
+		return web.ClusterViewDiscovery{
+			Mode:               string(ds.Mode),
+			Stale:              ds.Stale,
+			LastUpdated:        ds.LastUpdated,
+			ExpectedReplicas:   n,
+			ExpectedIdentities: expected,
+			DiscoveredPeers:    peers,
+			LocalNodeID:        localNodeID,
+		}
+	}
+
 	webCfg.ClusterViewAggregator = web.NewClusterViewAggregator(
 		func() web.ClusterViewLocal {
 			d := web.ClusterViewLocal{
@@ -680,39 +795,7 @@ func run() (retErr error) {
 			d.ReadinessKnown = true
 			return d
 		},
-		func() web.ClusterViewDiscovery {
-			ds := discMgr.Snapshot()
-			peers := make([]web.ClusterViewPeer, 0, len(ds.Peers))
-			for _, p := range ds.Peers {
-				id := p.PodIdentity
-				if id == "" {
-					id = p.Hostname
-				}
-				peers = append(peers, web.ClusterViewPeer{
-					Identity:    id,
-					DialAddr:    p.Address,
-					PodIdentity: p.PodIdentity,
-				})
-			}
-			expected := make([]string, len(ds.ExpectedIdentities))
-			for i, id := range ds.ExpectedIdentities {
-				expected[i] = id.Hostname
-			}
-			var localNodeID string
-			if ds.LocalNode != nil {
-				localNodeID = ds.LocalNode.PodIdentity
-			}
-			n, _ := strconv.Atoi(cfg.ExpectedReplicas)
-			return web.ClusterViewDiscovery{
-				Mode:               string(ds.Mode),
-				Stale:              ds.Stale,
-				LastUpdated:        ds.LastUpdated,
-				ExpectedReplicas:   n,
-				ExpectedIdentities: expected,
-				DiscoveredPeers:    peers,
-				LocalNodeID:        localNodeID,
-			}
-		},
+		clusterDiscovery,
 		func(ctx context.Context, dialAddr, expectedIdentity string) (*peertls.PeerStatusInfo, error) {
 			// peerClient is fully initialized before this aggregator is
 			// exposed to requests, and the aggregator only invokes this
@@ -724,6 +807,63 @@ func run() (retErr error) {
 		peerMgr != nil,
 		nil,
 	)
+
+	// Milestone 6B Stage 2: wire the telemetry aggregator into the web
+	// handler. It reuses the Stage 1 cluster-view machinery (shared
+	// membership construction, bounded worker pool, per-peer timeout,
+	// aggregation budget, shutdown contract) and the SAME shared peer
+	// client for authenticated remote telemetry retrieval. The local page
+	// comes from the in-process recorder (an honest disabled page when
+	// collection is off).
+	webCfg.TelemetryAggregator = web.NewTelemetryAggregator(
+		cfg.NodeID,
+		// Incremental collection (Milestone 6B Stage 2): the browser's
+		// cursor for the local source replica is threaded through to the
+		// recorder's cursor read. A non-empty streamID establishes the
+		// stream, so afterSeq == 0 reads it from its beginning; only an
+		// empty streamID with afterSeq == 0 selects fresh-snapshot mode.
+		func(afterSeq uint64, streamID string, limit int) telemetry.Page {
+			return telRec.EventsAfter(streamID, afterSeq, limit)
+		},
+		clusterDiscovery,
+		func(ctx context.Context, dialAddr, expectedIdentity string, limit int, afterSeq uint64, streamID string) (*telemetry.Page, error) {
+			// peerClient is fully initialized before this aggregator is
+			// exposed to requests, and the aggregator only invokes this
+			// closure when remote observation is enabled — which implies
+			// peerMgr != nil, hence peerClient != nil. The dial address
+			// and expected identity come exclusively from the authorized
+			// discovery snapshot, never from request-supplied cursors.
+			return peerClient.GetTelemetry(ctx, dialAddr, expectedIdentity, limit, afterSeq, streamID)
+		},
+		cfg.PeerIdentitySuffix,
+		peerMgr != nil,
+		nil,
+	)
+
+	// Milestone 6B Stage 2 (authority association, corrected): the
+	// telemetry response carries the authority classification context so
+	// the browser can distinguish current-authority, historical-authority,
+	// and unknown activity. The current-authority classification is derived
+	// from the controller's COHERENT authorization snapshot (the same
+	// decision admission, readiness, and the peer handlers make — metadata
+	// freshness and authority validity included), NOT from the recorder's
+	// cached published context, which retains the last accepted context
+	// even when lifecycle authority is stale or invalid. When current
+	// authority cannot be established, the context is unknown: historical
+	// events remain inspectable under their own recorded context.
+	webCfg.TelemetryAggregator.SetAuthoritySource(newTelemetryAuthoritySource(lifeCtrl))
+
+	// Shared diagnostic resource ownership (Milestone 6B Stage 2): ONE
+	// process-wide budget shared by both diagnostic aggregators, so the
+	// documented combined limits actually hold across both endpoints — at
+	// most two simultaneous diagnostic aggregations and at most five
+	// concurrent diagnostic peer requests regardless of which endpoint
+	// (/api/clusterview or /api/telemetry) the work originates from. Excess
+	// work is rejected promptly (no queue); each worker remains bounded by
+	// the per-peer timeout and the aggregation budget.
+	diagResources := web.NewDiagnosticResources()
+	webCfg.ClusterViewAggregator.SetDiagnosticResources(diagResources)
+	webCfg.TelemetryAggregator.SetDiagnosticResources(diagResources)
 
 	publicHandler := web.NewHandler(webCfg)
 	srv := server.NewServer(cfg.HTTPAddr, publicHandler)
@@ -837,6 +977,11 @@ func run() (retErr error) {
 		if aEngine == nil {
 			return fmt.Errorf("anti-entropy engine initialization failed (see logs)")
 		}
+		// Milestone 6B Stage 2: wire the telemetry recorder into the
+		// reconciliation engine (page commits, sweep completion, per-record
+		// insertions, conflicts, retention skips) and — through the engine —
+		// the bootstrap sweep's page-commit boundaries. Observational only.
+		aEngine.SetTelemetry(telRec)
 		// Defer anti-entropy engine shutdown.
 		defer func() {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
@@ -1113,10 +1258,12 @@ func run() (retErr error) {
 			}
 		default:
 		}
-		// Cancel in-flight cluster-view aggregations at shutdown. This does
-		// NOT change HTTP graceful-shutdown semantics: cancelled
-		// aggregations simply return their explicit partial results.
+		// Cancel in-flight cluster-view and telemetry aggregations at
+		// shutdown. This does NOT change HTTP graceful-shutdown semantics:
+		// cancelled aggregations simply return their explicit partial
+		// results.
 		webCfg.ClusterViewAggregator.Shutdown()
+		webCfg.TelemetryAggregator.Shutdown()
 		// Shut down the other listener (it may have started or not).
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
@@ -1129,10 +1276,12 @@ func run() (retErr error) {
 			slog.String("node", cfg.NodeID),
 			slog.String("reason", "signal received"),
 		)
-		// Cancel in-flight cluster-view aggregations at shutdown. This does
-		// NOT change HTTP graceful-shutdown semantics: cancelled
-		// aggregations simply return their explicit partial results.
+		// Cancel in-flight cluster-view and telemetry aggregations at
+		// shutdown. This does NOT change HTTP graceful-shutdown semantics:
+		// cancelled aggregations simply return their explicit partial
+		// results.
 		webCfg.ClusterViewAggregator.Shutdown()
+		webCfg.TelemetryAggregator.Shutdown()
 		// Give in-flight requests the configured grace period to complete.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
@@ -1194,6 +1343,52 @@ func (p controllerEpochProvider) Enforcement() bool { return p.enforced }
 
 func newControllerEpochProvider(ctrl *lifecycle.Controller) controllerEpochProvider {
 	return controllerEpochProvider{ctrl: ctrl, enforced: true}
+}
+
+// newTelemetryAuthoritySource builds the telemetry aggregator's authority
+// classification source (Milestone 6B Stage 2, corrected). The returned
+// function reports whether lifecycle protection is enabled on the serving
+// replica and the currently established cluster/epoch identities. Current
+// authority is derived from the controller's COHERENT authorization
+// snapshot — the same single consistent decision (metadata freshness and
+// authority validity included) that admission, readiness, and the peer
+// handlers make — NOT from the recorder's cached published context, which
+// retains the last accepted context even when lifecycle authority becomes
+// stale or invalid.
+//
+// When current authority cannot be established (lifecycle disabled, no
+// controller, or a snapshot that is not authorized — unready, stale,
+// invalid, stopped, or binding-mismatched), the identities are reported
+// UNKNOWN (empty): historical events remain inspectable under their own
+// recorded contexts, but nothing is presented as current-epoch evidence.
+func newTelemetryAuthoritySource(lifeCtrl *lifecycle.Controller) func() (bool, string, string) {
+	return func() (bool, string, string) {
+		if lifeCtrl == nil || !lifeCtrl.Admission().Enabled() {
+			return false, "", ""
+		}
+		clusterID, epochID := currentTelemetryAuthority(lifeCtrl.Authorization())
+		return true, clusterID, epochID
+	}
+}
+
+// currentTelemetryAuthority classifies a coherent authorization snapshot
+// into the currently established cluster/epoch identities for telemetry
+// authority classification. It returns the metadata identities ONLY when
+// the snapshot is fully authorized (ready state plus a fresh, valid,
+// matching authoritative observation plus a matching durable binding, not
+// stopped) AND the identity is COMPLETE (both cluster and epoch nonempty).
+// Any other snapshot — or an incomplete identity — reports unknown
+// (empty, empty): incomplete authority identities can never be classified
+// as current.
+func currentTelemetryAuthority(snap lifecycle.AuthorizationSnapshot) (clusterID, epochID string) {
+	if !snap.Authorized() {
+		return "", ""
+	}
+	m := snap.Metadata
+	if m == nil || m.ClusterID == "" || m.EpochID == "" {
+		return "", ""
+	}
+	return m.ClusterID, m.EpochID
 }
 
 // controllerBootstrapProvider adapts the lifecycle controller to the

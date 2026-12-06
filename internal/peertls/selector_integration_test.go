@@ -244,14 +244,14 @@ func newmTLSSource(t *testing.T, ca *testCA, podID, clusterID, epochID, state st
 // distinction (absent vs. present vs. read-failed) is exercised with the
 // production store. It returns both the controller and the real store so
 // tests can verify the persisted binding directly via store.GetBinding.
-func newSelectorTestController(t *testing.T, nodeID, seedIdentity string, meta lifecycle.ClusterMetadata) (*lifecycle.Controller, *store.Store) {
+func newSelectorTestController(t *testing.T, nodeID string, meta lifecycle.ClusterMetadata) (*lifecycle.Controller, *store.Store) {
 	t.Helper()
 	metaSrc := &testMetaSource{meta: meta, avail: true}
 	bindingStore := newRealBindingStore(t)
 	ctrl := lifecycle.NewController(lifecycle.Config{
 		MetadataPollInterval: 100 * time.Millisecond,
 		NodeID:               nodeID,
-		SeedIdentity:         seedIdentity,
+		SeedIdentity:         "gossipgrid-0",
 		Enabled:              true,
 	}, lifecycle.NewMachine(nil), metaSrc, bindingStore, nil)
 	if err := ctrl.Start(context.Background()); err != nil {
@@ -312,7 +312,7 @@ func TestSelectorIntegration_RealMTLS(t *testing.T) {
 	reqClient.SetBootstrapEpochProvider(&selectorTestBootstrapProvider{ctrl: nil}) // placeholder
 
 	// The controller is in DISCOVERING (no binding, initialized metadata).
-	ctrl, bindingStore := newSelectorTestController(t, "gossipgrid-1", "gossipgrid-0", meta)
+	ctrl, bindingStore := newSelectorTestController(t, "gossipgrid-1", meta)
 	if ctrl.State() != lifecycle.DISCOVERING {
 		t.Fatalf("expected DISCOVERING after Start; got %s", ctrl.State())
 	}
@@ -586,7 +586,7 @@ func TestSelectorIntegration_UnsuccessfulUnbound(t *testing.T) {
 	reqMgr := newSelectorTestManager(t, reqCert, reqKey, reqTrust, "gossipgrid-1")
 	reqClient := NewClient(reqMgr)
 
-	ctrl, bindingStore := newSelectorTestController(t, "gossipgrid-1", "gossipgrid-0", meta)
+	ctrl, bindingStore := newSelectorTestController(t, "gossipgrid-1", meta)
 	if ctrl.State() != lifecycle.DISCOVERING {
 		t.Fatalf("expected DISCOVERING after Start; got %s", ctrl.State())
 	}
@@ -656,7 +656,7 @@ func TestSelectorIntegration_IdentityMismatch(t *testing.T) {
 	reqMgr := newSelectorTestManager(t, reqCert, reqKey, reqTrust, "gossipgrid-1")
 	reqClient := NewClient(reqMgr)
 
-	ctrl, _ := newSelectorTestController(t, "gossipgrid-1", "gossipgrid-0", meta)
+	ctrl, _ := newSelectorTestController(t, "gossipgrid-1", meta)
 	reqClient.SetEpochProvider(&selectorTestEpochProvider{ctrl: ctrl})
 	reqClient.SetBootstrapEpochProvider(&selectorTestBootstrapProvider{ctrl: ctrl})
 

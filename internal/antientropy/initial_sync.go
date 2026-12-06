@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"gossipgrid/internal/readiness"
+	"gossipgrid/internal/telemetry"
 )
 
 // InitialSyncTracker is a concurrency-safe, in-memory tracker for the
@@ -52,6 +53,21 @@ type InitialSyncTracker struct {
 
 	// diagnostics (not readiness-relevant; bounded by membership).
 	lastReason string
+
+	// tel is the optional bounded telemetry recorder (Milestone 6B Stage
+	// 2). When set (via SetTelemetry before the tracker is wired into the
+	// engine), the single pending -> complete transition publishes an
+	// initial_sync completion event. A nil recorder (the default) is the
+	// disabled state: recording is a no-op. Observational only; it never
+	// affects the barrier decision or readiness.
+	tel *telemetry.Recorder
+}
+
+// SetTelemetry configures the optional bounded telemetry recorder
+// (Milestone 6B Stage 2). It must be called before the tracker is wired
+// into the anti-entropy engine. A nil recorder is the disabled state.
+func (t *InitialSyncTracker) SetTelemetry(r *telemetry.Recorder) {
+	t.tel = r
 }
 
 // NewInitialSyncTracker creates a tracker in the pending state with the given
@@ -142,6 +158,11 @@ func (t *InitialSyncTracker) RecordComplete(peerID string) bool {
 		t.complete = true
 		t.completeAt = time.Now()
 		t.lastReason = "initial synchronization complete"
+		// Milestone 6B Stage 2: the barrier flip is the single established
+		// initial-sync completion boundary (one-shot; it can only fire on
+		// this call). Observational: recorded under t.mu, and the
+		// recorder's record path is non-blocking by construction.
+		t.tel.RecordInitialSync(len(t.completedSet), "initial synchronization barrier complete")
 		return true
 	}
 	return false

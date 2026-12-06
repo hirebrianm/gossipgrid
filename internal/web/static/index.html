@@ -23,14 +23,14 @@
       <div class="cluster-view-header">
         <h2>Cluster Topology</h2>
         <div class="cluster-view-controls">
-          <button type="button" id="cv-refresh" class="btn-secondary">Refresh</button>
+          <button type="button" id="cv-refresh" class="btn btn-secondary">Refresh</button>
           <label class="cv-auto-label">
             <input type="checkbox" id="cv-auto" checked>
             <span>Auto (15s)</span>
           </label>
-          <button type="button" id="cv-zoom-out" class="btn-secondary" aria-label="Zoom out" title="Zoom out">−</button>
-          <button type="button" id="cv-zoom-in" class="btn-secondary" aria-label="Zoom in" title="Zoom in">+</button>
-          <button type="button" id="cv-fit" class="btn-secondary" title="Fit the diagram to the current membership">Fit view</button>
+          <button type="button" id="cv-zoom-out" class="btn btn-secondary" aria-label="Zoom out" title="Zoom out">−</button>
+          <button type="button" id="cv-zoom-in" class="btn btn-secondary" aria-label="Zoom in" title="Zoom in">+</button>
+          <button type="button" id="cv-fit" class="btn btn-secondary" title="Fit the diagram to the current membership">Fit view</button>
         </div>
       </div>
       <div class="cluster-view-summary" id="cv-summary">
@@ -74,6 +74,52 @@
       </div>
     </div>
 
+    <!-- Telemetry (Milestone 6B Stage 2) -->
+    <div class="panel telemetry-panel" id="telemetry-panel">
+      <div class="cluster-view-header">
+        <h2>Telemetry — recent events</h2>
+        <div class="cluster-view-controls">
+          <label class="tel-filter-label" for="tel-filter">Message ID filter</label>
+          <input type="text" id="tel-filter" class="tel-filter-input" placeholder="filter events by message ID">
+          <button type="button" id="tel-refresh" class="btn btn-secondary">Refresh</button>
+        </div>
+      </div>
+      <div class="cluster-view-summary" id="tel-summary">
+        <span class="cv-summary-item" id="tel-availability">Telemetry: loading…</span>
+        <span class="cv-summary-item" id="tel-authority">…</span>
+        <span class="cv-summary-item" id="tel-retained">…</span>
+        <span class="cv-summary-item" id="tel-loss">…</span>
+        <span class="cv-summary-item" id="tel-gaps">…</span>
+        <span class="cv-summary-item" id="tel-aggregated-at">…</span>
+      </div>
+      <div class="cv-warning" id="tel-warning" hidden></div>
+      <div class="panel-meta" id="tel-event-count"></div>
+      <div class="tel-event-container">
+        <table class="tel-table">
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Replica</th>
+              <th>Kind</th>
+              <th>Outcome</th>
+              <th>Authority</th>
+              <th>Message</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody id="tel-events"></tbody>
+        </table>
+        <div class="empty" id="tel-empty" hidden>No telemetry events collected yet.</div>
+      </div>
+      <p class="cv-caption">Events are collected by each replica and observed from peers over peer mTLS.
+        The list is a bounded browser-side history (deduplicated by stream and sequence); filtering by
+        message ID narrows the view to one message’s events. Availability gaps and stream restarts are
+        reported explicitly, never hidden. Each event’s authority column distinguishes current-authority
+        activity from historical-authority activity, unknown authority, and lifecycle-disabled operation —
+        historical events remain inspectable but are never presented as evidence of current-epoch
+        propagation.</p>
+    </div>
+
     <div class="layout">
       <!-- Left column: messages -->
       <div>
@@ -83,10 +129,10 @@
           <form id="msg-form" class="form-row">
             <label for="msg-body">Submit a message</label>
             <textarea id="msg-body" name="body" rows="3" maxlength="4096" placeholder="Message body (max 4096 bytes)"></textarea>
-            <button type="submit" id="msg-submit">Submit</button>
+            <button type="submit" id="msg-submit" class="btn btn-primary">Submit</button>
           </form>
           <div class="form-row" style="display:flex; gap:8px;">
-            <button type="button" id="msg-refresh" class="btn-secondary">Refresh</button>
+            <button type="button" id="msg-refresh" class="btn btn-secondary">Refresh</button>
           </div>
           <ul class="msg-list" id="msg-list"></ul>
           <div class="empty" id="msg-empty" hidden>No messages yet.</div>

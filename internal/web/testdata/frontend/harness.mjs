@@ -14,7 +14,10 @@
 
 import { writeFileSync } from "node:fs";
 import { CDP, findChrome, launchChrome, openPage, sleep } from "./cdp.mjs";
-import { cvFixture, healthy3, localReplica, remoteReplica } from "./fixtures.mjs";
+import {
+  cvFixture, disabledTelView, healthy3, localReplica, remoteReplica,
+  telEvent, telPage, telReplica, telView,
+} from "./fixtures.mjs";
 
 function arg(name, def) {
   const i = process.argv.indexOf("--" + name);
@@ -727,6 +730,1347 @@ scenario("cv.hidden_tab_stops_polling_and_visible_tab_resumes", async (ctx) => {
   if (!resumed) throw new Error("no cluster view request after the tab became visible again");
 });
 
+// == Messages: confirmed display, dedup, submission behavior ==================
+
+// Canonical message IDs: the browser validates 201 acknowledgments against
+// the API contract (canonical UUIDv7 — lowercase hyphenated 8-4-4-4-12,
+// version nibble 7, variant nibble 8-9-a-b), so every synthetic message ID
+// in this suite must be canonical.
+const MSG_ID_CONFIRM = "019c0f1e-6c0a-7c00-8000-000000000001";
+const MSG_ID_DEDUP = "019c0f1e-6c0a-7c00-8000-000000000002";
+const MSG_ID_SLOW = "019c0f1e-6c0a-7c00-8000-000000000003";
+const MSG_ID_NOLIST = "019c0f1e-6c0a-7c00-8000-000000000004";
+const MSG_ID_DELAY = "019c0f1e-6c0a-7c00-8000-000000000005";
+const MSG_ID_TTL = "019c0f1e-6c0a-7c00-8000-000000000006";
+// msgID builds a canonical ID for generated probes.
+const msgID = (n) => "019c0f1e-6c0a-7c00-8000-" + String(n).padStart(12, "0");
+
+scenario("msg.submit_shows_confirmed_message_and_focuses_telemetry_filter", async (ctx) => {
+  await ctx.ctl({
+    msgPost: { mode: "ok", id: MSG_ID_CONFIRM },
+    messages: { total: 0, messages: [] },
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.getElementById('msg-empty') && !document.getElementById('msg-empty').hidden", 8000, "empty message list");
+
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'hello telemetry';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+
+  await ctx.waitFor(
+    "(function(){ var p = document.querySelector('#msg-list .msg-pill');" +
+    " return p && p.textContent.indexOf('server-confirmed') >= 0; })()",
+    8000, "server-confirmed pill");
+
+  const row = await ctx.eval(
+    "(function(){ var li = document.querySelector('#msg-list .msg-confirmed-row');" +
+    " if (!li) return null;" +
+    " return {id: li.querySelector('.msg-id').textContent," +
+    "  body: li.querySelector('.msg-body').textContent," +
+    "  meta: li.querySelector('.msg-meta').textContent}; })()");
+  if (!row || row.id !== MSG_ID_CONFIRM) throw new Error("confirmed row id wrong: " + JSON.stringify(row));
+  if (row.body !== "hello telemetry") throw new Error("confirmed row body wrong: " + JSON.stringify(row));
+  if (!/from gossipgrid-0/.test(row.meta)) throw new Error("confirmed row missing origin: " + row.meta);
+
+  if (await ctx.eval("document.getElementById('msg-body').value") !== "") {
+    throw new Error("input not cleared after a confirmed 201 submission");
+  }
+  if (await ctx.eval("document.getElementById('msg-submit').disabled")) {
+    throw new Error("submit button not re-enabled after success");
+  }
+  // Cross-panel convenience: the telemetry filter focuses the new message.
+  const filterVal = await ctx.eval("document.getElementById('tel-filter').value");
+  if (filterVal !== MSG_ID_CONFIRM) {
+    throw new Error("telemetry filter not focused on the new message: " + JSON.stringify(filterVal));
+  }
+  const c = await ctx.counters();
+  if (c.msgPosts !== 1) throw new Error("msgPosts = " + c.msgPosts + ", want 1");
+});
+
+scenario("msg.confirmed_row_survives_refresh_and_merges_dedup_by_id", async (ctx) => {
+  await ctx.ctl({
+    msgPost: { mode: "ok", id: MSG_ID_DEDUP },
+    messages: { total: 0, messages: [] },
+  });
+  await ctx.goto("/");
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'persist me';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor("document.querySelector('#msg-list .msg-pill') !== null", 8000, "confirmed pill");
+
+  // (1) A server list that does NOT contain the confirmed message yet must
+  // not remove it — propagation to this view is asynchronous.
+  await ctx.ctl({
+    messages: {
+      total: 1,
+      messages: [{ id: "server-1", body: "server message", origin: "gossipgrid-1", created_at: "2026-12-04T11:59:00Z" }],
+    },
+  });
+  await ctx.eval("document.getElementById('msg-refresh').click()");
+  await ctx.waitFor("document.getElementById('msg-list').textContent.indexOf('server message') >= 0", 8000, "server message rendered");
+  let ids = await ctx.eval("Array.prototype.map.call(document.querySelectorAll('#msg-list .msg-id'), function(e){ return e.textContent; })");
+  if (ids.indexOf(MSG_ID_DEDUP) < 0) {
+    throw new Error("confirmed message vanished when the server list lacked it: " + JSON.stringify(ids));
+  }
+  if (ids.indexOf("server-1") < 0) throw new Error("server message not merged: " + JSON.stringify(ids));
+  if (ids.length !== 2) throw new Error("row count = " + ids.length + ", want 2 (server + confirmed): " + JSON.stringify(ids));
+
+  // (2) Once the server list contains the confirmed ID (twice), the row is
+  // rendered ONCE with the "recently confirmed" pill.
+  await ctx.ctl({
+    messages: {
+      total: 3,
+      messages: [
+        { id: MSG_ID_DEDUP, body: "persist me", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+        { id: MSG_ID_DEDUP, body: "persist me", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+        { id: "server-1", body: "server message", origin: "gossipgrid-1", created_at: "2026-12-04T11:59:00Z" },
+      ],
+    },
+  });
+  await ctx.eval("document.getElementById('msg-refresh').click()");
+  await sleep(600);
+  ids = await ctx.eval("Array.prototype.map.call(document.querySelectorAll('#msg-list .msg-id'), function(e){ return e.textContent; })");
+  const dedupCount = ids.filter((x) => x === MSG_ID_DEDUP).length;
+  if (dedupCount !== 1) throw new Error("duplicate IDs rendered " + dedupCount + " time(s), want 1: " + JSON.stringify(ids));
+  if (ids.length !== 2) throw new Error("row count = " + ids.length + ", want 2 after dedup: " + JSON.stringify(ids));
+  const pill = await ctx.eval(
+    "(function(){ var li = Array.prototype.find.call(document.querySelectorAll('#msg-list li'), function(x){" +
+    " return x.querySelector('.msg-id').textContent === '" + MSG_ID_DEDUP + "'; });" +
+    " var p = li && li.querySelector('.msg-pill'); return p ? p.textContent : null; })()");
+  if (pill !== "recently confirmed") {
+    throw new Error("pill for a server-listed confirmed message = " + JSON.stringify(pill) + ", want \"recently confirmed\"");
+  }
+});
+
+scenario("msg.pending_guard_blocks_duplicate_submission_while_slow", async (ctx) => {
+  await ctx.ctl({
+    msgPost: { mode: "slow", ms: 1200, id: MSG_ID_SLOW },
+    messages: { total: 0, messages: [] },
+  });
+  await ctx.goto("/");
+  await ctx.ctl({ resetCounters: true });
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'once only';" +
+    " var f = document.getElementById('msg-form');" +
+    " f.requestSubmit(); f.requestSubmit(); })()");
+  await sleep(400); // well inside the 1200ms server delay
+  const mid = await ctx.counters();
+  if (mid.msgPosts !== 1) {
+    throw new Error("msgPosts = " + mid.msgPosts + " during a slow in-flight POST, want 1 (pending guard)");
+  }
+  if (!(await ctx.eval("document.getElementById('msg-submit').disabled"))) {
+    throw new Error("submit button not disabled while a submission is in flight");
+  }
+  await ctx.waitFor("document.querySelector('#msg-list .msg-pill') !== null", 8000, "confirmed pill after slow response");
+  if (await ctx.eval("document.getElementById('msg-submit').disabled")) {
+    throw new Error("submit button not re-enabled after the response");
+  }
+  const c = await ctx.counters();
+  if (c.msgPosts !== 1) throw new Error("msgPosts = " + c.msgPosts + ", want 1 (no duplicate POST)");
+});
+
+scenario("msg.ambiguous_network_failure_preserves_input_and_never_retries", async (ctx) => {
+  await ctx.ctl({ msgPost: "netfail", messages: { total: 0, messages: [] } });
+  await ctx.goto("/");
+  await ctx.ctl({ resetCounters: true });
+  // Spy on window.fetch to distinguish APP-level retries from any
+  // network-level resends of a single fetch call.
+  await ctx.eval(
+    "(function(){ window.__fetchLog = [];" +
+    " var of = window.fetch;" +
+    " window.fetch = function(u, o){" +
+    "  window.__fetchLog.push(String(u) + ' ' + ((o && o.method) || 'GET'));" +
+    "  return of.apply(this, arguments); }; })()");
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'check me later';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+
+  await ctx.waitFor(
+    "(document.getElementById('banner').textContent || '').indexOf('may or may not have succeeded') >= 0",
+    8000, "ambiguous submission banner");
+  const bannerCls = await ctx.eval("document.getElementById('banner').className");
+  if (!/\bwarn\b/.test(bannerCls)) throw new Error("banner class = " + JSON.stringify(bannerCls) + ", want warn kind");
+
+  const kept = await ctx.eval("document.getElementById('msg-body').value");
+  if (kept !== "check me later") {
+    throw new Error("input was cleared on an AMBIGUOUS failure: " + JSON.stringify(kept));
+  }
+  if (!(await ctx.isVisible("#banner"))) throw new Error("ambiguous banner not visible");
+
+  await sleep(1300); // a blind auto-retry would show up here
+  const fetchLog = await ctx.eval("window.__fetchLog || []");
+  const postCalls = fetchLog.filter((x) => x.indexOf("POST") >= 0).length;
+  if (postCalls !== 1) {
+    throw new Error("app issued " + postCalls + " fetch POST call(s), want exactly 1 (no app-level auto-retry); fetchLog=" +
+      JSON.stringify(fetchLog));
+  }
+  const c = await ctx.counters();
+  if (c.msgPosts !== 1) {
+    throw new Error("msgPosts = " + c.msgPosts + " after an ambiguous failure, want 1 (never auto-retry)");
+  }
+  if (await ctx.eval("document.getElementById('msg-submit').disabled")) {
+    throw new Error("submit button stuck disabled after an ambiguous failure");
+  }
+  if (await ctx.eval("document.querySelector('#msg-list .msg-pill') !== null")) {
+    throw new Error("an unconfirmed submission must not render a confirmed pill");
+  }
+});
+
+scenario("msg.definitive_rejections_keep_input_and_report_honestly", async (ctx) => {
+  await ctx.ctl({ msgPost: "error:400", messages: { total: 0, messages: [] } });
+  await ctx.goto("/");
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'keep me';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor(
+    "(document.getElementById('banner').textContent || '').indexOf('message body is invalid') >= 0",
+    8000, "server error banner");
+  if (await ctx.eval("document.getElementById('msg-body').value") !== "keep me") {
+    throw new Error("input not preserved on a definitive 400 rejection");
+  }
+  if (await ctx.eval("document.getElementById('msg-submit').disabled")) {
+    throw new Error("submit button stuck disabled after a 400");
+  }
+
+  // 503: NOT claimed as the replica's own definitive pre-admission
+  // refusal — an intermediary produces the same status when the request
+  // never reached the replica, so the outcome is AMBIGUOUS. Same
+  // preservation rule; the banner must be honest about the uncertainty.
+  await ctx.ctl({ msgPost: "503" });
+  await ctx.eval("(function(){ var b = document.getElementById('banner'); b.className = 'banner'; b.textContent = ''; })()");
+  const c503 = (await ctx.counters()).msgPosts;
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'keep me';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor(
+    "(document.getElementById('banner').textContent || '').indexOf('may or may not have been stored') >= 0",
+    8000, "ambiguous 503 banner");
+  await sleep(300); // an automatic retry would show up here
+  if ((await ctx.counters()).msgPosts !== c503 + 1) {
+    throw new Error("the ambiguous 503 submission was retried automatically");
+  }
+  if (await ctx.eval("document.getElementById('msg-body').value") !== "keep me") {
+    throw new Error("input not preserved on an ambiguous 503 outcome");
+  }
+  if (await ctx.eval("document.querySelector('#msg-list .msg-pill') !== null")) {
+    throw new Error("an ambiguous 503 submission must never render a confirmed pill");
+  }
+});
+
+scenario("msg.failure_before_first_list_displays_confirmed_message_immediately", async (ctx) => {
+  // A valid server-confirmed message is displayed IMMEDIATELY even when
+  // the initial message-list request has never succeeded — and nothing is
+  // fabricated: with no list data at all, the label makes no claim about
+  // list pages or propagation.
+  await ctx.ctl({
+    messages: { mode: "error", code: 500 },
+    msgPost: { mode: "ok", id: MSG_ID_NOLIST },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor(
+    "(document.getElementById('banner').textContent || '').indexOf('Failed to load messages') >= 0",
+    8000, "initial list failure");
+
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'confirmed without a list';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor(
+    "(function(){ var li = document.querySelector('#msg-list .msg-confirmed-row');" +
+    " return li !== null && li.querySelector('.msg-id').textContent === '" + MSG_ID_NOLIST + "'; })()",
+    8000, "confirmed row without a prior successful list");
+
+  const pill = await ctx.eval("(document.querySelector('#msg-list .msg-pill') || {}).textContent || ''");
+  if (pill !== "server-confirmed") {
+    throw new Error("pill with no successful list = " + JSON.stringify(pill) + ", want \"server-confirmed\"");
+  }
+  if (/propagation/i.test(pill)) {
+    throw new Error("pill makes a propagation claim it cannot support: " + pill);
+  }
+  const c = await ctx.counters();
+  if (c.msgPosts !== 1) throw new Error("msgPosts = " + c.msgPosts + ", want 1");
+
+  // The failed list is not fabricated into server data: a later refresh
+  // still fails honestly and the confirmed message survives.
+  await ctx.eval("document.getElementById('msg-refresh').click()");
+  await sleep(400);
+  const ids = await ctx.eval(
+    "Array.prototype.map.call(document.querySelectorAll('#msg-list .msg-id'), function(e){ return e.textContent; })");
+  if (ids.indexOf(MSG_ID_NOLIST) < 0) {
+    throw new Error("confirmed message lost after a failed refresh: " + JSON.stringify(ids));
+  }
+});
+
+scenario("msg.delayed_list_response_never_overwrites_newer_observations", async (ctx) => {
+  // The initial list request is SLOW (list A). While it is in flight, a
+  // newer, faster request (list B) completes. The delayed A response must
+  // be DROPPED — a delayed response never overwrites newer observations,
+  // and a confirmation made during the delay survives it too.
+  const listA = {
+    total: 1,
+    messages: [{ id: "stale-A", body: "slow list A", origin: "gossipgrid-1", created_at: "2026-12-04T11:00:00Z" }],
+  };
+  const listB = {
+    total: 2,
+    messages: [
+      { id: "new-B1", body: "list B first", origin: "gossipgrid-1", created_at: "2026-12-04T12:00:00Z" },
+      { id: "new-B2", body: "list B second", origin: "gossipgrid-2", created_at: "2026-12-04T12:00:01Z" },
+    ],
+  };
+  await ctx.ctl({
+    messages: { mode: "slow", ms: 1600, fixture: listA },
+    msgPost: { mode: "ok", id: MSG_ID_DELAY },
+  });
+  await ctx.goto("/");
+  await sleep(250); // the slow initial request is in flight
+  await ctx.ctl({ messages: listB }); // newer, fast fixture
+  await ctx.eval("document.getElementById('msg-refresh').click()");
+  await ctx.waitFor("document.getElementById('msg-list').textContent.indexOf('list B first') >= 0", 5000, "newer list rendered");
+
+  // A confirmation submitted while the delayed response is still pending.
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'during delay';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor("document.querySelector('#msg-list .msg-pill') !== null", 5000, "confirmed pill during delay");
+
+  // Wait past the slow response's arrival: it must be dropped.
+  await sleep(1800);
+  const text = await ctx.eval("document.getElementById('msg-list').textContent");
+  if (text.indexOf("slow list A") >= 0) {
+    throw new Error("a delayed list response overwrote newer observations");
+  }
+  if (text.indexOf("list B first") < 0) throw new Error("newer observation was lost");
+  if (text.indexOf(MSG_ID_DELAY) < 0) {
+    throw new Error("confirmed message lost after the delayed-response window");
+  }
+});
+
+scenario("msg.malformed_success_ack_and_unexpected_status_are_honest", async (ctx) => {
+  // (1) A 201 with a MALFORMED confirmation (missing the required id
+  // field): the server REPORTED storage, but the acknowledgment is not
+  // validated, so nothing is fabricated as confirmed and the input is
+  // PRESERVED — the browser says exactly that.
+  await ctx.ctl({ msgPost: { mode: "badack" }, messages: { total: 0, messages: [] } });
+  await ctx.goto("/");
+  await ctx.waitFor("document.getElementById('msg-empty') && !document.getElementById('msg-empty').hidden", 8000, "empty list");
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'unverifiable ack';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor(
+    "(document.getElementById('banner').textContent || '').indexOf('malformed') >= 0",
+    8000, "malformed-ack banner");
+  if (await ctx.eval("document.querySelector('#msg-list .msg-confirmed-row') !== null")) {
+    throw new Error("a malformed ack fabricated a confirmed message row");
+  }
+  if (await ctx.eval("document.querySelector('#msg-list .msg-pill') !== null")) {
+    throw new Error("a malformed ack fabricated a confirmed pill");
+  }
+  // A malformed ack is NOT a validated confirmation: the input is
+  // PRESERVED (with any intervening edits) so the user can check the
+  // list before deciding whether to resubmit.
+  if (await ctx.eval("document.getElementById('msg-body').value") !== "unverifiable ack") {
+    throw new Error("input not preserved after a 201 with a malformed ack");
+  }
+  if (await ctx.eval("document.getElementById('msg-submit').disabled")) {
+    throw new Error("submit button stuck disabled after a malformed ack");
+  }
+
+  // (2) An unexpected success-family status (200 instead of the
+  // documented 201) is NOT a validated confirmation: ambiguous handling —
+  // preserve the input, fabricate nothing, keep the warning visible.
+  await ctx.ctl({ msgPost: { mode: "error", code: 200 } });
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'unexpected 200';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor(
+    "(document.getElementById('banner').textContent || '').indexOf('Unexpected success status') >= 0",
+    8000, "unexpected-status banner");
+  if (await ctx.eval("document.getElementById('msg-body').value") !== "unexpected 200") {
+    throw new Error("input not preserved on an unexpected success status");
+  }
+  if (await ctx.eval("document.querySelector('#msg-list .msg-pill') !== null")) {
+    throw new Error("an unexpected success status fabricated a confirmed message");
+  }
+
+  // (3) A 201 whose body is UNREADABLE (not valid JSON): the confirmation
+  // cannot be parsed at all, so the outcome is NOT confirmed. The input is
+  // PRESERVED (nothing to display, nothing to resubmit blindly), no
+  // confirmed message is fabricated, and the warning tells the user the
+  // server reported success and to check the list before resubmitting.
+  await ctx.ctl({ msgPost: { mode: "unreadable" }, messages: { total: 0, messages: [] } });
+  await ctx.eval("(function(){ var b = document.getElementById('banner'); b.className = 'banner'; b.textContent = ''; })()");
+  const c3 = (await ctx.counters()).msgPosts;
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'unreadable ack';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor(
+    "(document.getElementById('banner').textContent || '').indexOf('could not be read') >= 0",
+    8000, "unreadable-ack banner");
+  await sleep(300); // an automatic retry would show up here
+  if ((await ctx.counters()).msgPosts !== c3 + 1) {
+    throw new Error("the unreadable-ack submission was retried automatically");
+  }
+  if (await ctx.eval("document.getElementById('msg-body').value") !== "unreadable ack") {
+    throw new Error("input not preserved after a 201 with an unreadable body");
+  }
+  if (await ctx.eval("document.querySelector('#msg-list .msg-confirmed-row') !== null")) {
+    throw new Error("an unreadable ack fabricated a confirmed message row");
+  }
+  if (await ctx.eval("document.querySelector('#msg-list .msg-pill') !== null")) {
+    throw new Error("an unreadable ack fabricated a confirmed pill");
+  }
+  if (await ctx.eval("document.getElementById('msg-submit').disabled")) {
+    throw new Error("submit button stuck disabled after an unreadable ack");
+  }
+});
+
+scenario("msg.ack_field_validation_rejects_noncanonical_and_incomplete", async (ctx) => {
+  // Milestone 6B Stage 2 corrections, section 5: the 201 acknowledgment is
+  // validated against the FULL API contract — canonical message ID, body,
+  // origin, creation timestamp. Every violation class is rejected honestly:
+  // nothing is displayed as confirmed and the input is PRESERVED (the server
+  // REPORTED a 201, but the ack content is untrustworthy, so the outcome is
+  // not a validated confirmation and the user must check the list before
+  // resubmitting).
+  // Each payload is a 201 acknowledgment violating ONE required field of
+  // the API contract (the stub serves it verbatim).
+  const badAcks = [
+    { name: "uppercase (non-canonical) ID", body: { id: "019C0F1E-6C0A-7C00-8000-0000000000AA", body: "x", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" } },
+    { name: "non-v7 ID", body: { id: "019c0f1e-6c0a-4c00-8000-0000000000a4", body: "x", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" } },
+    { name: "hyphenless ID", body: { id: "019c0f1e6c0a7c0080000000000a5", body: "x", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" } },
+    { name: "missing body", body: { id: MSG_ID_CONFIRM, origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" } },
+    { name: "empty body", body: { id: MSG_ID_CONFIRM, body: "", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" } },
+    { name: "missing origin", body: { id: MSG_ID_CONFIRM, body: "x", created_at: "2026-12-04T12:00:00Z" } },
+    { name: "malformed created_at", body: { id: MSG_ID_CONFIRM, body: "x", origin: "gossipgrid-0", created_at: "not-a-timestamp" } },
+    { name: "missing created_at", body: { id: MSG_ID_CONFIRM, body: "x", origin: "gossipgrid-0" } },
+  ];
+  await ctx.ctl({ messages: { total: 0, messages: [] } });
+  await ctx.goto("/");
+  await ctx.waitFor("document.getElementById('msg-empty') && !document.getElementById('msg-empty').hidden", 8000, "empty list");
+
+  for (let i = 0; i < badAcks.length; i++) {
+    const bad = badAcks[i];
+    await ctx.ctl({ msgPost: { mode: "badack", body: bad.body } });
+    const c0 = (await ctx.counters()).msgPosts;
+    // Reset the banner so the per-iteration signal is specific.
+    await ctx.eval("(function(){ var b = document.getElementById('banner'); b.className = 'banner'; b.textContent = ''; })()");
+    await ctx.eval(
+      "(function(){ document.getElementById('msg-body').value = 'ack probe " + i + "';" +
+      " document.getElementById('msg-form').requestSubmit(); })()");
+    // The submit disables the button synchronously; the response handling
+    // re-enables it in the finally pattern. Observing it enabled again
+    // means the whole chain (banner included) completed.
+    await ctx.waitFor(
+      "document.getElementById('msg-submit').disabled === false",
+      8000, "response handled for " + bad.name);
+    await sleep(150); // let any (wrong) follow-up state settle
+    if ((await ctx.counters()).msgPosts !== c0 + 1) {
+      throw new Error("msgPosts delta wrong for " + bad.name + " (automatic retry?)");
+    }
+    await ctx.waitFor(
+      "(document.getElementById('banner').textContent || '').indexOf('malformed') >= 0",
+      5000, "malformed-ack banner for " + bad.name);
+    if (await ctx.eval("document.querySelector('#msg-list .msg-confirmed-row') !== null")) {
+      throw new Error("a malformed ack fabricated a confirmed row (" + bad.name + ")");
+    }
+    if (await ctx.eval("document.querySelector('#msg-list .msg-pill') !== null")) {
+      throw new Error("a malformed ack fabricated a confirmed pill (" + bad.name + ")");
+    }
+    // A malformed ack is NOT a validated confirmation: the input is
+    // PRESERVED even though the 201 reported storage, so the user can
+    // check the list before resubmitting.
+    if (await ctx.eval("document.getElementById('msg-body').value") !== "ack probe " + i) {
+      throw new Error("input not preserved after a 201 with a malformed ack (" + bad.name + ")");
+    }
+  }
+});
+
+scenario("msg.intermediary_5xx_is_ambiguous_while_4xx_is_definitive", async (ctx) => {
+  // Milestone 6B Stage 2 corrections, section 5: outcome classification.
+  // An intermediary-generated 5xx does NOT establish that no commit
+  // occurred (ambiguous); a 4xx is a definitive rejection. A 503 is
+  // treated as AMBIGUOUS too: the app cannot establish that it is the
+  // replica's own definitive pre-admission refusal rather than an
+  // intermediary's "no ready backend" response, so it must not claim a
+  // definitive rejection. No automatic retry in any case; the input is
+  // preserved.
+  await ctx.ctl({ msgPost: { mode: "error", code: 502 }, messages: { total: 0, messages: [] } });
+  await ctx.goto("/");
+  await ctx.waitFor("document.getElementById('msg-empty') && !document.getElementById('msg-empty').hidden", 8000, "empty list");
+
+  // (1) 502: AMBIGUOUS — never claimed as a definitive rejection.
+  await ctx.eval("(function(){ var b = document.getElementById('banner'); b.className = 'banner'; b.textContent = ''; })()");
+  const c0 = (await ctx.counters()).msgPosts;
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'ambiguous 502';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor(
+    "(document.getElementById('banner').textContent || '').indexOf('may or may not have been stored') >= 0",
+    8000, "ambiguous-outcome banner");
+  await sleep(400); // an automatic retry would show up here
+  if ((await ctx.counters()).msgPosts !== c0 + 1) {
+    throw new Error("the ambiguous submission was retried automatically");
+  }
+  if (await ctx.eval("document.getElementById('msg-body').value") !== "ambiguous 502") {
+    throw new Error("input not preserved for an ambiguous 5xx outcome");
+  }
+  if (await ctx.eval("document.querySelector('#msg-list .msg-pill') !== null")) {
+    throw new Error("an ambiguous 5xx fabricated a confirmed message");
+  }
+
+  // (2) 400: DEFINITIVE rejection — the replica validated and refused.
+  await ctx.ctl({ msgPost: { mode: "error", code: 400 } });
+  await ctx.eval("(function(){ var b = document.getElementById('banner'); b.className = 'banner'; b.textContent = ''; })()");
+  const c1 = (await ctx.counters()).msgPosts;
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'definitive 400';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor(
+    "(document.getElementById('banner').textContent || '').indexOf('message body is invalid') >= 0",
+    8000, "definitive-rejection banner");
+  await sleep(300);
+  if ((await ctx.counters()).msgPosts !== c1 + 1) {
+    throw new Error("the definitive rejection was retried automatically");
+  }
+  const banner2 = await ctx.eval("document.getElementById('banner').textContent");
+  if (banner2.indexOf("may or may not") >= 0) {
+    throw new Error("a definitive 4xx rejection was labeled ambiguous: " + banner2);
+  }
+  if (await ctx.eval("document.getElementById('msg-body').value") !== "definitive 400") {
+    throw new Error("input not preserved for a definitive 4xx rejection");
+  }
+
+  // (3) 503: AMBIGUOUS like every other 5xx — the app cannot establish
+  // that it is the replica's own definitive pre-admission refusal rather
+  // than an intermediary's "no ready backend" response, so it must not
+  // claim a definitive rejection. Keep the input; never retry.
+  await ctx.ctl({ msgPost: "unavailable" });
+  await ctx.eval("(function(){ var b = document.getElementById('banner'); b.className = 'banner'; b.textContent = ''; })()");
+  const c2 = (await ctx.counters()).msgPosts;
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'unavailable 503';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor(
+    "(document.getElementById('banner').textContent || '').indexOf('may or may not have been stored') >= 0",
+    8000, "ambiguous 503 banner");
+  await sleep(300);
+  if ((await ctx.counters()).msgPosts !== c2 + 1) {
+    throw new Error("the ambiguous 503 submission was retried automatically");
+  }
+  const banner3 = await ctx.eval("document.getElementById('banner').textContent");
+  if (banner3.indexOf("not ready to accept messages") >= 0) {
+    throw new Error("a 503 was claimed as a definitive pre-admission refusal: " + banner3);
+  }
+  if (await ctx.eval("document.getElementById('msg-body').value") !== "unavailable 503") {
+    throw new Error("input not preserved for an ambiguous 503 outcome");
+  }
+  if (await ctx.eval("document.querySelector('#msg-list .msg-pill') !== null")) {
+    throw new Error("an ambiguous 503 fabricated a confirmed message");
+  }
+});
+
+scenario("msg.stale_error_banner_never_overwrites_newer_success", async (ctx) => {
+  // Milestone 6B Stage 2 corrections, section 5: the stale-response guard
+  // covers ERROR and banner updates, not only successful list data. A
+  // delayed failing list request must never paint an error banner over a
+  // newer successful observation.
+  await ctx.ctl({ messages: { mode: "error", code: 500, ms: 1500 } });
+  await ctx.goto("/"); // list request A starts (slow failure)
+  await sleep(250);    // A is in flight
+
+  // A newer, fast, SUCCESSFUL list request completes first.
+  await ctx.ctl({
+    messages: {
+      total: 1,
+      messages: [{ id: "fresh-C1", body: "fresh list C", origin: "gossipgrid-1", created_at: "2026-12-04T12:00:00Z" }],
+    },
+  });
+  await ctx.eval("document.getElementById('msg-refresh').click()");
+  await ctx.waitFor("document.getElementById('msg-list').textContent.indexOf('fresh list C') >= 0", 5000, "newer list rendered");
+
+  // Wait past the delayed failure's arrival: it must be DROPPED.
+  await sleep(1800);
+  const banner = await ctx.eval("(function(){ var b = document.getElementById('banner'); return {cls: b.className, text: b.textContent}; })()");
+  if (banner.cls.indexOf("show") >= 0) {
+    throw new Error("an obsolete failing request painted a banner over a newer success: " + JSON.stringify(banner));
+  }
+  const text = await ctx.eval("document.getElementById('msg-list').textContent");
+  if (text.indexOf("fresh list C") < 0) throw new Error("the newer successful observation was lost");
+});
+
+scenario("msg.confirmed_retention_is_bounded_in_count_and_lifetime", async (ctx) => {
+  await ctx.ctl({ msgPost: { mode: "ok", id: MSG_ID_TTL }, messages: { total: 0, messages: [] } });
+  await ctx.goto("/");
+  // Shorten the display-retention window through the documented test seam
+  // (it affects only the browser-side display-merge window).
+  await ctx.eval("window.GossipGridTestHooks = { msgRecentConfirmedTTLms: 400 };");
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'ttl probe';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor("document.querySelector('#msg-list .msg-pill') !== null", 8000, "confirmed pill");
+  const s1 = await ctx.eval("window.GossipGridMessages.stats()");
+  if (s1.ttlMs !== 400) throw new Error("lifetime test seam not applied: " + JSON.stringify(s1));
+  if (s1.recentConfirmed !== 1) throw new Error("recentConfirmed = " + s1.recentConfirmed + ", want 1");
+
+  // LIFETIME: after the window expires the confirmation is pruned and no
+  // longer merged into the view — the server list is the only source.
+  await sleep(600);
+  await ctx.eval("document.getElementById('msg-refresh').click()");
+  await sleep(400);
+  const ids = await ctx.eval(
+    "Array.prototype.map.call(document.querySelectorAll('#msg-list .msg-id'), function(e){ return e.textContent; })");
+  if (ids.indexOf(MSG_ID_TTL) >= 0) {
+    throw new Error("an expired confirmation is still merged into the view: " + JSON.stringify(ids));
+  }
+  const s2 = await ctx.eval("window.GossipGridMessages.stats()");
+  if (s2.recentConfirmed !== 0) throw new Error("expired entry not pruned: " + JSON.stringify(s2));
+
+  // COUNT: the bounded FIFO retains at most 10 confirmations.
+  await ctx.eval("delete window.GossipGridTestHooks;");
+  for (let i = 0; i < 12; i++) {
+    await ctx.ctl({ msgPost: { mode: "ok", id: msgID(900 + i) } });
+    await ctx.eval(
+      "(function(){ document.getElementById('msg-body').value = 'count probe " + i + "';" +
+      " document.getElementById('msg-form').requestSubmit(); })()");
+    await ctx.waitFor(
+      "(function(){ var found = Array.prototype.some.call(document.querySelectorAll('#msg-list .msg-id'), function(e){" +
+      " return e.textContent === '" + msgID(900 + i) + "'; });" +
+      " return found && document.getElementById('msg-submit').disabled === false; })()",
+      8000, "confirmation " + i);
+  }
+  const s3 = await ctx.eval("window.GossipGridMessages.stats()");
+  if (s3.recentConfirmed !== 10) {
+    throw new Error("recentConfirmed = " + s3.recentConfirmed + ", want 10 (bounded count)");
+  }
+  const rows = await ctx.eval(
+    "Array.prototype.map.call(document.querySelectorAll('#msg-list .msg-id'), function(e){ return e.textContent; })");
+  if (rows.indexOf(msgID(900)) >= 0) throw new Error("FIFO eviction did not drop the oldest confirmations");
+  if (rows.indexOf(msgID(911)) < 0) throw new Error("newest confirmation missing: " + JSON.stringify(rows));
+});
+
+// == Telemetry panel: rendering, filter, dedup, restart, piggyback ===========
+
+const twoReplicaTelFixture = () => telView([
+  telReplica("gossipgrid-0", telPage("0123456789abcdef0123456789abcdef", [
+    telEvent({ stream_id: "0123456789abcdef0123456789abcdef", seq: 1, timestamp: "2026-12-04T12:00:00Z", kind: "message_local", outcome: "stored", message_id: "evt-alpha-1" }),
+    telEvent({ stream_id: "0123456789abcdef0123456789abcdef", seq: 2, timestamp: "2026-12-04T12:00:05Z", kind: "gossip_inbound", outcome: "inserted", peer: "gossipgrid-1", message_id: "evt-beta-2" }),
+  ]), { is_local: true, discovery_state: "local" }),
+  telReplica("gossipgrid-1", telPage("fedcba9876543210fedcba9876543210", [
+    telEvent({ stream_id: "fedcba9876543210fedcba9876543210", seq: 1, timestamp: "2026-12-04T12:00:10Z", kind: "lifecycle_transition", outcome: "committed", prev_state: "STARTING", new_state: "READY" }),
+    telEvent({ stream_id: "fedcba9876543210fedcba9876543210", seq: 2, timestamp: "2026-12-04T12:00:15Z", kind: "gossip_inbound", outcome: "duplicate", message_id: "evt-beta-2", peer: "gossipgrid-0" }),
+  ])),
+]);
+
+scenario("tel.panel_renders_events_newest_first_and_filters_by_message_id", async (ctx) => {
+  await ctx.ctl({ cluster: healthy3(), telemetry: twoReplicaTelFixture() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 4", 8000, "4 telemetry rows");
+
+  // Newest first: the 12:00:15 gossip_inbound/duplicate event leads.
+  const first = await ctx.eval(
+    "(function(){ var tr = document.querySelector('#tel-events tr');" +
+    " return {kind: tr.querySelector('.tel-kind').textContent," +
+    "  outcome: tr.querySelector('.tel-outcome').textContent," +
+    "  mid: tr.querySelector('.tel-msgid').getAttribute('title')}; })()");
+  if (first.kind !== "gossip_inbound" || first.outcome !== "duplicate" || first.mid !== "evt-beta-2") {
+    throw new Error("newest row wrong (ordering broken): " + JSON.stringify(first));
+  }
+  const last = await ctx.eval(
+    "(function(){ var rows = document.querySelectorAll('#tel-events tr');" +
+    " var tr = rows[rows.length - 1];" +
+    " return {kind: tr.querySelector('.tel-kind').textContent, mid: tr.querySelector('.tel-msgid').getAttribute('title')}; })()");
+  if (last.kind !== "message_local" || last.mid !== "evt-alpha-1") {
+    throw new Error("oldest row wrong: " + JSON.stringify(last));
+  }
+
+  const availability = await ctx.eval("document.getElementById('tel-availability').textContent");
+  if (!availability.includes("2 observed")) throw new Error("summary availability wrong: " + availability);
+  const retained = await ctx.eval("document.getElementById('tel-retained').textContent");
+  if (!retained.includes("Retained events: 4")) throw new Error("summary retained wrong: " + retained);
+  if (!(await ctx.isVisible("#tel-warning"))) { /* hidden expected */ }
+  if (await ctx.eval("!document.getElementById('tel-warning').hidden")) {
+    throw new Error("healthy telemetry must not show a warning strip");
+  }
+
+  // Filter by message ID substring.
+  await ctx.eval(
+    "(function(){ var i = document.getElementById('tel-filter'); i.value = 'evt-beta';" +
+    " i.dispatchEvent(new Event('input', {bubbles:true})); })()");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 2", 5000, "filtered rows");
+  const countText = await ctx.eval("document.getElementById('tel-event-count').textContent");
+  if (!countText.includes("filtered by message ID")) throw new Error("count text missing filter note: " + countText);
+
+  // A filter matching nothing explains itself instead of showing an empty table.
+  await ctx.eval(
+    "(function(){ var i = document.getElementById('tel-filter'); i.value = 'zzz-no-match';" +
+    " i.dispatchEvent(new Event('input', {bubbles:true})); })()");
+  await ctx.waitFor("!document.getElementById('tel-empty').hidden", 5000, "no-match empty state");
+  const emptyText = await ctx.eval("document.getElementById('tel-empty').textContent");
+  if (!/No events match the current message ID filter/.test(emptyText)) {
+    throw new Error("empty state text wrong: " + JSON.stringify(emptyText));
+  }
+
+  // Clearing the filter restores the full bounded list.
+  await ctx.eval(
+    "(function(){ var i = document.getElementById('tel-filter'); i.value = '';" +
+    " i.dispatchEvent(new Event('input', {bubbles:true})); })()");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 4", 5000, "rows after clearing filter");
+});
+
+scenario("tel.authority_classification_distinguishes_current_historical_unknown_disabled", async (ctx) => {
+  // Lifecycle enabled with an established context; events recorded under
+  // the current epoch, under a historical epoch, and with no authority at
+  // all (Milestone 6B Stage 2, section 3).
+  const view = telView([
+    telReplica("gossipgrid-0", telPage("stream-auth-aaaa", [
+      telEvent({ stream_id: "stream-auth-aaaa", seq: 1, timestamp: "2026-12-04T12:00:00Z", message_id: "m-cur",
+        cluster_id: "cluster-a", epoch_id: "epoch-cur" }),
+      telEvent({ stream_id: "stream-auth-aaaa", seq: 2, timestamp: "2026-12-04T12:00:01Z", message_id: "m-hist",
+        cluster_id: "cluster-a", epoch_id: "epoch-old" }),
+      telEvent({ stream_id: "stream-auth-aaaa", seq: 3, timestamp: "2026-12-04T12:00:02Z", message_id: "m-unk" }),
+    ])),
+  ], {
+    authority: { lifecycle_enabled: true, cluster_id: "cluster-a", epoch_id: "epoch-cur" },
+  });
+  await ctx.ctl({ cluster: healthy3(), telemetry: view });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 3", 8000, "3 authority rows");
+
+  // The summary reports the established authority context (never a guess).
+  const authSummary = await ctx.eval("document.getElementById('tel-authority').textContent");
+  if (!authSummary.includes("Authority: cluster-a") || !authSummary.includes("epoch-cur")) {
+    throw new Error("authority summary wrong: " + authSummary);
+  }
+
+  // Per-row classification (newest first: m-unk, m-hist, m-cur).
+  const rows = await ctx.eval(
+    "(function(){ var out = []; document.querySelectorAll('#tel-events tr').forEach(function(tr){" +
+    " out.push({ mid: tr.querySelector('.tel-msgid').getAttribute('title')," +
+    "  auth: tr.querySelector('.tel-authority').textContent.trim()," +
+    "  cls: tr.querySelector('.tel-authority').className }); }); return out; })()");
+  const want = [
+    { mid: "m-unk", auth: "unknown", cls: "tel-auth-unknown" },
+    { mid: "m-hist", auth: "historical", cls: "tel-auth-historical" },
+    { mid: "m-cur", auth: "current", cls: "tel-auth-current" },
+  ];
+  if (rows.length !== 3) throw new Error("expected 3 rows, got " + JSON.stringify(rows));
+  for (let i = 0; i < 3; i++) {
+    if (rows[i].mid !== want[i].mid || rows[i].auth !== want[i].auth ||
+      rows[i].cls.indexOf(want[i].cls) === -1) {
+      throw new Error("authority classification wrong at row " + i + ": " + JSON.stringify(rows[i]) + " want " + JSON.stringify(want[i]));
+    }
+  }
+
+  // The Stage 3 history interface exposes the same conservative
+  // classification (snapshot context, never a guess).
+  const iface = await ctx.eval(
+    "(function(){ return {" +
+    " ctx: window.GossipGridTelemetry.authority()," +
+    " cur: window.GossipGridTelemetry.authorityClass({cluster_id: 'cluster-a', epoch_id: 'epoch-cur'})," +
+    " hist: window.GossipGridTelemetry.authorityClass({cluster_id: 'cluster-a', epoch_id: 'epoch-old'})," +
+    " unk: window.GossipGridTelemetry.authorityClass({}) }; })()");
+  if (iface.ctx.lifecycleEnabled !== true || iface.ctx.clusterId !== "cluster-a" || iface.ctx.epochId !== "epoch-cur") {
+    throw new Error("interface authority context wrong: " + JSON.stringify(iface.ctx));
+  }
+  if (iface.cur !== "current" || iface.hist !== "historical" || iface.unk !== "unknown") {
+    throw new Error("interface authorityClass wrong: " + JSON.stringify(iface));
+  }
+
+  // Lifecycle-disabled operation: unknown authority stays unknown and is
+  // labeled as such — never fabricated as a context.
+  const disabledView = telView([
+    telReplica("gossipgrid-0", telPage("stream-auth-bbbb", [
+      telEvent({ stream_id: "stream-auth-bbbb", seq: 1, timestamp: "2026-12-04T12:00:03Z", message_id: "m-dis" }),
+    ])),
+  ]);
+  await ctx.ctl({ cluster: healthy3(), telemetry: disabledView });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 1", 8000, "1 disabled row");
+  const disRow = await ctx.eval(
+    "(function(){ var tr = document.querySelector('#tel-events tr');" +
+    " return { auth: tr.querySelector('.tel-authority').textContent.trim()," +
+    "  cls: tr.querySelector('.tel-authority').className }; })()");
+  if (disRow.auth !== "no lifecycle" || disRow.cls.indexOf("tel-auth-disabled") === -1) {
+    throw new Error("lifecycle-disabled classification wrong: " + JSON.stringify(disRow));
+  }
+  const disSummary = await ctx.eval("document.getElementById('tel-authority').textContent");
+  if (!disSummary.includes("lifecycle protection disabled")) {
+    throw new Error("disabled authority summary wrong: " + disSummary);
+  }
+  const disIface = await ctx.eval("window.GossipGridTelemetry.authorityClass({})");
+  if (disIface !== "lifecycle-disabled") {
+    throw new Error("interface disabled classification wrong: " + disIface);
+  }
+});
+
+scenario("tel.dedup_across_polls_and_client_stream_restart_detection", async (ctx) => {
+  const pageA = () => telView([
+    telReplica("gossipgrid-0", telPage("stream-one-aaaa", [
+      telEvent({ stream_id: "stream-one-aaaa", seq: 1, timestamp: "2026-12-04T12:00:00Z", message_id: "m-1" }),
+      telEvent({ stream_id: "stream-one-aaaa", seq: 2, timestamp: "2026-12-04T12:00:01Z", message_id: "m-1" }),
+    ])),
+  ]);
+  await ctx.ctl({ cluster: healthy3(), telemetry: pageA() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 2", 8000, "2 rows from stream one");
+
+  // Re-serving the identical page must not duplicate history rows.
+  await ctx.eval("document.getElementById('tel-refresh').click()");
+  await sleep(600);
+  let rows = await ctx.eval("document.querySelectorAll('#tel-events tr').length");
+  if (rows !== 2) throw new Error("history duplicated across polls: " + rows + " rows, want 2");
+  if (await ctx.eval("!document.getElementById('tel-warning').hidden")) {
+    throw new Error("a same-stream refresh must not raise a restart warning");
+  }
+
+  // A NEW stream identity for the same replica is a peer process restart:
+  // it must be reported explicitly, and the new stream's events merge in.
+  const pageB = telView([
+    telReplica("gossipgrid-0", telPage("stream-two-bbbb", [
+      telEvent({ stream_id: "stream-two-bbbb", seq: 3, timestamp: "2026-12-04T12:00:02Z", message_id: "m-2" }),
+    ])),
+  ]);
+  await ctx.ctl({ telemetry: pageB });
+  await ctx.eval("document.getElementById('tel-refresh').click()");
+  await ctx.waitFor(
+    "(function(){ var w = document.getElementById('tel-warning');" +
+    " return !w.hidden && w.textContent.indexOf('identity changed') >= 0; })()",
+    8000, "stream restart warning");
+  const warning = await ctx.eval("document.getElementById('tel-warning').textContent");
+  if (!warning.includes("gossipgrid-0")) throw new Error("restart warning does not name the replica: " + warning);
+  rows = await ctx.eval("document.querySelectorAll('#tel-events tr').length");
+  if (rows !== 3) throw new Error("events from both streams not merged: " + rows + " rows, want 3");
+});
+
+scenario("tel.disabled_state_is_honest_and_refresh_piggybacks_on_cluster_view", async (ctx) => {
+  await ctx.ctl({ cluster: healthy3(), telemetry: disabledTelView() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "3 nodes");
+
+  await ctx.waitFor(
+    "(function(){ var w = document.getElementById('tel-warning');" +
+    " return !w.hidden && w.textContent.indexOf('disabled') >= 0; })()",
+    8000, "disabled warning");
+  const retained = await ctx.eval("document.getElementById('tel-retained').textContent");
+  if (!retained.includes("Retained events: 0")) throw new Error("disabled summary wrong: " + retained);
+  const emptyText = await ctx.eval("document.getElementById('tel-empty').textContent");
+  if (!/No telemetry events collected yet/.test(emptyText)) {
+    throw new Error("disabled empty state wrong: " + JSON.stringify(emptyText));
+  }
+
+  // Piggyback: one cluster-view refresh drives exactly one telemetry fetch
+  // (no second timer, one request per cv load).
+  await ctx.ctl({ resetCounters: true });
+  await ctx.eval("document.getElementById('cv-refresh').click()");
+  const piggyback = await (async () => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const c = await ctx.counters();
+      if (c.telRequests >= 1) return c;
+      await sleep(100);
+    }
+    return null;
+  })();
+  if (!piggyback) throw new Error("cluster-view refresh did not trigger a telemetry fetch");
+  if (piggyback.cvRequests !== 1 || piggyback.telRequests !== 1) {
+    throw new Error("piggyback mismatch: cvRequests=" + piggyback.cvRequests + ", telRequests=" + piggyback.telRequests + ", want 1 each");
+  }
+
+  // Overlap guard: a slow telemetry response + rapid triple-click still
+  // produces exactly one in-flight request.
+  await ctx.ctl({ telemetry: { mode: "slow", ms: 1200, fixture: disabledTelView() }, resetCounters: true });
+  await ctx.eval(
+    "(function(){ var b = document.getElementById('tel-refresh'); b.click(); b.click(); b.click(); })()");
+  await sleep(400);
+  const slow = await ctx.counters();
+  if (slow.telRequests !== 1) {
+    throw new Error("telRequests during rapid triple-click on a slow response = " + slow.telRequests + ", want 1");
+  }
+});
+
+scenario("tel.incremental_collection_follows_per_source_cursors", async (ctx) => {
+  // The section-4 incremental mechanism: the first page is truncated
+  // (has_more + next_seq), so ONE coordinated poll performs a bounded
+  // catch-up continuation carrying the per-SOURCE cursor
+  // <identity>:<stream_id>:<after_seq>. The second view is served with a
+  // DIFFERENT observer_id — the cursor is keyed by source identity, never
+  // by the serving web replica (Kubernetes load balancing).
+  const sid = "incr-stream-0001";
+  const ev = (seq, mid) => telEvent({
+    stream_id: sid, seq,
+    timestamp: "2026-12-04T12:00:0" + seq + "Z",
+    message_id: mid,
+  });
+  const page1 = telPage(sid, [ev(1, "m-incr-1"), ev(2, "m-incr-2")], { has_more: true, next_seq: 2 });
+  const page2 = telPage(sid, [ev(3, "m-incr-3")], {});
+  const view1 = telView([telReplica("gossipgrid-0", page1)], { observer_id: "gossipgrid-0" });
+  const view2 = telView([telReplica("gossipgrid-0", page2)], { observer_id: "gossipgrid-1" });
+  // The cluster view fails so no piggybacked poll can consume a scripted
+  // view out of order: the telemetry request sequence is deterministic.
+  await ctx.ctl({
+    cluster: "error:500",
+    telemetry: { mode: "script", views: [view1, view2] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 3", 8000, "all events via bounded catch-up");
+
+  const c = await ctx.counters();
+  if (c.telRequests !== 2) {
+    throw new Error("telRequests = " + c.telRequests + ", want 2 (initial + one bounded continuation)");
+  }
+  if (c.telAfterCount < 1) {
+    throw new Error("the browser never sent an incremental cursor parameter");
+  }
+  // The continuation round carried the source identity, the expected
+  // stream identity, and the exact cursor.
+  if (c.telLastAfter !== "gossipgrid-0:" + sid + ":2") {
+    throw new Error("continuation cursor wrong: " + JSON.stringify(c.telLastAfter));
+  }
+  const stats = await ctx.eval("window.GossipGridTelemetry.stats()");
+  if (stats.catchupPending) {
+    throw new Error("catchupPending set although the stream was fully collected");
+  }
+  const cursors = await ctx.eval("window.GossipGridTelemetry.cursors()");
+  const cur = cursors["gossipgrid-0"];
+  if (!cur || cur.streamId !== sid || cur.afterSeq !== 3) {
+    throw new Error("cursor did not advance to the last collected sequence: " + JSON.stringify(cur));
+  }
+  // Each collected event appears exactly once (no snapshot re-fetch churn).
+  const mids = await ctx.eval(
+    "Array.prototype.map.call(document.querySelectorAll('#tel-events .tel-msgid'), function(e){ return e.getAttribute('title'); })");
+  const sorted = mids.slice().sort();
+  if (sorted.join(",") !== "m-incr-1,m-incr-2,m-incr-3") {
+    throw new Error("collected message IDs wrong or duplicated: " + JSON.stringify(sorted));
+  }
+});
+
+scenario("tel.bounded_catchup_budget_exposes_incomplete_history", async (ctx) => {
+  // A stream that perpetually reports a forward continuation: the bounded
+  // catch-up budget (initial + a fixed number of rounds) must stop the
+  // loop and EXPOSE the incomplete history — never loop unbounded, never
+  // imply the shown history is complete.
+  const sid = "endless-stream-0001";
+  const endless = telView([telReplica("gossipgrid-0", telPage(sid, [
+    telEvent({ stream_id: sid, seq: 1, timestamp: "2026-12-04T12:00:00Z", message_id: "m-endless" }),
+  ], { has_more: true, next_seq: 50 }))]);
+  await ctx.ctl({
+    cluster: "error:500",
+    telemetry: { mode: "script", views: [endless] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("window.GossipGridTelemetry.stats().catchupPending === true", 8000, "catch-up budget exhausted");
+  await ctx.waitFor(
+    "(function(){ var w = document.getElementById('tel-warning');" +
+    " return !w.hidden && w.textContent.indexOf('Incomplete history') >= 0; })()",
+    5000, "incomplete-history warning");
+
+  const c = await ctx.counters();
+  if (c.telRequests !== 3) {
+    throw new Error("telRequests = " + c.telRequests + ", want 3 (initial + 2 bounded catch-up rounds)");
+  }
+  const stats = await ctx.eval("window.GossipGridTelemetry.stats()");
+  if (stats.historyCount !== 1) throw new Error("historyCount = " + stats.historyCount + ", want 1");
+  // The cursor advanced to the server's continuation point: the next poll
+  // continues from there instead of re-snapshotting.
+  const cursors = await ctx.eval("window.GossipGridTelemetry.cursors()");
+  if (!cursors["gossipgrid-0"] || cursors["gossipgrid-0"].afterSeq !== 50) {
+    throw new Error("cursor did not advance to next_seq: " + JSON.stringify(cursors));
+  }
+});
+
+scenario("tel.history_loss_evidence_persists_across_catchup_rounds", async (ctx) => {
+  // Milestone 6B Stage 2 corrections, section 4: a later SUCCESSFUL
+  // continuation page must not erase the evidence that an EARLIER page
+  // reported a gap. Round 1 reports gap_before_cursor; round 2 is a clean
+  // same-stream continuation — the gap evidence persists.
+  const sid = "gap-persist-stream-001";
+  const view1 = telView([telReplica("gossipgrid-0", telPage(sid, [
+    telEvent({ stream_id: sid, seq: 1, timestamp: "2026-12-04T12:00:00Z", message_id: "m-gap-1" }),
+    telEvent({ stream_id: sid, seq: 2, timestamp: "2026-12-04T12:00:01Z", message_id: "m-gap-2" }),
+  ], { gap_before_cursor: true }))]);
+  const view2 = telView([telReplica("gossipgrid-0", telPage(sid, [
+    telEvent({ stream_id: sid, seq: 3, timestamp: "2026-12-04T12:00:02Z", message_id: "m-gap-3" }),
+    telEvent({ stream_id: sid, seq: 4, timestamp: "2026-12-04T12:00:03Z", message_id: "m-gap-4" }),
+  ]))]);
+  // The cluster view fails so no piggybacked poll can consume a scripted
+  // view out of order.
+  await ctx.ctl({
+    cluster: "error:500",
+    telemetry: { mode: "script", views: [view1, view2] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 2", 8000, "round-1 events");
+  await ctx.waitFor(
+    "(function(){ var w = document.getElementById('tel-warning');" +
+    " return !w.hidden && w.textContent.indexOf('History gap reported for gossipgrid-0') >= 0; })()",
+    5000, "round-1 gap warning");
+
+  // Round 2: a clean same-stream continuation page.
+  await ctx.eval("document.getElementById('tel-refresh').click()");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 4", 8000, "round-2 events merged");
+
+  // The clean page does NOT erase the earlier gap evidence.
+  await ctx.waitFor(
+    "(function(){ var w = document.getElementById('tel-warning');" +
+    " return w.textContent.indexOf('earlier collection round') >= 0; })()",
+    5000, "persistent gap evidence");
+  const warning = await ctx.eval("document.getElementById('tel-warning').textContent");
+  if (warning.indexOf("does not erase that evidence") === -1) {
+    throw new Error("persistent gap warning text wrong: " + warning);
+  }
+  const gapsSummary = await ctx.eval("document.getElementById('tel-gaps').textContent");
+  if (gapsSummary.indexOf("Streams with reported gaps/restarts: 1") === -1) {
+    throw new Error("persistent gap summary wrong: " + gapsSummary);
+  }
+  const stats = await ctx.eval("window.GossipGridTelemetry.stats()");
+  if (stats.gapReportedCount !== 1) {
+    throw new Error("stats.gapReportedCount = " + stats.gapReportedCount + ", want 1");
+  }
+});
+
+scenario("tel.history_interface_returns_independent_deep_copies", async (ctx) => {
+  // history() promises independent snapshot copies INCLUDING nested event
+  // detail fields: mutating a returned event (or its nested counts) must
+  // never reach the collected browser state.
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([telReplica("gossipgrid-0", telPage("copy-stream-0001", [
+      telEvent({
+        stream_id: "copy-stream-0001", seq: 1, timestamp: "2026-12-04T12:00:00Z",
+        message_id: "m-deep-1",
+        counts: { inventoried: 5, inserted: 2, nested: { deep: [1, 2] } },
+      }),
+    ]))]),
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 1", 8000, "1 collected event");
+
+  const res = await ctx.eval(
+    "(function(){ var h = window.GossipGridTelemetry.history();" +
+    " var h2 = window.GossipGridTelemetry.history();" +
+    " if (h.length !== 1) return {err: 'history length ' + h.length};" +
+    " if (h[0].event === h2[0].event) return {err: 'history() returned the same event reference twice'};" +
+    " if (h[0].event.counts === h2[0].event.counts) return {err: 'nested counts object shared by reference'};" +
+    " h[0].event.message_id = 'mutated';" +
+    " h[0].event.counts.inserted = 999;" +
+    " h[0].event.counts.nested.deep.push(3);" +
+    " h[0].event.counts.extra = 1;" +
+    " var h3 = window.GossipGridTelemetry.history();" +
+    " return {" +
+    "  mid: h3[0].event.message_id," +
+    "  inserted: h3[0].event.counts.inserted," +
+    "  deep: JSON.stringify(h3[0].event.counts.nested.deep)," +
+    "  extraGone: h3[0].event.counts.extra === undefined," +
+    "  mutatedCopy: h[0].event.message_id }; })()");
+  if (res.err) throw new Error("history() sharing defect: " + res.err);
+  if (res.mid !== "m-deep-1") throw new Error("state mutated through history(): message_id = " + res.mid);
+  if (res.inserted !== 2) throw new Error("nested counts mutated through history(): inserted = " + res.inserted);
+  if (res.deep !== "[1,2]") throw new Error("nested array mutated through history(): deep = " + res.deep);
+  if (!res.extraGone) throw new Error("added field leaked into collected state");
+  if (res.mutatedCopy !== "mutated") throw new Error("returned copy was not applied to the returned object");
+});
+
+scenario("tel.omitted_older_snapshot_history_is_reported_explicitly", async (ctx) => {
+  // A fresh snapshot that intentionally trimmed older retained history
+  // carries has_more WITHOUT a forward continuation cursor: the omission
+  // is reported explicitly and never claimed to be collected.
+  const sid = "snap-trim-stream-001";
+  const view = telView([telReplica("gossipgrid-0", telPage(sid, [
+    telEvent({ stream_id: sid, seq: 9, timestamp: "2026-12-04T12:00:08Z", message_id: "m-snap-9" }),
+    telEvent({ stream_id: sid, seq: 10, timestamp: "2026-12-04T12:00:09Z", message_id: "m-snap-10" }),
+  ], { count: 10, has_more: true }))]);
+  await ctx.ctl({
+    cluster: "error:500",
+    telemetry: { mode: "script", views: [view] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor(
+    "(function(){ var w = document.getElementById('tel-warning');" +
+    " return !w.hidden && w.textContent.indexOf('intentionally omitted 8 older retained event(s)') >= 0; })()",
+    8000, "omitted-snapshot warning");
+
+  // has_more WITHOUT next_seq must NOT trigger a continuation round: the
+  // omitted history is not reachable forward, and the browser says so.
+  const c = await ctx.counters();
+  if (c.telRequests !== 1) {
+    throw new Error("telRequests = " + c.telRequests + ", want 1 (no forward continuation for a trimmed snapshot)");
+  }
+  const stats = await ctx.eval("window.GossipGridTelemetry.stats()");
+  if (stats.omittedOlderCount !== 1) {
+    throw new Error("stats.omittedOlderCount = " + stats.omittedOlderCount + ", want 1");
+  }
+  const warning = await ctx.eval("document.getElementById('tel-warning').textContent");
+  if (warning.indexOf("forward cursors never collect that history") === -1) {
+    throw new Error("omitted-snapshot warning does not state unreachability: " + warning);
+  }
+});
+
+scenario("tel.partial_membership_is_reported_distinctly_from_history_gaps", async (ctx) => {
+  // An incomplete MEMBERSHIP observation (a replica missing from discovery
+  // + capped member rows) is reported distinctly from incomplete event
+  // history: the membership warning never masquerades as an event gap.
+  const view = telView([
+    telReplica("gossipgrid-0", telPage("member-stream-001", [
+      telEvent({ stream_id: "member-stream-001", seq: 1, timestamp: "2026-12-04T12:00:00Z", message_id: "m-mem-1" }),
+    ])),
+    telReplica("gossipgrid-1", telPage("member-stream-002", [
+      telEvent({ stream_id: "member-stream-002", seq: 1, timestamp: "2026-12-04T12:00:01Z", message_id: "m-mem-2" }),
+    ])),
+    telReplica("gossipgrid-2", null, {
+      discovery_state: "missing", observation_outcome: "missing_discovery",
+      observed_at: "", telemetry: undefined,
+    }),
+  ], { omitted_member_count: 2 });
+  await ctx.ctl({ cluster: healthy3(), telemetry: view });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 2", 8000, "2 observed events");
+  await ctx.waitFor(
+    "(function(){ var w = document.getElementById('tel-warning');" +
+    " return !w.hidden && w.textContent.indexOf('Incomplete membership observation') >= 0; })()",
+    5000, "membership warning");
+
+  const warning = await ctx.eval("document.getElementById('tel-warning').textContent");
+  if (warning.indexOf("1 missing from discovery") === -1) {
+    throw new Error("membership warning does not account for the missing replica: " + warning);
+  }
+  if (warning.indexOf("2 member row(s) omitted by the cap") === -1) {
+    throw new Error("membership warning does not account for capped member rows: " + warning);
+  }
+  if (warning.indexOf("Event-history completeness is reported separately") === -1) {
+    throw new Error("membership warning does not distinguish itself from event-history gaps: " + warning);
+  }
+  // The distinction holds in BOTH directions: a membership gap is not an
+  // event-history gap (no per-source gap warning, gap summary stays 0).
+  if (warning.indexOf("History gap reported for gossipgrid-2") !== -1) {
+    throw new Error("membership gap leaked into event-history gap reporting: " + warning);
+  }
+  const availability = await ctx.eval("document.getElementById('tel-availability').textContent");
+  if (availability.indexOf("1 missing") === -1 || availability.indexOf("(partial)") === -1) {
+    throw new Error("availability summary wrong: " + availability);
+  }
+  const gapsSummary = await ctx.eval("document.getElementById('tel-gaps').textContent");
+  if (gapsSummary.indexOf("Streams with reported gaps/restarts: 0") === -1) {
+    throw new Error("gap summary must stay 0 for a membership-only gap: " + gapsSummary);
+  }
+});
+
+scenario("tel.forgotten_collection_state_is_accounted_for_not_claimed_safe", async (ctx) => {
+  // Cursor eviction watermarks are BOUNDED: beyond the watermark cap, a
+  // forgotten identity's collection state (and its loss evidence) is gone.
+  // The UI accounts for the forgetting explicitly instead of claiming
+  // previously discarded events can never be reintroduced under arbitrary
+  // membership churn. 130 distinct identities exceed both caps (64 live +
+  // 64 watermarks), so exactly 2 identities are fully forgotten.
+  const replicas = [];
+  for (let i = 0; i < 130; i++) {
+    const sid = "churn-forgotten-" + i;
+    replicas.push(telReplica("gossipgrid-" + i, telPage(sid, [
+      telEvent({ stream_id: sid, seq: 1, timestamp: "2026-12-04T12:00:00Z", message_id: "m-f-" + i }),
+    ])));
+  }
+  await ctx.ctl({
+    cluster: "error:500",
+    telemetry: { mode: "script", views: [telView(replicas)] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("window.GossipGridTelemetry.stats().historyCount === 130", 15000, "130 collected events");
+
+  const stats = await ctx.eval("window.GossipGridTelemetry.stats()");
+  if (stats.forgottenIdentities !== 2) {
+    throw new Error("stats.forgottenIdentities = " + stats.forgottenIdentities + ", want 2 (130 identities - 64 live - 64 watermarks)");
+  }
+  if (stats.cursorCount !== 64) {
+    throw new Error("stats.cursorCount = " + stats.cursorCount + ", want 64 (bounded live cursors)");
+  }
+  await ctx.waitFor(
+    "(function(){ var w = document.getElementById('tel-warning');" +
+    " return !w.hidden && w.textContent.indexOf('collection-state entry/entries were forgotten') >= 0; })()",
+    5000, "forgotten-state warning");
+  const warning = await ctx.eval("document.getElementById('tel-warning').textContent");
+  if (warning.indexOf("MAY reappear") === -1) {
+    throw new Error("forgotten-state warning must not claim evicted events can never return: " + warning);
+  }
+});
+
+scenario("tel.bounded_membership_churn_keeps_state_bounded_and_cursors_per_source", async (ctx) => {
+  // 70+ distinct source identities churn across three polls (members
+  // appear, disappear, and reappear; a reappearing identity is served a
+  // REDIVERED old event next to its new one). Every browser-side map must
+  // stay bounded, redelivered/stale events must never duplicate history,
+  // and cursors stay keyed per SOURCE identity across observer changes.
+  const sidFor = (n) => "churn-stream-" + n;
+  const evFor = (n, seq) => telEvent({
+    stream_id: sidFor(n), seq,
+    timestamp: "2026-12-04T12:00:00Z",
+    message_id: "churn-" + n + "-" + seq,
+  });
+  const viewFor = (names, seqsFor, observer) => telView(
+    names.map((n) => telReplica(n, telPage(sidFor(n), seqsFor(n).map((s) => evFor(n, s))))),
+    { observer_id: observer });
+
+  const churn1 = []; for (let i = 1; i <= 20; i++) churn1.push("churn-" + i);
+  const churn2 = []; for (let i = 21; i <= 64; i++) churn2.push("churn-" + i);
+  const churn3 = []; for (let i = 65; i <= 70; i++) churn3.push("churn-" + i);
+
+  const view1 = viewFor(["stable-1"].concat(churn1), () => [1], "gossipgrid-0");
+  const view2 = viewFor(churn2, () => [1], "gossipgrid-1"); // membership churn + different observer
+  // Reappearance: stable-1 and churn-1..20 return with their NEW events;
+  // churn-1..20 pages ALSO redeliver the old seq-1 event (stale).
+  const view3 = viewFor(["stable-1"].concat(churn1).concat(churn3),
+    (n) => (churn1.indexOf(n) >= 0 ? [1, 2] : n === "stable-1" ? [2] : [1]),
+    "gossipgrid-0");
+
+  await ctx.ctl({
+    cluster: "error:500",
+    telemetry: { mode: "script", views: [view1, view2, view3] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("window.GossipGridTelemetry.stats().historyCount === 21", 8000, "view1 collected");
+
+  await ctx.eval("document.getElementById('tel-refresh').click()");
+  await ctx.waitFor("window.GossipGridTelemetry.stats().historyCount === 65", 8000, "view2 collected");
+
+  await ctx.eval("document.getElementById('tel-refresh').click()");
+  await ctx.waitFor("window.GossipGridTelemetry.stats().historyCount === 92", 8000, "view3 collected");
+  await sleep(300);
+
+  const stats = await ctx.eval("window.GossipGridTelemetry.stats()");
+  if (stats.cursorCount > 64) {
+    throw new Error("cursor bookkeeping unbounded under churn: cursorCount = " + stats.cursorCount);
+  }
+  if (stats.restartedCount > 64) {
+    throw new Error("restart bookkeeping unbounded under churn: restartedCount = " + stats.restartedCount);
+  }
+  if (stats.historyCount > 200) {
+    throw new Error("history unbounded: " + stats.historyCount);
+  }
+
+  // No duplicate (identity, seq) pairs: redelivered/stale events never
+  // re-enter the history.
+  const dups = await ctx.eval(
+    "(function(){ var seen = {}; var d = [];" +
+    " window.GossipGridTelemetry.history().forEach(function(r){" +
+    "  var k = r.identity + '|' + r.event.seq; if (seen[k]) d.push(k); seen[k] = true; });" +
+    " return d; })()");
+  if (dups.length > 0) throw new Error("duplicate history entries under churn: " + JSON.stringify(dups));
+
+  // Per-source cursors: reappearance continued incrementally (stable-1's
+  // seq-2 event was collected on top of its seq-1 event), and cursors are
+  // keyed by source identity — never by the serving observer.
+  const cursors = await ctx.eval("window.GossipGridTelemetry.cursors()");
+  if (!cursors["stable-1"] || cursors["stable-1"].afterSeq !== 2) {
+    throw new Error("stable-1 cursor wrong after churn: " + JSON.stringify(cursors["stable-1"]));
+  }
+  const stableEvents = await ctx.eval(
+    "window.GossipGridTelemetry.history().filter(function(r){ return r.identity === 'stable-1'; }).map(function(r){ return r.event.seq; }).sort()");
+  if (stableEvents.join(",") !== "1,2") {
+    throw new Error("stable-1 events wrong: " + JSON.stringify(stableEvents));
+  }
+  const churn5 = await ctx.eval(
+    "window.GossipGridTelemetry.history().filter(function(r){ return r.identity === 'churn-5'; }).map(function(r){ return r.event.seq; }).sort()");
+  if (churn5.join(",") !== "1,2") {
+    throw new Error("churn-5 events wrong (redelivery must not duplicate): " + JSON.stringify(churn5));
+  }
+});
+
+scenario("tel.polling_respects_visibility_and_cancels_in_flight_work", async (ctx) => {
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: { mode: "slow", ms: 900, fixture: twoReplicaTelFixture() },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await sleep(250); // the initial slow telemetry fetch is in flight
+  const c1 = await ctx.counters();
+  if (c1.telRequests < 1) throw new Error("initial telemetry fetch did not start");
+
+  // Hiding the tab cancels in-flight telemetry work and stops polling.
+  await ctx.eval(
+    "(function(){ Object.defineProperty(document, 'hidden', {configurable:true, get:function(){ return true; }});" +
+    " document.dispatchEvent(new Event('visibilitychange')); })()");
+  await sleep(1300); // longer than the slow response delay
+  const c2 = await ctx.counters();
+  if (c2.telRequests !== c1.telRequests) {
+    throw new Error("telemetry polled while the tab was hidden: " + c1.telRequests + " -> " + c2.telRequests);
+  }
+
+  // A manual cluster-view refresh WHILE HIDDEN must not trigger the
+  // piggybacked telemetry poll (visibility is respected independently).
+  await ctx.ctl({ telemetry: { mode: "json", fixture: twoReplicaTelFixture() } });
+  await ctx.eval("document.getElementById('cv-refresh').click()");
+  await sleep(600);
+  const c3 = await ctx.counters();
+  if (c3.telRequests !== c1.telRequests) {
+    throw new Error("piggybacked telemetry ran while the tab was hidden: " + JSON.stringify(c3));
+  }
+
+  // Becoming visible again resumes collection immediately, and the
+  // aborted poll left no stuck state (the guard was released).
+  await ctx.eval(
+    "(function(){ delete document.hidden; document.dispatchEvent(new Event('visibilitychange')); })()");
+  const resumed = await (async () => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const c = await ctx.counters();
+      if (c.telRequests > c1.telRequests) return true;
+      await sleep(100);
+    }
+    return false;
+  })();
+  if (!resumed) throw new Error("no telemetry collection after the tab became visible again");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 4", 5000, "events rendered after resume");
+});
+
+// == Unified button system ====================================================
+
+scenario("ui.every_button_uses_the_unified_btn_class_system", async (ctx) => {
+  await ctx.ctl({ cluster: healthy3() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "3 nodes");
+
+  const buttons = await ctx.eval(
+    "Array.prototype.map.call(document.querySelectorAll('button'), function(b){" +
+    " return {id: b.id, cls: b.className}; })");
+  if (buttons.length === 0) throw new Error("no buttons found");
+  for (const b of buttons) {
+    if (!/\bbtn\b/.test(b.cls)) {
+      throw new Error("button " + JSON.stringify(b.id) + " lacks the unified .btn class: " + JSON.stringify(b.cls));
+    }
+  }
+  const byId = Object.fromEntries(buttons.map((b) => [b.id, b.cls]));
+  if (!/btn-primary/.test(byId["msg-submit"] || "")) {
+    throw new Error("msg-submit must use btn-primary: " + JSON.stringify(byId["msg-submit"]));
+  }
+  for (const id of ["cv-refresh", "cv-zoom-in", "cv-zoom-out", "cv-fit", "msg-refresh", "tel-refresh"]) {
+    if (!/btn-secondary/.test(byId[id] || "")) {
+      throw new Error("button " + id + " must use btn-secondary: " + JSON.stringify(byId[id]));
+    }
+  }
+  // The .btn base actually styles BOTH variants identically: rendered
+  // padding comes from the shared base rule, not per-button overrides.
+  const pads = await ctx.eval(
+    "(function(){ return {" +
+    " primary: getComputedStyle(document.getElementById('msg-submit')).padding," +
+    " secondary: getComputedStyle(document.getElementById('cv-refresh')).padding }; })()");
+  if (pads.primary !== pads.secondary) {
+    throw new Error("button padding differs between variants: " + JSON.stringify(pads));
+  }
+  if (!pads.primary.includes("8px")) throw new Error("base .btn padding not applied: " + JSON.stringify(pads));
+
+  await ctx.goto("/login");
+  const loginBtn = await ctx.eval(
+    "(function(){ var b = document.getElementById('login-submit'); return b ? b.className : null; })()");
+  if (!loginBtn || !/\bbtn\b/.test(loginBtn) || !/btn-primary/.test(loginBtn)) {
+    throw new Error("login-submit must use the unified btn system: " + JSON.stringify(loginBtn));
+  }
+});
+
 // --- Main -------------------------------------------------------------------
 
 async function main() {
@@ -750,7 +2094,19 @@ async function main() {
         results.push({ name: s.name, pass: true, detail: typeof detail === "string" ? detail : "" });
         console.error("PASS " + s.name);
       } catch (e) {
-        results.push({ name: s.name, pass: false, detail: String((e && e.message) || e) });
+        let dump = "";
+        try {
+          dump = await page.evalJs(
+            "(function(){ function t(id){ var el = document.getElementById(id); return el ? (el.textContent || '').slice(0, 160) : null; }" +
+            " return JSON.stringify({" +
+            " path: location.pathname," +
+            " telRows: document.querySelectorAll('#tel-events tr').length," +
+            " telCount: t('tel-event-count'), telAvail: t('tel-availability')," +
+            " telWarn: document.getElementById('tel-warning') ? !document.getElementById('tel-warning').hidden : null," +
+            " telWarnText: t('tel-warning'), banner: t('banner'), msgCount: t('msg-count')," +
+            " msgRows: document.querySelectorAll('#msg-list li').length }); })()");
+        } catch { /* page may be mid-navigation */ }
+        results.push({ name: s.name, pass: false, detail: String((e && e.message) || e) + " | dump: " + dump });
         console.error("FAIL " + s.name + ": " + ((e && e.message) || e));
       }
     }

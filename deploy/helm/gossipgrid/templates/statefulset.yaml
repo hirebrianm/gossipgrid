@@ -231,6 +231,29 @@ spec:
               value: {{ .Values.messageRetention.maxSweepDuration | quote }}
             {{- end }}
             {{- end }}
+            # -- Native event telemetry (Milestone 6B Stage 2; opt-in).
+            #
+            # When telemetry.enabled is true, the telemetry environment
+            # variables are rendered. When disabled (the default), no
+            # telemetry env vars are emitted at all — the application sees
+            # them as unset and collection is an explicit, honest no-op.
+            # The capacity/retention fields are emitted only when
+            # non-zero/non-empty (0/unset means the application's built-in
+            # defaults apply: 1024 events / 1h). Telemetry is strictly
+            # observational: it never affects replication, lifecycle,
+            # storage, or authorization.
+            {{- if .Values.telemetry.enabled }}
+            - name: GOSSIPGRID_TELEMETRY_ENABLED
+              value: "true"
+            {{- if ne (.Values.telemetry.capacity | float64) 0.0 }}
+            - name: GOSSIPGRID_TELEMETRY_CAPACITY
+              value: {{ .Values.telemetry.capacity | quote }}
+            {{- end }}
+            {{- if .Values.telemetry.retention }}
+            - name: GOSSIPGRID_TELEMETRY_RETENTION
+              value: {{ .Values.telemetry.retention | quote }}
+            {{- end }}
+            {{- end }}
             # -- Lifecycle (Milestone 5A). Disabled in 7A (see values.yaml).
             - name: GOSSIPGRID_LIFECYCLE_ENABLED
               value: {{ .Values.lifecycle.enabled | quote }}

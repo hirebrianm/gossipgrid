@@ -27,13 +27,40 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 
 	"gossipgrid/internal/lifecycle"
 	"gossipgrid/internal/store"
+	"gossipgrid/internal/telemetry"
 )
+
+// TelemetryRef is a shared, concurrency-safe reference to the optional
+// bounded telemetry recorder (Milestone 6B Stage 2). It is created once at
+// PeerServer construction, captured by the peer handlers, and installed
+// afterwards via PeerServer.SetTelemetry. Both a nil *TelemetryRef and an
+// unset reference are valid disabled states: recording is then a no-op and
+// instrumentation sites need no enablement checks of their own.
+type TelemetryRef struct {
+	rec atomic.Pointer[telemetry.Recorder]
+}
+
+// Set installs the recorder (nil disables collection).
+func (t *TelemetryRef) Set(r *telemetry.Recorder) {
+	if t != nil {
+		t.rec.Store(r)
+	}
+}
+
+// Get returns the installed recorder (nil when collection is disabled).
+func (t *TelemetryRef) Get() *telemetry.Recorder {
+	if t == nil {
+		return nil
+	}
+	return t.rec.Load()
+}
 
 // PeerStatus is the JSON response returned by the private peer server's
 // /internal/status endpoint. It contains the authenticated server's node
@@ -126,6 +153,22 @@ type PeerServer struct {
 	// as before. now is the clock used to compute the expiration threshold.
 	retentionTTL time.Duration
 	now          func() time.Time
+
+	// tel is the shared reference to the optional bounded telemetry recorder
+	// (Milestone 6B Stage 2). It is created at construction, captured by the
+	// peer handlers, and installed via SetTelemetry. Telemetry is strictly
+	// observational: it never changes admission, validation, insertion, or
+	// response behavior.
+	tel *TelemetryRef
+}
+
+// SetTelemetry installs the bounded native event recorder for inbound
+// gossip observation (Milestone 6B Stage 2). The recorder may be nil
+// (collection disabled — the explicit, supported telemetry-disabled mode).
+// It is safe to call after construction; handlers read the reference at
+// request time. Recording never affects request handling.
+func (s *PeerServer) SetTelemetry(r *telemetry.Recorder) {
+	s.tel.Set(r)
 }
 
 // maxPeerRequestBodyBytes bounds the inbound request body for
@@ -260,6 +303,11 @@ func newPeerServer(mgr *Manager, addr, nodeID, version string, s *store.Store, e
 func newPeerServerWithLifecycle(mgr *Manager, addr, nodeID, version string, s *store.Store, enabledMessageExchange, enabledAntiEntropy bool, onNewMessage func(msg *store.Message, senderPodID string), ctrl *lifecycle.Controller, retentionTTL time.Duration, now func() time.Time) *PeerServer {
 	mux := http.NewServeMux()
 
+	// Telemetry reference (Milestone 6B Stage 2): created once here,
+	// captured by the handlers below, and installed later via
+	// PeerServer.SetTelemetry. An unset reference is the disabled state.
+	tel := &TelemetryRef{}
+
 	// Status handler: when a lifecycle controller is provided and enabled,
 	// use the lifecycle-aware status handler; otherwise, use the legacy
 	// handler.
@@ -267,6 +315,20 @@ func newPeerServerWithLifecycle(mgr *Manager, addr, nodeID, version string, s *s
 		mux.HandleFunc("GET /internal/status", newLifecycleStatusHandler(mgr, nodeID, version, ctrl))
 	} else {
 		mux.HandleFunc("GET /internal/status", newStatusHandler(mgr, nodeID, version))
+	}
+
+	// Milestone 6B Stage 2: the bounded native telemetry read endpoint.
+	// Registered unconditionally (like /internal/status): an unset or
+	// disabled recorder reports the honest disabled state. Access is gated
+	// by peer mTLS only — diagnostic telemetry stays available to
+	// authenticated peers even when the replica is unready, and it is
+	// never registered on the public HTTP router. A lifecycle-enabled peer
+	// uses the envelope-carrying variant so the shared diagnostic
+	// envelope validation on lifecycle-enabled clients succeeds.
+	if ctrl != nil && ctrl.Admission().Enabled() {
+		mux.HandleFunc("GET /internal/telemetry", newLifecycleTelemetryHandler(ctrl, tel))
+	} else {
+		mux.HandleFunc("GET /internal/telemetry", newTelemetryHandler(tel))
 	}
 
 	// Milestone 4A/4B: register the private message exchange endpoint only
@@ -278,9 +340,9 @@ func newPeerServerWithLifecycle(mgr *Manager, addr, nodeID, version string, s *s
 	// request, not captured once at handler registration.
 	if enabledMessageExchange && s != nil {
 		if ctrl != nil && ctrl.Admission().Enabled() {
-			mux.HandleFunc("POST /internal/messages", newLifecycleMessageExchangeHandler(mgr, s, onNewMessage, ctrl, retentionTTL, now))
+			mux.HandleFunc("POST /internal/messages", newLifecycleMessageExchangeHandler(mgr, s, onNewMessage, ctrl, retentionTTL, now, tel))
 		} else {
-			mux.HandleFunc("POST /internal/messages", newMessageExchangeHandler(mgr, s, onNewMessage, retentionTTL, now))
+			mux.HandleFunc("POST /internal/messages", newMessageExchangeHandler(mgr, s, onNewMessage, retentionTTL, now, tel))
 		}
 	}
 
@@ -316,6 +378,7 @@ func newPeerServerWithLifecycle(mgr *Manager, addr, nodeID, version string, s *s
 		onNewMessage: onNewMessage,
 		retentionTTL: retentionTTL,
 		now:          now,
+		tel:          tel,
 		HTTPServer: &http.Server{
 			Addr:              addr,
 			Handler:           mux,
@@ -502,9 +565,19 @@ func setResponseEpochEnvelope(w http.ResponseWriter, snap lifecycle.Authorizatio
 // The message's origin field is immutable metadata identifying its original
 // creator (which may differ from the forwarding peer); mTLS alone does not
 // prove the historical origin of a forwarded message.
-func newMessageExchangeHandler(mgr *Manager, s *store.Store, onNewMessage func(msg *store.Message, senderPodID string), retentionTTL time.Duration, now func() time.Time) http.HandlerFunc {
+//
+// The optional tel argument is the shared telemetry reference (Milestone
+// 6B Stage 2); when omitted the handler runs with collection disabled.
+func newMessageExchangeHandler(mgr *Manager, s *store.Store, onNewMessage func(msg *store.Message, senderPodID string), retentionTTL time.Duration, now func() time.Time, tel ...*TelemetryRef) http.HandlerFunc {
+	var t *TelemetryRef
+	if len(tel) > 0 {
+		t = tel[0]
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		newMessageExchangeHandlerInner(w, r, mgr, s, onNewMessage, nil, retentionTTL, now)
+		// No lifecycle context: the operation's authority context is
+		// unknown (lifecycle-disabled operation) — inbound outcomes record
+		// as unknown authority, never as a fabricated context.
+		newMessageExchangeHandlerInner(w, r, mgr, s, onNewMessage, nil, "", "", retentionTTL, now, t)
 	}
 }
 
@@ -588,7 +661,14 @@ func finalAdmissionCheckWithPredicate(snap lifecycle.AuthorizationSnapshot, reqC
 //   - A valid epoch-A request must never be processed using epoch-B
 //     authorization (the final admission boundary revalidates the request
 //     context against the current snapshot).
-func newLifecycleMessageExchangeHandler(mgr *Manager, s *store.Store, onNewMessage func(msg *store.Message, senderPodID string), ctrl *lifecycle.Controller, retentionTTL time.Duration, now func() time.Time) http.HandlerFunc {
+//
+// The optional tel argument is the shared telemetry reference (Milestone
+// 6B Stage 2); when omitted the handler runs with collection disabled.
+func newLifecycleMessageExchangeHandler(mgr *Manager, s *store.Store, onNewMessage func(msg *store.Message, senderPodID string), ctrl *lifecycle.Controller, retentionTTL time.Duration, now func() time.Time, tel ...*TelemetryRef) http.HandlerFunc {
+	var t *TelemetryRef
+	if len(tel) > 0 {
+		t = tel[0]
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Parse the caller's epoch context from headers.
 		reqCtx, err := lifecycle.ParseRequestContext(
@@ -643,7 +723,13 @@ func newLifecycleMessageExchangeHandler(mgr *Manager, s *store.Store, onNewMessa
 		// Defer to the existing handler logic for validation and insert.
 		// retentionTTL and now are forwarded so the inner handler can
 		// enforce the retention expiration check on inbound messages.
-		newMessageExchangeHandlerInner(w, r, mgr, s, onNewMessage, preInsertAdmission, retentionTTL, now)
+		// The request's validated epoch context (reqCtx) is the operation's
+		// authority context: admission accepted this request under exactly
+		// this cluster/epoch, and the pre-insert boundary revalidates it
+		// against the current snapshot (an epoch change in between rejects
+		// the insert). Inbound outcomes are recorded under the operation's
+		// own context — never under a context published after admission.
+		newMessageExchangeHandlerInner(w, r, mgr, s, onNewMessage, preInsertAdmission, reqCtx.ClusterID, reqCtx.EpochID, retentionTTL, now, t)
 	}
 }
 
@@ -907,7 +993,18 @@ func newLifecycleBootstrapSyncFetchHandler(s *store.Store, ctrl *lifecycle.Contr
 // request-body I/O) and the store mutation: if authorization is revoked
 // or the epoch changes during request-body parsing, the insert is rejected
 // and the gossip callback is NOT triggered.
-func newMessageExchangeHandlerInner(w http.ResponseWriter, r *http.Request, mgr *Manager, s *store.Store, onNewMessage func(msg *store.Message, senderPodID string), preInsertAdmission func() (int, string), retentionTTL time.Duration, now func() time.Time) {
+//
+// tel is the shared telemetry reference (Milestone 6B Stage 2, nil =
+// collection disabled). Recording happens only at established outcome
+// boundaries (retention expiry, confirmed insertion, duplicate no-op,
+// content conflict); malformed requests are not replication outcomes and
+// produce no events. Telemetry never affects admission, validation,
+// insertion, callbacks, or responses.
+// opClusterID/opEpochID carry the inbound operation's authority context:
+// the caller's validated epoch context from the request's admission
+// boundary (empty = unknown — a lifecycle-disabled operation). Inbound
+// outcomes are recorded under this context via RecordGossipInboundWithAuthority.
+func newMessageExchangeHandlerInner(w http.ResponseWriter, r *http.Request, mgr *Manager, s *store.Store, onNewMessage func(msg *store.Message, senderPodID string), preInsertAdmission func() (int, string), opClusterID, opEpochID string, retentionTTL time.Duration, now func() time.Time, tel *TelemetryRef) {
 	// Reject oversized bodies before reading. MaxBytesReader provides a
 	// second line of defense for chunked requests without Content-Length.
 	if r.ContentLength > maxPeerRequestBodyBytes {
@@ -1011,6 +1108,11 @@ func newMessageExchangeHandlerInner(w http.ResponseWriter, r *http.Request, mgr 
 	// long-running replica reflects time progression. A zero retentionTTL
 	// (the default) disables this check and preserves the legacy behavior.
 	if retentionTTL > 0 && msg.CreatedAt.Before(store.ExpirationThreshold(retentionTTL, now())) {
+		// Milestone 6B Stage 2: an expired inbound message is a real,
+		// established outcome boundary (retention rejected it). Record
+		// BEFORE responding; recording is strictly observational.
+		tel.Get().RecordGossipInboundWithAuthority(msg.ID, extractSenderPodID(r, mgr),
+			telemetry.OutcomeExpired, "retention cutoff rejected the message", opClusterID, opEpochID)
 		writePeerJSONError(w, http.StatusConflict,
 			"message expired: created_at is before the retention cutoff")
 		return
@@ -1018,6 +1120,28 @@ func newMessageExchangeHandlerInner(w http.ResponseWriter, r *http.Request, mgr 
 
 	// Use the store's validation and idempotent insert.
 	inserted, err := s.InsertReplicatedMessageReturningInserted(&msg)
+
+	// Milestone 6B Stage 2: record the inbound outcome at the established
+	// boundary. The sender identity is the authenticated immediate sender
+	// from the mTLS client certificate (never the message's origin field).
+	// The recorder is nil-safe; recording never affects the response or the
+	// gossip callback below.
+	senderPodID := extractSenderPodID(r, mgr)
+	// Inbound outcomes are recorded under the operation's own authority
+	// context (the validated request epoch context captured at admission),
+	// not under a context published after the request was admitted.
+	switch {
+	case err != nil && errors.Is(err, store.ErrDuplicateIDConflict):
+		tel.Get().RecordGossipInboundWithAuthority(msg.ID, senderPodID,
+			telemetry.OutcomeConflict, "message ID exists with conflicting content", opClusterID, opEpochID)
+	case err == nil && !inserted:
+		tel.Get().RecordGossipInboundWithAuthority(msg.ID, senderPodID,
+			telemetry.OutcomeDuplicate, "message already present", opClusterID, opEpochID)
+	case err == nil && inserted:
+		tel.Get().RecordGossipInboundWithAuthority(msg.ID, senderPodID,
+			telemetry.OutcomeInserted, "", opClusterID, opEpochID)
+	}
+
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrInvalidID):
@@ -1041,7 +1165,6 @@ func newMessageExchangeHandlerInner(w http.ResponseWriter, r *http.Request, mgr 
 	}
 
 	if inserted && onNewMessage != nil {
-		senderPodID := extractSenderPodID(r, mgr)
 		onNewMessage(&msg, senderPodID)
 	}
 

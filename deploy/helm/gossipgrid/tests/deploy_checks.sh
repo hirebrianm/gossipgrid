@@ -38,6 +38,12 @@
 #      and the RBAC (app read-only, genesis grant, finalization). Also
 #      verifies the default and 7A staging renderings do NOT emit the
 #      genesis-specific env vars.
+#   15. Native event telemetry configuration (Milestone 6B Stage 2):
+#      telemetry is opt-in — the default and 7A staging renderings emit NO
+#      telemetry env vars; with telemetry.enabled=true the master switch is
+#      rendered, explicit capacity/retention values are wired verbatim, and
+#      unset bounds are omitted so the application defaults (1024 events /
+#      1h) apply.
 #
 # Usage: bash deploy/helm/gossipgrid/tests/deploy_checks.sh
 # Requires: helm (for rendering), grep, awk, sed. Read-only: no files modified.
@@ -74,6 +80,26 @@ STAGING_RENDERED_OUTPUT=$(helm template "$RELEASE" "$CHART_DIR" --namespace "$NA
 if [ $? -ne 0 ]; then
   echo "FATAL: helm template with values-staging.yaml failed:"
   echo "$STAGING_RENDERED_OUTPUT"
+  exit 1
+fi
+
+# Render the chart with telemetry explicitly enabled (capacity + retention
+# overrides) to verify the env-var wiring, and again with telemetry enabled
+# but NO capacity/retention overrides to verify the app-default path (the
+# fields are omitted and the application's built-in defaults apply).
+TELEMETRY_RENDERED_OUTPUT=$(helm template "$RELEASE" "$CHART_DIR" --namespace "$NAMESPACE" \
+  --set telemetry.enabled=true --set telemetry.capacity=2048 --set telemetry.retention=30m 2>&1)
+if [ $? -ne 0 ]; then
+  echo "FATAL: helm template with telemetry enabled failed:"
+  echo "$TELEMETRY_RENDERED_OUTPUT"
+  exit 1
+fi
+
+TELEMETRY_DEFAULTS_RENDERED_OUTPUT=$(helm template "$RELEASE" "$CHART_DIR" --namespace "$NAMESPACE" \
+  --set telemetry.enabled=true 2>&1)
+if [ $? -ne 0 ]; then
+  echo "FATAL: helm template with telemetry enabled (defaults) failed:"
+  echo "$TELEMETRY_DEFAULTS_RENDERED_OUTPUT"
   exit 1
 fi
 
@@ -1444,6 +1470,85 @@ if grep -q 'name: GOSSIPGRID_LIFECYCLE_METADATA_NAMESPACE' <<< "$STAGING_RENDERE
   fail "7A staging values: GOSSIPGRID_LIFECYCLE_METADATA_NAMESPACE env var is present (the 7A deployment must not enable the metadata provider namespace)"
 else
   pass "7A staging values: no GOSSIPGRID_LIFECYCLE_METADATA_NAMESPACE env var (the 7A deployment does not enable the metadata provider)"
+fi
+
+# ---------------------------------------------------------------------------
+# 15. Native event telemetry configuration (Milestone 6B Stage 2)
+# ---------------------------------------------------------------------------
+echo ""
+echo "--- 15. Native event telemetry configuration ---"
+
+# 15a. Telemetry is OPT-IN: the DEFAULT rendering must NOT emit any
+# telemetry env vars (the application sees them unset and collection is an
+# explicit no-op — the default-disabled behavior is preserved).
+TELEMETRY_VARS_DEFAULT=$(grep -c 'name: GOSSIPGRID_TELEMETRY' <<< "$RENDERED_OUTPUT" || true)
+if [ "$TELEMETRY_VARS_DEFAULT" -eq 0 ]; then
+  pass "Default rendering: no telemetry env vars emitted (telemetry disabled by default)"
+else
+  fail "Default rendering: found $TELEMETRY_VARS_DEFAULT telemetry env vars (expected 0 — telemetry is opt-in)"
+fi
+
+# 15b. The 7A STAGING values must NOT enable telemetry either (staging
+# keeps the default-disabled behavior).
+TELEMETRY_VARS_STAGING=$(grep -c 'name: GOSSIPGRID_TELEMETRY' <<< "$STAGING_RENDERED_OUTPUT" || true)
+if [ "$TELEMETRY_VARS_STAGING" -eq 0 ]; then
+  pass "Staging rendering: no telemetry env vars emitted (staging stays disabled)"
+else
+  fail "Staging rendering: found $TELEMETRY_VARS_STAGING telemetry env vars (expected 0 — staging must not enable telemetry)"
+fi
+
+# 15c. With telemetry.enabled=true, the master switch env var is rendered.
+TELEMETRY_ENABLED=$(grep 'name: GOSSIPGRID_TELEMETRY_ENABLED' -A1 <<< "$TELEMETRY_RENDERED_OUTPUT" | grep 'value:' | awk -F'"' '{print $2}')
+if [ "$TELEMETRY_ENABLED" = "true" ]; then
+  pass "Enabled rendering: GOSSIPGRID_TELEMETRY_ENABLED = \"true\""
+else
+  fail "Enabled rendering: GOSSIPGRID_TELEMETRY_ENABLED = '$TELEMETRY_ENABLED' (expected 'true')"
+fi
+
+# 15d. Explicit capacity/retention values are wired verbatim.
+TELEMETRY_CAPACITY=$(grep 'name: GOSSIPGRID_TELEMETRY_CAPACITY' -A1 <<< "$TELEMETRY_RENDERED_OUTPUT" | grep 'value:' | awk -F'"' '{print $2}')
+if [ "$TELEMETRY_CAPACITY" = "2048" ]; then
+  pass "Enabled rendering: GOSSIPGRID_TELEMETRY_CAPACITY = 2048"
+else
+  fail "Enabled rendering: GOSSIPGRID_TELEMETRY_CAPACITY = '$TELEMETRY_CAPACITY' (expected '2048')"
+fi
+TELEMETRY_RETENTION=$(grep 'name: GOSSIPGRID_TELEMETRY_RETENTION' -A1 <<< "$TELEMETRY_RENDERED_OUTPUT" | grep 'value:' | awk -F'"' '{print $2}')
+if [ "$TELEMETRY_RETENTION" = "30m" ]; then
+  pass "Enabled rendering: GOSSIPGRID_TELEMETRY_RETENTION = 30m"
+else
+  fail "Enabled rendering: GOSSIPGRID_TELEMETRY_RETENTION = '$TELEMETRY_RETENTION' (expected '30m')"
+fi
+
+# 15e. With telemetry enabled but capacity/retention UNSET (0/"" chart
+# defaults), the bound fields must NOT be emitted — the application's
+# built-in defaults (1024 events / 1h) then apply.
+TELEMETRY_CAPACITY_DEFAULTS=$(grep -c 'name: GOSSIPGRID_TELEMETRY_CAPACITY' <<< "$TELEMETRY_DEFAULTS_RENDERED_OUTPUT" || true)
+if [ "$TELEMETRY_CAPACITY_DEFAULTS" -eq 0 ]; then
+  pass "Enabled (defaults) rendering: no GOSSIPGRID_TELEMETRY_CAPACITY (app default 1024 applies)"
+else
+  fail "Enabled (defaults) rendering: GOSSIPGRID_TELEMETRY_CAPACITY present (expected absent — app default)"
+fi
+TELEMETRY_RETENTION_DEFAULTS=$(grep -c 'name: GOSSIPGRID_TELEMETRY_RETENTION' <<< "$TELEMETRY_DEFAULTS_RENDERED_OUTPUT" || true)
+if [ "$TELEMETRY_RETENTION_DEFAULTS" -eq 0 ]; then
+  pass "Enabled (defaults) rendering: no GOSSIPGRID_TELEMETRY_RETENTION (app default 1h applies)"
+else
+  fail "Enabled (defaults) rendering: GOSSIPGRID_TELEMETRY_RETENTION present (expected absent — app default)"
+fi
+TELEMETRY_ENABLED_DEFAULTS=$(grep -c 'name: GOSSIPGRID_TELEMETRY_ENABLED' <<< "$TELEMETRY_DEFAULTS_RENDERED_OUTPUT" || true)
+if [ "$TELEMETRY_ENABLED_DEFAULTS" -eq 1 ]; then
+  pass "Enabled (defaults) rendering: GOSSIPGRID_TELEMETRY_ENABLED emitted exactly once"
+else
+  fail "Enabled (defaults) rendering: GOSSIPGRID_TELEMETRY_ENABLED count = $TELEMETRY_ENABLED_DEFAULTS (expected 1)"
+fi
+
+# 15f. The chart values must document the telemetry knobs with the
+# default-disabled behavior and the application-consistent defaults.
+VALUES_FILE="$CHART_DIR/values.yaml"
+if grep -q '^telemetry:' "$VALUES_FILE" && \
+   grep -q '  enabled: false' "$VALUES_FILE"; then
+  pass "values.yaml documents the telemetry section (opt-in, disabled by default)"
+else
+  fail "values.yaml is missing the documented telemetry section"
 fi
 
 # ---------------------------------------------------------------------------

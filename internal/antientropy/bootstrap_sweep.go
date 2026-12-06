@@ -47,6 +47,7 @@ import (
 	"github.com/google/uuid"
 
 	"gossipgrid/internal/lifecycle"
+	"gossipgrid/internal/telemetry"
 )
 
 // BootstrapSweepConfig holds the validated configuration for a BootstrapSweep.
@@ -785,6 +786,46 @@ func (s *BootstrapSweep) Execute(ctx context.Context) BootstrapSweepResult {
 				return s.result(OutcomeAuthorizationUnavailable, cerr)
 			}
 			return s.result(OutcomePageFailed, cerr)
+		}
+
+		// Milestone 6B Stage 2: the progress commit is the established
+		// bootstrap commit boundary. Record ONLY after the commit was
+		// accepted: page-level aggregate counts from the existing page
+		// result (never ID lists), and — on a terminal page — the
+		// pass-complete event captured from the sweep's cumulative
+		// progress snapshot. A pass completion is NOT synchronization
+		// completion. Observational; a nil recorder is a no-op.
+		//
+		// Authority association: the sweep carries its OWN pinned cluster/
+		// epoch target (established at sweep creation and revalidated at
+		// every page boundary above), and these events are recorded under
+		// THAT established context — never under the recorder's cached
+		// published context, which may have moved on since the sweep was
+		// pinned.
+		s.engine.tel.Load().RecordBootstrapWithAuthority(s.identity.SourcePodID, telemetry.OutcomeCommitted,
+			telemetry.Counts{
+				Inventoried:    len(pageResult.Inventoried),
+				Missing:        len(pageResult.Missing),
+				Fetched:        len(pageResult.Fetched),
+				Inserted:       len(pageResult.Inserted),
+				AlreadyPresent: len(pageResult.AlreadyPresent),
+				Expired:        len(pageResult.Expired),
+				Conflicts:      len(pageResult.Conflict),
+				PagesCompleted: 1,
+			}, "bootstrap page committed", s.target.ClusterID, s.target.EpochID)
+		if isTerminal {
+			snap := s.Snapshot()
+			s.engine.tel.Load().RecordBootstrapWithAuthority(s.identity.SourcePodID, telemetry.OutcomeComplete,
+				telemetry.Counts{
+					Inventoried:    snap.Records.Inventoried,
+					Missing:        snap.Records.Missing,
+					Fetched:        snap.Records.Fetched,
+					Inserted:       snap.Records.Inserted,
+					AlreadyPresent: snap.Records.AlreadyPresent,
+					Expired:        snap.Records.Expired,
+					Conflicts:      snap.Records.Conflict,
+					PagesCompleted: snap.PagesCompleted,
+				}, "bootstrap inventory pass complete", s.target.ClusterID, s.target.EpochID)
 		}
 
 		pages++

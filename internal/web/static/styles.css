@@ -139,21 +139,55 @@ form input:focus, form textarea:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
 }
+/* Form buttons only need spacing here; their visuals come from the
+   unified .btn / .btn-primary / .btn-secondary classes below. */
 form button {
-  display: inline-block;
-  padding: 8px 16px;
-  border: none;
-  border-radius: 6px;
-  background: var(--accent);
-  color: #fff;
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
   margin-top: 8px;
 }
-form button:hover { background: var(--accent-dark); }
-form button:disabled { background: var(--muted); cursor: not-allowed; }
 form .form-row { margin-bottom: 12px; }
+
+/* Unified button system (Milestone 6B Stage 2): a .btn base plus
+   .btn-primary / .btn-secondary variants, applied consistently to every
+   button in the UI. Consistent padding, focus-visible ring, disabled
+   state, and hover across all controls. */
+.btn {
+  display: inline-block;
+  padding: 8px 16px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--code-bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-dark);
+  border-color: var(--accent-dark);
+}
+.btn-secondary {
+  background: var(--code-bg);
+  border-color: var(--border);
+  color: var(--text);
+}
+.btn-secondary:hover:not(:disabled) {
+  background: var(--border);
+}
 
 /* Message list */
 .msg-list {
@@ -246,13 +280,112 @@ form .form-row { margin-bottom: 12px; }
   margin-bottom: 16px;
 }
 
-/* Refresh button (small, secondary) */
-.btn-secondary {
-  background: var(--code-bg);
-  color: var(--text);
-  border: 1px solid var(--border);
+/* Recently confirmed message pill (Milestone 6B Stage 2) */
+.msg-pill {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 10px;
+  margin-bottom: 4px;
+  background: #ecfdf5;
+  color: var(--ok);
+  border: 1px solid #a7f3d0;
 }
-.btn-secondary:hover { background: var(--border); }
+.msg-pill-pending {
+  background: #eff6ff;
+  color: var(--accent-dark);
+  border-color: #bfdbfe;
+}
+.msg-confirmed-row {
+  background: rgba(37, 99, 235, 0.04);
+  border-radius: 6px;
+  padding-left: 8px;
+  padding-right: 8px;
+}
+
+/* Telemetry panel (Milestone 6B Stage 2) */
+.telemetry-panel .cluster-view-controls {
+  flex-wrap: wrap;
+}
+.tel-filter-label {
+  font-size: 13px;
+  color: var(--muted);
+}
+.tel-filter-input {
+  width: 220px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: inherit;
+  font-size: 13px;
+  background: var(--panel);
+  color: var(--text);
+}
+.tel-filter-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
+}
+.tel-event-container {
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.tel-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.tel-table th {
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+  text-align: left;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+.tel-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.tel-table tr:last-child td { border-bottom: none; }
+.tel-time,
+.tel-replica,
+.tel-kind,
+.tel-outcome {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  white-space: nowrap;
+}
+.tel-replica { color: var(--muted); }
+/* Authority classification column (Milestone 6B Stage 2, section 3):
+   current-authority activity is visually distinct from historical-authority
+   activity, unknown authority, and lifecycle-disabled operation. */
+.tel-authority {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  white-space: nowrap;
+  cursor: help;
+}
+.tel-auth-current { color: var(--ok); }
+.tel-auth-historical { color: var(--warn); }
+.tel-auth-unknown { color: var(--muted); }
+.tel-auth-disabled { color: var(--muted); }
+.tel-msgid {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  word-break: break-all;
+  max-width: 130px;
+}
+.tel-detail {
+  color: var(--muted);
+  word-break: break-word;
+}
 
 /* Empty state */
 .empty {
@@ -498,4 +631,7 @@ form .form-row { margin-bottom: 12px; }
   .cv-topology-overlay {
     background: rgba(15, 23, 42, 0.85);
   }
+  .msg-pill { background: #052e16; color: #4ade80; border-color: #14532d; }
+  .msg-pill-pending { background: #0f1729; color: #93c5fd; border-color: #1e3a5f; }
+  .msg-confirmed-row { background: rgba(37, 99, 235, 0.08); }
 }

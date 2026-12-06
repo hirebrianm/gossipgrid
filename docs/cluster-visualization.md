@@ -266,12 +266,16 @@ The cluster view composes three existing data sources:
    envelope headers (cluster ID, epoch ID, generation). A lifecycle-enabled client validates the
    response envelope before accepting the status.
 
-   **Currently available vs proposed telemetry:** The existing `PeerStatusInfo` struct does
-   **not** include message counts or initial-sync progress. Those fields are proposed for the
-   M6B Stage 2 telemetry foundation (observed application events with source identity and
-   event sequencing). The Stage 1 data model below distinguishes between data that is
-   currently available from `PeerStatusInfo` and data that will require the Stage 2 telemetry
-   infrastructure.
+   **PeerStatusInfo vs the telemetry stream (Stage 2 implemented):** The `PeerStatusInfo`
+   struct still does **not** include message counts or initial-sync progress — status and
+   telemetry are deliberately separate. Observed application events (with source identity and
+   event sequencing) live in the M6B Stage 2 native telemetry foundation: each replica records
+   bounded events in-process (`internal/telemetry`), serves them read-only to authenticated
+   peers over mTLS (`GET /internal/telemetry`), and the local web handler aggregates the local
+   page plus every member's page into `GET /api/telemetry` (session-authenticated, bounded,
+   outcome-classified exactly like the cluster view). The Stage 1 data model below therefore
+   distinguishes between data available from `PeerStatusInfo` and data available from the
+   telemetry stream; the two are never merged into one fabricated view.
 
 3. **Discovery snapshot** — the local replica's discovery manager `Snapshot()` (already available
    in the M6 diagnostics). Provides the list of expected peers (hostname, identity, state) and
@@ -497,7 +501,301 @@ visual design document is the reference; no redesign or new palette is introduce
   data model, tests, template, and wiring design (documented above) are implementation tasks
   within this stage.
 
-#### Stage 2 — Native telemetry foundation
+#### Stage 2 — Native telemetry foundation (implemented 2026-12-05)
+
+**Implementation status:** Stage 2 is implemented and locally tested, including the
+architect-review corrections applied 2026-12-05: fixed-length ring storage with rolling
+retention, exact cursor boundary semantics, end-to-end incremental collection with per-source
+browser cursors, one shared diagnostic resource budget across both diagnostic endpoints, Helm
+chart wiring, and honest measured performance evidence (no zero-overhead claims; see "Measured
+performance evidence" below). A final telemetry-integrity correction pass (2026-12-05) then
+applied: operation-specific authority association at each instrumentation boundary with an
+explicit browser-side authority classification (current / historical / unknown /
+lifecycle-disabled); persistent history-loss evidence across polls with independent deep
+copies, explicit omitted-older-snapshot and forgotten-collection-state accounting, and
+partial-aggregation semantics that include missing-discovery rows; rewritten defensive
+remote-page validation covering the full documented check set; and message-acknowledgment
+field validation (canonical UUIDv7 message ID, non-empty body/origin, RFC3339 created-at)
+with ambiguous-vs-definitive outcome classification and a stale-response guard covering every
+observable UI update. No live Kubernetes verification was performed for Stage 2; production
+replication-path p99 remains UNVERIFIED (see below). Summary of what was built, mapped to the
+deliverables and acceptance criteria below:
+
+- **Bounded, concurrency-safe recording** — `internal/telemetry` provides a `Recorder` whose
+  backing storage is allocated ONCE at construction: a fixed-length slice of exactly `capacity`
+  events (capacity 1..8192, default package-bounded; retention 1m..24h). Events are never
+  appended after construction; sequence `s` always occupies slot `(s-1) % capacity`. When the
+  ring is full, the OLDEST retained event is overwritten (rolling retention) and the loss is
+  counted as `evicted_capacity`; otherwise the retained count grows. This deliberately
+  supersedes the original deliverable wording "new events are dropped when the buffer is full":
+  a drop-newest buffer would silently freeze the visible history exactly when the system is
+  busiest. The trade-off — oldest events lost under sustained overload — is explicitly
+  accounted, never silent. Age expiry prunes expired slots and counts `evicted_age`; capacity
+  and age evictions are distinct counters, and an event lost to one is never also counted in
+  the other. Recording never blocks the caller: producers acquire the buffer lock
+  non-blockingly, and a momentarily busy recorder drops and counts the event
+  (`dropped_contention`) — no back-pressure on any replication path. Malformed or oversized
+  events are rejected and counted (`dropped_invalid`), never partially recorded. Configuration
+  is opt-in via `GOSSIPGRID_TELEMETRY_ENABLED` (default off), `GOSSIPGRID_TELEMETRY_CAPACITY`,
+  and `GOSSIPGRID_TELEMETRY_RETENTION`; when disabled, collection is an explicit no-op
+  (measured ~9 ns per call, within noise of the nil-recorder path) and reads report the honest
+  disabled state — never fabricated data. The Helm chart exposes the same three settings as
+  `telemetry.enabled` / `telemetry.capacity` / `telemetry.retention` (disabled by default; the
+  capacity and retention environment variables render only when explicitly set).
+- **Observed application events** — seven bounded `Kind` categories serialized as readable
+  wire strings (`message_local`, `gossip_delivery`, `gossip_inbound`, `antientropy`,
+  `bootstrap`, `lifecycle`, `initial_sync`), each recorded exactly where an established outcome
+  is known and never mid-operation:
+  - `message_local` — the local replica accepted and stored a message (201 responses only);
+  - `gossip_delivery` — outbound delivery per attempt: `attempted` after lifecycle admission
+    passed and immediately before the transport send (a locally blocked request records
+    nothing), `acknowledged` only after a successful validated transport response, `failed`
+    with the engine's bounded typed classification (`transient`, `permanent`, … — never a raw
+    error string or response body); retries are attempts with `Attempt > 1`;
+  - `gossip_inbound` — inbound replicated message outcomes (`inserted` / `duplicate` /
+    `conflict` / `expired`) carrying the authenticated mTLS immediate-sender identity — never
+    a message-body field; a duplicate acknowledgment never counts as a new insertion;
+  - `antientropy` — reconciliation progress per peer, including partial-commit semantics
+    (`committed` with inserted / already-present / expired / conflict counts, plus per-message
+    `inserted` / `conflict` / `expired` outcomes);
+  - `bootstrap` — bootstrap/reconstruction progress reflecting actual committed progress
+    (`committed` per batch, `complete` at sweep end) with correctly named typed counts — the
+    synchronized-peer count is a typed field, never a records-retained field;
+  - `lifecycle` — committed state transitions via a post-commit hook (never for rejected
+    transitions) with a bounded, deliberately selected reason-code vocabulary (eight codes;
+    the raw internal reason string is never passed through);
+  - `initial_sync` — initial-synchronization barrier completion (one-shot on the
+    pending→complete flip) with the synchronized-peer count.
+
+  Message bodies and credentials are never recorded. Requests rejected before a boundary
+  record nothing.
+- **Stream and authority boundaries** — every event carries the process-specific stream
+  identity (a fresh random value per process start: a replaced Pod keeps its name but its
+  events belong to a NEW stream) and the authority context (cluster/epoch) associated with
+  the OPERATING boundary that recorded it. Authority association is operation-specific
+  (`RecordWithAuthority` and the per-kind `*WithAuthority` helpers) and is recorded ONLY
+  when the operation has a real established context: the peer server passes the request's
+  validated authorization context through to the inner handler so inbound outcomes carry
+  the sender's actual epoch, the message server captures its COHERENT authorization snapshot
+  at the admission boundary (the decision and the recorded context come from the SAME
+  snapshot), and the bootstrap sweep stamps its pinned target cluster/epoch (revalidated at
+  every page boundary). Ordinary gossip delivery and anti-entropy establish NO operation
+  authority context of their own (the admission guard is opaque to the engine and the
+  transport's epoch context is internal to the peer client), so they record UNKNOWN — never
+  claiming a specific epoch from unrelated cached published metadata. `SetAuthority` remains
+  the published last-resort context for callers that have no operation context of their own;
+  the recorder also exposes a read-only `Authority()` accessor. Unknown authority stays
+  unknown: events recorded before any authority context
+  was published carry empty fields, and a later authority publication never retroactively
+  relabels previously retained events. The web aggregation reports an `authority`
+  classification context derived from the lifecycle controller's COHERENT authorization
+  snapshot (metadata freshness and authority validity included) — NOT from the recorder's
+  cached published context, which can be stale (lifecycle-enabled flag plus the currently
+  established cluster/epoch; an INCOMPLETE identity is blanked to unknown, an authority
+  change during aggregation yields conservative uncertainty, and the zero value reports
+  lifecycle-disabled with unknown authority — never a fabricated context), and the browser
+  classifies EVERY event against it as current-authority activity,
+  historical-authority activity, unknown authority, or lifecycle-disabled operation —
+  rendering an explicit Authority column. Historical events are inspectable but are never
+  presented as current-epoch evidence. The peer response envelope (`Lifecycle-Active`
+  headers) is read-time diagnostic metadata only and never relabels history. Real-mTLS
+  regressions cover valid telemetry, operation-authority propagation through every boundary,
+  authority mismatch, and unavailable authority with lifecycle enabled. Defensively validated
+  remote pages enforce the full documented check set: authenticated logical source identity
+  (page node must equal the authenticated peer identity), canonical 32-hex stream identity,
+  stream/node consistency (restarted streams carry no events; every event belongs to this
+  page's node and stream), requested-count and documented-bound limits, configured-capacity
+  bounds, nonnegative retained counts never exceeding capacity, per-event field validation
+  (recorded invariants, canonical message IDs, legal kind/outcome combinations, nonnegative
+  bounded aggregate counts, non-zero record timestamps), contiguous ascending sequence
+  ordering with cursor-boundary enforcement, and the FULL paging contract validated against
+  the requested cursor and the page's advertised retained range — the expected returned
+  sequence range, event count, continuation state (`has_more`/`next_seq`), and gap reporting
+  must all agree, so a page that silently skips retained events, an unexplained empty page,
+  wrong continuation flags, or a restart response incompatible with the requested stream is
+  rejected (legitimate disabled, expired, cursor-ahead, restart, snapshot, and incremental
+  responses are preserved), plus bounded response size (enforced at the transport layer).
+- **Cursor semantics and incremental collection** — every read is either a SNAPSHOT (no
+  cursor: the newest retained events, oldest-first; `has_more` reports trimmed older history
+  and a snapshot NEVER implies complete history) or an INCREMENTAL read (explicit `after_seq`:
+  retained events with strictly greater sequence, oldest-first, bounded by the limit).
+  Sequences are 1-based within a stream, so `after_seq == 0` unambiguously means "no cursor".
+  The boundary cases are exact and regression-tested, including a randomized deterministic
+  reference-model comparison: a cursor equal to the newest sequence returns an empty page with
+  no gap; a cursor immediately preceding the oldest retained sequence reports NO gap (nothing
+  was lost); a cursor predating lost history sets `gap_before_cursor` and returns the retained
+  remainder; empty retained history after expiry reports the gap explicitly; a cursor ahead of
+  the stream is quiet, with no overflow-prone arithmetic (the increment is computed only after
+  establishing `cursor < LastSeq`); a stream identity mismatch reports `stream_restarted`; and
+  a limit-truncated page carries `has_more` + `next_seq` continuation. Dropped collection
+  attempts (contention) and evicted recorded events remain distinct channels.
+  End-to-end, the browser carries per-SOURCE-replica cursors of the form
+  `<identity>:<stream_id>:<after_seq>` and resends them with every poll; the server holds no
+  cursor state, so Kubernetes load balancing across serving web replicas never invalidates a
+  cursor (cursors are keyed by the source stream identity, never by the serving replica).
+  Cursor input is bounded at the HTTP boundary (at most 64 values; identity ≤ 253 bytes;
+  `stream_id` ≤ 64 bytes; uint64 sequence; malformed input is rejected with 400, never silently
+  ignored), and destinations resolve EXCLUSIVELY from the authorized discovery snapshot — a
+  cursor is never a destination, and cursors for identities outside the membership are ignored.
+  The browser follows `next_seq` with bounded catch-up (at most 2 continuation rounds per poll)
+  and exposes incomplete history explicitly when the budget is exhausted.
+- **Read paths and API schemas** — the private peer endpoint is mTLS-only (anonymous,
+  untrusted-CA, and unauthorized-identity reads fail at the handshake) and is diagnostic: not
+  fenced on lifecycle readiness, never on the public web router:
+
+  ```text
+  GET /internal/telemetry?limit=50&after_seq=17&stream_id=9f2c1ab34d5e6f708192a3b4c5d6e7f0
+  ```
+
+  `limit` defaults to 50 (max 200; invalid values fall back to the default). The response is
+  the recorder's bounded page — a valid example:
+
+  ```json
+  {
+    "enabled": true,
+    "stream_id": "9f2c1ab34d5e6f708192a3b4c5d6e7f0",
+    "node_id": "gossipgrid-1",
+    "events": [
+      {
+        "stream_id": "9f2c1ab34d5e6f708192a3b4c5d6e7f0",
+        "seq": 18,
+        "timestamp": "2026-12-05T12:00:00Z",
+        "node_id": "gossipgrid-1",
+        "kind": "gossip_delivery",
+        "outcome": "acknowledged",
+        "message_id": "019c0f1e-6c0a-7c00-8000-0000000000b0",
+        "peer": "gossipgrid-2",
+        "attempt": 1,
+        "cluster_id": "cluster-a",
+        "epoch_id": "epoch-3"
+      }
+    ],
+    "first_seq": 11,
+    "last_seq": 34,
+    "count": 24,
+    "capacity": 1024,
+    "counters": {
+      "recorded": 34,
+      "evicted_capacity": 0,
+      "evicted_age": 0,
+      "dropped_contention": 0,
+      "dropped_invalid": 0,
+      "by_kind": { "gossip_delivery": 20, "gossip_inbound": 14 }
+    }
+  }
+  ```
+
+  Optional page fields report the boundary state explicitly: `gap_before_cursor`,
+  `stream_restarted`, `has_more`, and `next_seq` (the continuation cursor). A lifecycle-enabled
+  peer additionally sets the diagnostic envelope headers (`Lifecycle-Active` plus the accepted
+  cluster/epoch when metadata exists) from one consistent authorization snapshot.
+  The public web endpoint uses the existing M6 session authentication and aggregates the local
+  page plus every membership row's page under the cluster-view contracts (prompt 503
+  busy-rejection, deterministic ordering — local first, then by identity — explicit
+  `omitted_member_count`, outcome-classified summary counts, bounded sanitized reasons that
+  never include raw remote response bodies):
+
+  ```text
+  GET /api/telemetry?limit=20&after=gossipgrid-1:9f2c1ab34d5e6f708192a3b4c5d6e7f0:17&after=gossipgrid-2::0
+  ```
+
+  The repeatable `after` parameter carries the per-source cursors. The response wraps each
+  replica's page (`telemetry`, omitted when the peer was not observed) with its observation
+  outcome and diagnostic reason, plus the local collection state (`enabled`, `node_id`,
+  `stream_id`, `capacity`, `event_limit`), `aggregated_at`, the summary counts
+  (`observed_count`, `unavailable_count`, `missing_count`), the `authority` classification
+  context, and `partial_aggregation` — which is true whenever ANY member row was omitted
+  (membership-cap truncation), unavailable, or missing from discovery: an incomplete
+  membership observation is never presented as complete.
+- **Shared diagnostic resource ownership** — the cluster-view and telemetry aggregators share
+  ONE diagnostic resource budget, installed by the composition root before serving: at most 2
+  simultaneous aggregations across BOTH endpoints, at most 5 in-flight diagnostic peer requests
+  process-wide across both endpoints, a 3s per-peer timeout, a 9s aggregation budget below the
+  public server's 10s WriteTimeout, and no waiting queue (excess work is rejected promptly).
+  Cancellation and application-shutdown semantics are unchanged. The public telemetry response
+  therefore has an actual overall bound: at most 64 membership rows × at most 100 events per
+  row, every event field length-bounded and validated at record time. A concurrent
+  mixed-endpoint regression proves the combined limits.
+- **UI and browser-side bounds** — the cluster view page carries a telemetry panel below the
+  topology: summary bar (availability, retained, loss accounting, gap/restart counts,
+  persistent-gap evidence), warning strip (disabled collection, server-reported gaps/restarts,
+  client-detected stream-identity changes, browser-discarded history), and a bounded event
+  table (newest first, at most 100 rendered rows) with a per-row Authority column
+  (current / historical / unknown / lifecycle-disabled, classified against the aggregation's
+  authority context) and a message-ID filter that a confirmed submission sets automatically.
+  Loss evidence is PERSISTENT, never transient: a server-reported gap or browser-discarded
+  history for a source identity survives across polls as explicit per-identity evidence;
+  omitted older retained snapshots (a `has_more` page without a forward continuation cursor)
+  are accounted separately; collection-state entries forgotten under bounded identity churn
+  are counted and surfaced, never silently claimed safe. The warning strip distinguishes
+  incomplete MEMBERSHIP observation (unavailable / missing-discovery rows — an observation
+  problem) from incomplete EVENT history (gaps, omitted older snapshots, forgotten state — a
+  retention problem); the two are reported through separate warning paths and are never
+  conflated. The event-history interface (`history()`) returns independent deep copies, so no
+  consumer can mutate the browser's internal state through a returned value. Every piece of
+  browser-side state is bounded: at most 200 retained events; at most 64 per-identity
+  cursors/bookkeeping entries, with evicted identities retaining a bounded watermark so
+  reappearing sources cannot silently reintroduce stale evicted events; at most 2 catch-up
+  rounds per poll; and confirmed-message display retention bounded by BOTH count (10) and
+  lifetime (5 minutes). Polling respects document visibility (cancelled when hidden, resumed
+  on show, with generation-token cancellation of superseded polls) and piggybacks on each
+  successful cluster-view load — no second polling timer. A reliable event-history interface
+  is prepared for Stage 3; no propagation animation yet.
+- **Measured performance evidence** (Go benchmarks on the development host; raw output
+  retained outside the repository): the recorder record path is allocation-free —
+  ~583–683 ns/op enabled, ~8.5–9.7 ns/op disabled, ~9–10 ns/op nil recorder, ~7.2–8.5 µs per
+  snapshot read. Under 12-way parallel recording the non-blocking producer contract drops
+  rather than waits; the parallel benchmark reports successful recordings (~2,950–3,430 of
+  20,000 attempts) separately from contention-dropped attempts (~16,570–17,050). On the actual
+  outbound replication path (one full delivery operation: admission check, attempt
+  reservation, both telemetry recordings, stub transport send, bookkeeping, and the
+  per-message work-state construction), telemetry enabled measures ~2.3–3.3 µs/op versus
+  ~0.9–1.4 µs/op disabled — a measurable ~1.4–1.5 µs contribution per delivery with ZERO
+  additional allocations. Sampled per-operation latency (in-process harness, 20k samples per
+  run): enabled p50 ~1.8–2.6 µs, p99 ~5.9–13.4 µs; disabled p50 ~0.6–0.9 µs, p99 ~3.1–4.8 µs.
+  LIMITATIONS: the transport is an in-process stub (no network cost), harness percentiles
+  include timer overhead, and they are not production measurements — production
+  replication-path p99 remains UNVERIFIED, the acceptance criterion below is NOT claimed as
+  satisfied, and no zero-overhead or zero-degradation claim is made.
+
+[View full-size SVG](diagrams/generated/concept-telemetry.svg) · [View PNG](diagrams/generated/concept-telemetry.png)
+<!-- DIAGRAM:concept-telemetry -->
+```mermaid
+flowchart LR
+    subgraph SRC["Observed application events (recorded only where the outcome is established)"]
+        M["Local message acceptance<br/>201 responses only"]
+        GD["Outbound gossip delivery<br/>attempted before send, acknowledged on validated response,<br/>failed with bounded typed classification"]
+        GI["Inbound gossip boundaries<br/>inserted, duplicate, conflict, expired<br/>authenticated mTLS sender identity"]
+        AE["Anti-entropy reconciliation<br/>committed partial-commit counts,<br/>inserted / conflict / expired"]
+        BB["Bootstrap progress<br/>actual committed batches, sweep complete"]
+        L["Committed lifecycle transitions<br/>post-commit hook, bounded reason-code vocabulary"]
+        A["Initial-sync barrier<br/>one-shot completion"]
+    end
+    M --> R
+    GD --> R
+    GI --> R
+    AE --> R
+    BB --> R
+    L --> R
+    A --> R
+    AUTH["Operation-specific authority association<br/>cluster/epoch captured at each recording boundary<br/>unknown stays unknown, never relabeled<br/>browser classifies current/historical/unknown/disabled"] --> R
+    R["internal/telemetry Recorder<br/>fixed-length ring, rolling retention<br/>atomic stream id and 1-based sequence<br/>four accounted loss channels, never blocks"]
+    R -->|"full ring overwrites oldest"| EV["evicted_capacity / evicted_age<br/>explicit accounting, never silent"]
+    R -->|"busy recorder or malformed event"| DR["dropped_contention / dropped_invalid<br/>producers never wait"]
+    R -->|"disabled"| H["Honest disabled state<br/>never fabricated data"]
+    R -->|"local page, in-process"| AGG
+    P["Peer replicas<br/>GET /internal/telemetry<br/>mTLS + identity authorization<br/>limit, after_seq, stream_id"] -->|"bounded incremental read<br/>retained range, gap, restart, continuation"| AGG
+    AGG["Web telemetry aggregator<br/>GET /api/telemetry, session-authenticated<br/>shared diagnostic budget with cluster view:<br/>2 aggregations, 5 peer requests, no queue<br/>per-source cursors, stateless server"]
+    AGG --> UI["Cluster view telemetry panel<br/>per-source cursors, bounded identities (64)<br/>bounded history (200) + render cap (100)<br/>bounded catch-up (2 rounds), visibility-aware polling"]
+```
+
+The original deliverables and acceptance criteria are retained verbatim below as the original
+requirements. Two places required explicit refinement or could not be claimed as satisfied —
+both are stated in the status summary above: the "new events are dropped when the buffer is
+full" deliverable was deliberately refined to rolling retention with explicit capacity-eviction
+accounting, and the "replication path's p99 latency is not measurably degraded" acceptance
+criterion is not claimed (in-process measurements show a per-delivery telemetry contribution;
+production p99 evidence remains unverified).
 
 - **Depends on:** Stage 1 (the cluster view page and its data model).
 - **Deliverables:** Bounded, concurrency-safe in-memory event buffers (ring buffer or

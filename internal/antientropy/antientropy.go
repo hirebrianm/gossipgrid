@@ -40,6 +40,7 @@ import (
 	"gossipgrid/internal/lifecycle"
 	"gossipgrid/internal/peertls"
 	"gossipgrid/internal/store"
+	"gossipgrid/internal/telemetry"
 )
 
 // Config holds the validated anti-entropy parameters for a single node.
@@ -552,6 +553,15 @@ type Engine struct {
 	// (the default) disables the barrier; no call is made. The tracker is
 	// set before Start (via SetInitialSyncTracker) and is not mutated after.
 	initialSyncTracker *InitialSyncTracker
+
+	// tel is the optional bounded telemetry recorder (Milestone 6B Stage
+	// 2). When set (via SetTelemetry), established outcome boundaries —
+	// page commits, full-sweep completion, per-record insertions, conflicts,
+	// and retention skips — publish bounded events. An unset recorder (the
+	// default) is the disabled state: every recording call is a no-op.
+	// Telemetry is strictly observational: it never affects reconciliation,
+	// cursors, admission, or insertion behavior.
+	tel atomic.Pointer[telemetry.Recorder]
 
 	// bootstrapBinding is the concrete controller binding established during
 	// trusted promotion-enabled construction (Milestone 5B, Stage 3D, section
@@ -1660,6 +1670,17 @@ func (e *Engine) SetRetentionTTL(ttl time.Duration) {
 	e.retentionTTL = ttl
 }
 
+// SetTelemetry configures the optional bounded telemetry recorder
+// (Milestone 6B Stage 2). When set, established outcome boundaries in the
+// reconciliation paths (page commits, full-sweep completion, per-record
+// insertions, conflicts, retention skips) and in the bootstrap sweep's page
+// commits publish bounded events through the recorder. A nil recorder (the
+// default) is the disabled state: recording is a no-op and the engine's
+// behavior is unchanged. Must be called before Start.
+func (e *Engine) SetTelemetry(r *telemetry.Recorder) {
+	e.tel.Store(r)
+}
+
 // admissionOK returns nil when outbound anti-entropy is currently authorized,
 // or an error when the lifecycle admission guard rejects the operation. A nil
 // guard (lifecycle protection disabled) always permits. It is checked both at
@@ -2150,10 +2171,7 @@ func (e *Engine) syncPeer(ctx context.Context, target PeerTarget) {
 	e.st.activeSyncs.Add(1)
 	defer e.st.activeSyncs.Add(-1)
 
-	key := target.PodIdentity
-	if key == "" {
-		key = target.ExpectedIdentity
-	}
+	key := peerKey(target)
 
 	// Milestone 5A: check the lifecycle admission guard before performing
 	// any network operations. An unready or unauthorized replica must not
@@ -2245,6 +2263,7 @@ func (e *Engine) syncPeer(ctx context.Context, target PeerTarget) {
 		e.st.idsInspected.Add(uint64(len(page.IDs)))
 
 		// Determine which IDs are missing locally.
+		var missingCount int
 		if len(page.IDs) > 0 {
 			reqCtx2, cancel2 := context.WithTimeout(ctx, e.cfg.RequestTimeout)
 			missing, err := e.localStore.FindMissingIDs(reqCtx2, page.IDs)
@@ -2258,6 +2277,7 @@ func (e *Engine) syncPeer(ctx context.Context, target PeerTarget) {
 				)
 				return // cursor not advanced; retry next cycle
 			}
+			missingCount = len(missing)
 
 			if len(missing) > 0 {
 				e.st.missingIDsFound.Add(uint64(len(missing)))
@@ -2300,6 +2320,13 @@ func (e *Engine) syncPeer(ctx context.Context, target PeerTarget) {
 			return // cursor not advanced; pass not completed
 		}
 
+		// Milestone 6B Stage 2: the cursor commit is the established page
+		// progress boundary — record it ONLY after the commit linearized
+		// successfully (a rejected commit produces no event). Aggregate
+		// counts only; never large ID lists. Observational.
+		e.tel.Load().RecordAntiEntropy(key, telemetry.OutcomeCommitted, "",
+			telemetry.Counts{PagesCompleted: 1, Inventoried: len(page.IDs), Missing: missingCount}, "")
+
 		pagesProcessed++
 
 		// No more pages: full sweep complete. Reset cursor for future cycles
@@ -2316,6 +2343,11 @@ func (e *Engine) syncPeer(ctx context.Context, target PeerTarget) {
 		if !page.HasMore {
 			e.st.completedPasses.Add(1)
 			e.recordPeerProgress(key, "", "")
+			// Milestone 6B Stage 2: a completed full sweep is the established
+			// sweep-level progress boundary (the same accounting as
+			// CompletedPasses). Observational; recorded after the commit.
+			e.tel.Load().RecordAntiEntropy(key, telemetry.OutcomeCommitted, "",
+				telemetry.Counts{PagesCompleted: pagesProcessed}, "full inventory sweep complete")
 			// Milestone 7A enhancement: publish the verified full pass to
 			// the opt-in initial-sync barrier tracker (when enabled). This
 			// is the single point where a completed sweep (has_more=false,
@@ -2347,6 +2379,16 @@ func (e *Engine) syncPeer(ctx context.Context, target PeerTarget) {
 	// This is NOT a completed pass (the remote inventory may continue beyond
 	// the page budget), so CompletedPasses is NOT incremented and LastSuccess
 	// is NOT updated. InventoryPages already reflects the pages processed.
+}
+
+// peerKey returns the bounded logical peer identity used for per-peer
+// bookkeeping and telemetry correlation: the canonical pod identity when
+// known, otherwise the expected identity. It is never a raw network address.
+func peerKey(target PeerTarget) string {
+	if target.PodIdentity != "" {
+		return target.PodIdentity
+	}
+	return target.ExpectedIdentity
 }
 
 // fetchAndInsert retrieves missing messages from the peer in bounded batches
@@ -2444,6 +2486,10 @@ func (e *Engine) fetchAndInsert(ctx context.Context, target PeerTarget, missing 
 					slog.String("id", m.ID),
 				)
 				e.st.alreadyPresent.Add(1)
+				// Milestone 6B Stage 2: a retention skip is an established
+				// outcome boundary. Observational; never affects the skip.
+				e.tel.Load().RecordAntiEntropy(peerKey(target), telemetry.OutcomeExpired, m.ID,
+					telemetry.Counts{}, "retention cutoff skipped the record")
 				continue
 			}
 
@@ -2455,6 +2501,10 @@ func (e *Engine) fetchAndInsert(ctx context.Context, target PeerTarget, missing 
 						slog.String("peer", target.PodIdentity),
 						slog.String("id", m.ID),
 					)
+					// Milestone 6B Stage 2: the conflict is an established,
+					// safely identifiable outcome boundary.
+					e.tel.Load().RecordAntiEntropy(peerKey(target), telemetry.OutcomeConflict, m.ID,
+						telemetry.Counts{Conflicts: 1}, "immutable content conflict; local row preserved")
 					// Fail the page: do not advance the cursor.
 					// Already-inserted records in this batch are preserved.
 					return fmt.Errorf("unresolved conflict on message %q: local row preserved, page failed", m.ID)
@@ -2463,6 +2513,10 @@ func (e *Engine) fetchAndInsert(ctx context.Context, target PeerTarget, missing 
 			}
 			if inserted {
 				e.st.newInserts.Add(1)
+				// Milestone 6B Stage 2: one event per confirmed insertion
+				// (storage confirmed a new row). Observational only.
+				e.tel.Load().RecordAntiEntropy(peerKey(target), telemetry.OutcomeInserted, m.ID,
+					telemetry.Counts{}, "")
 			} else {
 				e.st.alreadyPresent.Add(1)
 			}

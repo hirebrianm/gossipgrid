@@ -1,0 +1,26 @@
+flowchart LR
+    subgraph SRC["Observed application events (recorded only where the outcome is established)"]
+        M["Local message acceptance<br/>201 responses only"]
+        GD["Outbound gossip delivery<br/>attempted before send, acknowledged on validated response,<br/>failed with bounded typed classification"]
+        GI["Inbound gossip boundaries<br/>inserted, duplicate, conflict, expired<br/>authenticated mTLS sender identity"]
+        AE["Anti-entropy reconciliation<br/>committed partial-commit counts,<br/>inserted / conflict / expired"]
+        BB["Bootstrap progress<br/>actual committed batches, sweep complete"]
+        L["Committed lifecycle transitions<br/>post-commit hook, bounded reason-code vocabulary"]
+        A["Initial-sync barrier<br/>one-shot completion"]
+    end
+    M --> R
+    GD --> R
+    GI --> R
+    AE --> R
+    BB --> R
+    L --> R
+    A --> R
+    AUTH["Operation-specific authority association<br/>cluster/epoch captured at each recording boundary<br/>unknown stays unknown, never relabeled<br/>browser classifies current/historical/unknown/disabled"] --> R
+    R["internal/telemetry Recorder<br/>fixed-length ring, rolling retention<br/>atomic stream id and 1-based sequence<br/>four accounted loss channels, never blocks"]
+    R -->|"full ring overwrites oldest"| EV["evicted_capacity / evicted_age<br/>explicit accounting, never silent"]
+    R -->|"busy recorder or malformed event"| DR["dropped_contention / dropped_invalid<br/>producers never wait"]
+    R -->|"disabled"| H["Honest disabled state<br/>never fabricated data"]
+    R -->|"local page, in-process"| AGG
+    P["Peer replicas<br/>GET /internal/telemetry<br/>mTLS + identity authorization<br/>limit, after_seq, stream_id"] -->|"bounded incremental read<br/>retained range, gap, restart, continuation"| AGG
+    AGG["Web telemetry aggregator<br/>GET /api/telemetry, session-authenticated<br/>shared diagnostic budget with cluster view:<br/>2 aggregations, 5 peer requests, no queue<br/>per-source cursors, stateless server"]
+    AGG --> UI["Cluster view telemetry panel<br/>per-source cursors, bounded identities (64)<br/>bounded history (200) + render cap (100)<br/>bounded catch-up (2 rounds), visibility-aware polling"]

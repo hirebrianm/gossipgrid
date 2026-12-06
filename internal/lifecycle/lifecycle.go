@@ -223,6 +223,27 @@ type Machine struct {
 	previous      State
 	transitionLog TransitionLog
 	now           func() time.Time
+
+	// transitionHook is an optional observational callback (Milestone 6B
+	// Stage 2) invoked immediately after each validated state transition
+	// succeeds, with the previous state, the new state, and the bounded
+	// transition reason. It is wired by the application composition boundary
+	// (main) to the telemetry recorder; the state machine remains the single
+	// authoritative source of transitions. The hook must not call back into
+	// the machine or block (the recorder's record path is non-blocking by
+	// construction). Guarded by m.mu; a nil hook (the default) means no
+	// observation.
+	transitionHook func(prev, next, reason string)
+}
+
+// SetTransitionHook installs the optional observational transition callback
+// (Milestone 6B Stage 2). Pass nil to remove it. It must not call back into
+// the machine or block. Telemetry is strictly observational: installing or
+// removing the hook never changes transition behavior.
+func (m *Machine) SetTransitionHook(hook func(prev, next, reason string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.transitionHook = hook
 }
 
 // NewMachine creates a state machine in the STARTING state.
@@ -308,6 +329,14 @@ func (m *Machine) transitionLocked(to State, reason string) error {
 		Reason:    reason,
 		Timestamp: m.timestamp,
 	})
+	// Milestone 6B Stage 2: notify the observational hook AFTER the
+	// transition is committed to the machine's own state and log (the
+	// transition never happens because of the hook, and a hook defect
+	// cannot roll it back). Called under m.mu; the hook must not call back
+	// into the machine.
+	if m.transitionHook != nil {
+		m.transitionHook(m.previous.String(), to.String(), reason)
+	}
 	return nil
 }
 

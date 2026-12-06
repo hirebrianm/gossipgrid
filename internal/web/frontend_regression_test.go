@@ -48,10 +48,39 @@ type ctlState struct {
 	loginDelay     time.Duration
 	loginCode      int
 
+	msgPostMode  string // ok | error | unavailable | netfail | slow | badack | unreadable
+	msgPostCode  int
+	msgPostDelay time.Duration
+	msgPostID    string
+	// msgPostBadAck is an OPTIONAL custom 201 body for "badack" mode: a
+	// malformed acknowledgment that violates a specific field of the API
+	// contract (non-canonical ID, missing body/origin/created_at, ...).
+	// Empty = the default malformed body (the required id field missing).
+	msgPostBadAck json.RawMessage
+	msgListMode   string // json | slow | error | netfail
+	msgListCode   int
+	msgListFix    json.RawMessage
+	msgListDelay  time.Duration
+
+	telMode    string // json | error | netfail | slow | script
+	telFixture json.RawMessage
+	telCode    int
+	telDelay   time.Duration
+	// telScript serves a scripted sequence of telemetry views (one per
+	// request; the LAST view repeats) so the browser-side incremental
+	// cursor mechanism can be exercised end-to-end. telScriptIdx/telAfter*
+	// are guarded by mu.
+	telScript     []json.RawMessage
+	telScriptIdx  int
+	telAfterCount int64
+	telLastAfter  string
+
 	cvRequests      atomic.Int64
 	cvInFlight      atomic.Int64
 	cvMaxConcurrent atomic.Int64
 	loginPosts      atomic.Int64
+	msgPosts        atomic.Int64
+	telRequests     atomic.Int64
 }
 
 func newCtlState() *ctlState {
@@ -60,6 +89,15 @@ func newCtlState() *ctlState {
 		clusterFixture: json.RawMessage(`{"observer_id":"gossipgrid-0","replicas":[]}`),
 		loginMode:      "401",
 		loginCode:      http.StatusUnauthorized,
+		msgPostMode:    "ok",
+		// The default acknowledgment ID is a CANONICAL UUIDv7 (lowercase
+		// hyphenated 8-4-4-4-12, version nibble 7, variant 8-9-a-b) — the
+		// exact form the store generates and the browser validates.
+		msgPostID:   "019c0f1e-6c0a-7c00-8000-000000000001",
+		msgListMode: "json",
+		msgListFix:  json.RawMessage(`{"total":0,"messages":[]}`),
+		telMode:     "json",
+		telFixture:  json.RawMessage(`{"enabled":true,"node_id":"gossipgrid-0","aggregated_at":"2026-12-04T12:00:01Z","observed_count":0,"unavailable_count":0,"missing_count":0,"replicas":[]}`),
 	}
 }
 
@@ -90,11 +128,65 @@ func (s *ctlState) snapshotLogin() (string, time.Duration, int) {
 	return s.loginMode, s.loginDelay, s.loginCode
 }
 
+func (s *ctlState) snapshotMsgPost() (string, time.Duration, int, string, json.RawMessage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.msgPostMode, s.msgPostDelay, s.msgPostCode, s.msgPostID, s.msgPostBadAck
+}
+
+func (s *ctlState) snapshotMsgList() (string, json.RawMessage, int, time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.msgListMode, s.msgListFix, s.msgListCode, s.msgListDelay
+}
+
+func (s *ctlState) snapshotTel() (string, json.RawMessage, int, time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.telMode, s.telFixture, s.telCode, s.telDelay
+}
+
+// recordTelAfter records the `after` cursor parameters a telemetry request
+// carried (the browser-side incremental collection contract).
+func (s *ctlState) recordTelAfter(values []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.telAfterCount++
+	s.telLastAfter = strings.Join(values, "|")
+}
+
+// nextTelScript pops the next scripted telemetry view; the last view
+// repeats once the script is exhausted.
+func (s *ctlState) nextTelScript() json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.telScript) == 0 {
+		return nil
+	}
+	idx := s.telScriptIdx
+	if idx < len(s.telScript)-1 {
+		s.telScriptIdx++
+	}
+	return s.telScript[idx]
+}
+
+func (s *ctlState) telCounters() (int64, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.telAfterCount, s.telLastAfter
+}
+
 func (s *ctlState) resetCounters() {
 	s.cvRequests.Store(0)
 	s.cvInFlight.Store(0)
 	s.cvMaxConcurrent.Store(0)
 	s.loginPosts.Store(0)
+	s.msgPosts.Store(0)
+	s.telRequests.Store(0)
+	s.mu.Lock()
+	s.telAfterCount = 0
+	s.telLastAfter = ""
+	s.mu.Unlock()
 }
 
 func hijackClose(w http.ResponseWriter) bool {
@@ -204,6 +296,196 @@ func (s *ctlState) applyLogin(v string) error {
 	return nil
 }
 
+// applyMsgPost accepts:
+//   - a string shorthand: "ok", "netfail", "503"/"unavailable", or "error:<code>"
+//   - an object {mode: "ok"|"error"|"unavailable"|"netfail"|"slow"|"badack"|"unreadable", ms?, code?, id?, body?}
+//
+// "badack" serves a 201 Created whose confirmation body is MALFORMED: by
+// default the required id field is missing; an explicit `body` overrides
+// the malformed payload (e.g. a non-canonical ID or a missing body/origin/
+// created_at field). "unreadable" serves a 201 Created whose body is NOT
+// valid JSON at all (the confirmation cannot be parsed). The browser must
+// treat both honestly — never fabricate a confirmed message, preserve the
+// user's input, and tell the user to check the list before resubmitting.
+func (s *ctlState) applyMsgPost(raw json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var shorthand string
+	if err := json.Unmarshal(raw, &shorthand); err == nil {
+		switch {
+		case shorthand == "ok":
+			s.msgPostMode = "ok"
+		case shorthand == "netfail":
+			s.msgPostMode = "netfail"
+		case shorthand == "503" || shorthand == "unavailable":
+			s.msgPostMode = "unavailable"
+		case strings.HasPrefix(shorthand, "error:"):
+			code, cerr := strconv.Atoi(strings.TrimPrefix(shorthand, "error:"))
+			if cerr != nil {
+				return fmt.Errorf("error shorthand: %w", cerr)
+			}
+			s.msgPostMode, s.msgPostCode = "error", code
+		default:
+			return fmt.Errorf("unknown msgPost value %q", shorthand)
+		}
+		return nil
+	}
+	var obj struct {
+		Mode string          `json:"mode"`
+		MS   int             `json:"ms"`
+		Code int             `json:"code"`
+		ID   string          `json:"id"`
+		Body json.RawMessage `json:"body"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return fmt.Errorf("msgPost object: %w", err)
+	}
+	switch obj.Mode {
+	case "ok", "error", "unavailable", "netfail", "badack", "unreadable":
+		s.msgPostMode = obj.Mode
+		s.msgPostCode = obj.Code
+		s.msgPostBadAck = obj.Body
+	case "slow":
+		s.msgPostMode = "slow"
+		s.msgPostDelay = time.Duration(obj.MS) * time.Millisecond
+	default:
+		return fmt.Errorf("unknown msgPost mode %q", obj.Mode)
+	}
+	if obj.ID != "" {
+		s.msgPostID = obj.ID
+	}
+	return nil
+}
+
+// applyMsgList accepts either:
+//   - a bare message-list fixture object (served verbatim for
+//     GET /api/messages), or
+//   - an object {mode: "json"|"slow"|"error"|"netfail", ms?, code?,
+//     fixture?} — "slow" delays the response (delayed-response
+//     regressions), "error" serves the given status code (optionally
+//     after an `ms` delay, for stale-error-banner regressions),
+//     "netfail" hijack-closes the connection.
+func (s *ctlState) applyMsgList(raw json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var obj struct {
+		Mode    string          `json:"mode"`
+		MS      int             `json:"ms"`
+		Code    int             `json:"code"`
+		Fixture json.RawMessage `json:"fixture"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil && obj.Mode != "" {
+		switch obj.Mode {
+		case "json", "slow":
+			if len(obj.Fixture) == 0 {
+				return fmt.Errorf("messages mode %q requires a fixture", obj.Mode)
+			}
+			s.msgListMode = obj.Mode
+			s.msgListDelay = time.Duration(obj.MS) * time.Millisecond
+			s.msgListFix = obj.Fixture
+		case "error":
+			if obj.Code == 0 {
+				obj.Code = http.StatusInternalServerError
+			}
+			s.msgListMode = "error"
+			s.msgListCode = obj.Code
+			s.msgListDelay = time.Duration(obj.MS) * time.Millisecond
+		case "netfail":
+			s.msgListMode = "netfail"
+		default:
+			return fmt.Errorf("unknown messages mode %q", obj.Mode)
+		}
+		return nil
+	}
+	// Backward-compatible bare list fixture.
+	var bare map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &bare); err != nil {
+		return fmt.Errorf("messages fixture: %w", err)
+	}
+	s.msgListMode = "json"
+	s.msgListDelay = 0
+	s.msgListFix = raw
+	return nil
+}
+
+// applyTel mirrors applyCluster for the telemetry endpoint.
+func (s *ctlState) applyTel(raw json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var shorthand string
+	if err := json.Unmarshal(raw, &shorthand); err == nil {
+		switch {
+		case shorthand == "netfail":
+			s.telMode = "netfail"
+		case strings.HasPrefix(shorthand, "error:"):
+			code, cerr := strconv.Atoi(strings.TrimPrefix(shorthand, "error:"))
+			if cerr != nil {
+				return fmt.Errorf("error shorthand: %w", cerr)
+			}
+			s.telMode, s.telCode = "error", code
+		default:
+			return fmt.Errorf("unknown telemetry value %q", shorthand)
+		}
+		return nil
+	}
+	var obj struct {
+		Mode    string            `json:"mode"`
+		MS      int               `json:"ms"`
+		Fixture json.RawMessage   `json:"fixture"`
+		Views   []json.RawMessage `json:"views"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return fmt.Errorf("telemetry object: %w", err)
+	}
+	if obj.Mode == "" {
+		s.telMode = "json"
+		s.telFixture = raw
+		s.telScript = nil
+		return nil
+	}
+	switch obj.Mode {
+	case "json":
+		s.telMode = "json"
+		s.telFixture = obj.Fixture
+		s.telScript = nil
+	case "slow":
+		s.telMode = "slow"
+		s.telDelay = time.Duration(obj.MS) * time.Millisecond
+		s.telFixture = obj.Fixture
+		s.telScript = nil
+	case "script":
+		// A scripted sequence of telemetry views (one served per request,
+		// the last repeating) exercises the browser's incremental cursor
+		// and bounded-catch-up behavior end-to-end.
+		if len(obj.Views) == 0 {
+			return fmt.Errorf("telemetry script mode requires views")
+		}
+		s.telMode = "script"
+		s.telScript = obj.Views
+		s.telScriptIdx = 0
+		s.telAfterCount = 0
+		s.telLastAfter = ""
+	case "netfail":
+		s.telMode = "netfail"
+		s.telScript = nil
+	default:
+		return fmt.Errorf("unknown telemetry mode %q", obj.Mode)
+	}
+	return nil
+}
+
 // newFrontendStubServer serves the real static assets from the embed FS at
 // the URLs app.js expects, plus stub API endpoints driven by the control
 // endpoint, plus the control endpoint itself.
@@ -262,10 +544,81 @@ func newFrontendStubServer(t *testing.T) (*httptest.Server, *ctlState) {
 			_, _ = w.Write(loginHTML)
 		case "/api/messages":
 			if r.Method == http.MethodPost {
-				writeJSON(w, http.StatusCreated, map[string]any{"id": "m1"})
+				st.msgPosts.Add(1)
+				var dbg struct {
+					Body string `json:"body"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&dbg)
+				mode, delay, code, id, badAck := st.snapshotMsgPost()
+				if mode == "netfail" {
+					// Ambiguous failure: redirect to a closed port so the
+					// client's fetch follows the redirect and rejects with a
+					// network error (connection refused) — the client cannot
+					// know whether the operation completed. A redirect (not an
+					// abrupt hijack-close) matters: Chromium's network stack
+					// resends a POST whose connection dies before any response
+					// arrives, which would pollute the request counter.
+					http.Redirect(w, r, "http://127.0.0.1:1/never-listening", http.StatusFound)
+					return
+				}
+				if mode == "slow" {
+					time.Sleep(delay)
+				}
+				switch mode {
+				case "unavailable":
+					writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "replica is not ready to accept messages"})
+				case "error":
+					writeJSON(w, code, map[string]string{"error": "message body is invalid"})
+				case "badack":
+					// A 201 Created whose confirmation is MALFORMED: by
+					// default the required id field is missing; an
+					// explicit custom body overrides the payload (e.g. a
+					// non-canonical ID or a missing body/origin/created_at
+					// field). The browser must treat it honestly and never
+					// fabricate a confirmed message.
+					w.WriteHeader(http.StatusCreated)
+					if len(badAck) > 0 {
+						_, _ = w.Write(badAck)
+					} else {
+						_, _ = w.Write([]byte(`{"body":"ack without a required id field"}`))
+					}
+				case "unreadable":
+					// A 201 Created whose body is NOT valid JSON: the
+					// confirmation cannot be parsed at all. The browser
+					// must preserve the input, never fabricate a confirmed
+					// message, and tell the user to check the list before
+					// resubmitting.
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.Write([]byte(`{"id":"truncated`))
+				default: // ok (and slow-then-ok)
+					writeJSON(w, http.StatusCreated, map[string]any{
+						"id":         id,
+						"body":       dbg.Body,
+						"origin":     "gossipgrid-0",
+						"created_at": time.Now().UTC().Format(time.RFC3339Nano),
+					})
+				}
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"total": 0, "messages": []any{}})
+			mode, fixture, code, delay := st.snapshotMsgList()
+			switch mode {
+			case "netfail":
+				if hijackClose(w) {
+					return
+				}
+			case "error":
+				if delay > 0 {
+					time.Sleep(delay)
+				}
+				writeJSON(w, code, map[string]string{"error": "simulated failure"})
+			default:
+				if mode == "slow" {
+					time.Sleep(delay)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(fixture)
+			}
 		case "/api/diagnostics":
 			writeJSON(w, http.StatusOK, map[string]any{
 				"node_id": "gossipgrid-0", "version": "v0.1.0-test", "ready": true,
@@ -276,6 +629,33 @@ func newFrontendStubServer(t *testing.T) (*httptest.Server, *ctlState) {
 				"peer_count": 2, "expected_replicas": 3, "discovery_stale": false,
 				"peers": []map[string]string{{"identity": "gossipgrid-1", "state": "found"}, {"identity": "gossipgrid-2", "state": "found"}},
 			})
+		case "/api/telemetry":
+			st.telRequests.Add(1)
+			if afterVals := r.URL.Query()["after"]; len(afterVals) > 0 {
+				st.recordTelAfter(afterVals)
+			}
+			mode, fixture, code, delay := st.snapshotTel()
+			switch mode {
+			case "netfail":
+				if hijackClose(w) {
+					return
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "simulated network failure"})
+			case "error":
+				writeJSON(w, code, map[string]string{"error": "simulated failure"})
+			case "script":
+				if next := st.nextTelScript(); next != nil {
+					fixture = next
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(fixture)
+			default:
+				if mode == "slow" {
+					time.Sleep(delay)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(fixture)
+			}
 		case "/api/clusterview":
 			mode, fixture, code, delay := st.snapshotCV()
 			st.trackCVRequest(delay)
@@ -299,6 +679,9 @@ func newFrontendStubServer(t *testing.T) (*httptest.Server, *ctlState) {
 			var patch struct {
 				Cluster       json.RawMessage `json:"cluster"`
 				Login         string          `json:"login"`
+				MsgPost       json.RawMessage `json:"msgPost"`
+				Messages      json.RawMessage `json:"messages"`
+				Telemetry     json.RawMessage `json:"telemetry"`
 				ResetCounters bool            `json:"resetCounters"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
@@ -317,15 +700,38 @@ func newFrontendStubServer(t *testing.T) (*httptest.Server, *ctlState) {
 					return
 				}
 			}
+			if len(patch.MsgPost) > 0 {
+				if err := st.applyMsgPost(patch.MsgPost); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+			}
+			if len(patch.Messages) > 0 {
+				if err := st.applyMsgList(patch.Messages); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+			}
+			if len(patch.Telemetry) > 0 {
+				if err := st.applyTel(patch.Telemetry); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+			}
 			if patch.ResetCounters {
 				st.resetCounters()
 			}
 			writeJSON(w, http.StatusOK, map[string]string{"ok": "true"})
 		case "/__ctl/counters":
-			writeJSON(w, http.StatusOK, map[string]int64{
+			telAfterCount, telLastAfter := st.telCounters()
+			writeJSON(w, http.StatusOK, map[string]any{
 				"cvRequests":      st.cvRequests.Load(),
 				"cvMaxConcurrent": st.cvMaxConcurrent.Load(),
 				"loginPosts":      st.loginPosts.Load(),
+				"msgPosts":        st.msgPosts.Load(),
+				"telRequests":     st.telRequests.Load(),
+				"telAfterCount":   telAfterCount,
+				"telLastAfter":    telLastAfter,
 			})
 		default:
 			http.NotFound(w, r)

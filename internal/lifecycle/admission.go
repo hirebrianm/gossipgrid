@@ -107,10 +107,20 @@ func (a *Admission) snapshot() AuthorizationSnapshot {
 // matching authoritative observation plus a matching durable database
 // binding, with no recovery lockout and not stopped.
 func (a *Admission) CheckWrite(ctx context.Context) AdmissionDecision {
+	return a.CheckWriteFromSnapshot(a.snapshot())
+}
+
+// CheckWriteFromSnapshot evaluates the public message write admission
+// decision from a GIVEN AuthorizationSnapshot (not a fresh snapshot). The
+// logic is identical to CheckWrite, except the snapshot is supplied rather
+// than read from the controller. It lets a caller derive the admission
+// decision AND the operation's authority context (the snapshot's accepted
+// metadata) from the SAME consistent snapshot, so a separate later metadata
+// read can never be assumed to establish the same decision.
+func (a *Admission) CheckWriteFromSnapshot(snap AuthorizationSnapshot) AdmissionDecision {
 	if !a.enabled {
 		return AdmissionDecision{Allowed: true, Reason: "lifecycle protection disabled"}
 	}
-	snap := a.snapshot()
 	if !snap.authorized() {
 		return AdmissionDecision{
 			Allowed: false,

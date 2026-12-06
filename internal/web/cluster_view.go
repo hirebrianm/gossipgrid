@@ -401,12 +401,14 @@ type ClusterViewAggregator struct {
 	// now returns the current time (nil uses time.Now).
 	now func() time.Time
 
-	// peerSem bounds the TOTAL number of in-flight peer status requests
-	// process-wide (across all concurrent aggregations).
-	peerSem chan struct{}
-
-	// aggSem bounds the number of simultaneous aggregations.
-	aggSem chan struct{}
+	// diag owns the diagnostic budget: the bounded peer-request semaphore and
+	// aggregation-admission semaphore (Milestone 6B Stage 2). By default the
+	// aggregator owns a PRIVATE budget; the composition root may share ONE
+	// DiagnosticResources instance across the cluster-view and telemetry
+	// aggregators so the combined process-wide limits hold across both
+	// endpoints (see DiagnosticResources). It is set once before first use
+	// via SetDiagnosticResources and never mutated afterwards.
+	diag *DiagnosticResources
 
 	// perPeerTimeout bounds a single peer status request; it defaults to
 	// defaultPerPeerTimeout (3s) and is never mutated after construction.
@@ -450,11 +452,24 @@ func NewClusterViewAggregator(
 		identitySuffix:     identitySuffix,
 		remoteObsEnabled:   remoteObsEnabled,
 		now:                now,
-		peerSem:            make(chan struct{}, maxConcurrentPeers),
-		aggSem:             make(chan struct{}, maxConcurrentAggregations),
+		diag:               NewDiagnosticResources(),
 		perPeerTimeout:     defaultPerPeerTimeout,
 		aggregationTimeout: defaultAggregationTimeout,
 		shutdownCh:         make(chan struct{}),
+	}
+}
+
+// SetDiagnosticResources shares a DiagnosticResources budget with this
+// aggregator (Milestone 6B Stage 2). The composition root calls it once —
+// before the aggregator serves any request — to make the cluster-view and
+// telemetry aggregators share a single process-wide budget so the combined
+// concurrency limits (maxConcurrentAggregations aggregations,
+// maxConcurrentPeers peer requests) hold across BOTH endpoints. It must not
+// be called concurrently with aggregation. Passing nil keeps the aggregator's
+// private budget.
+func (a *ClusterViewAggregator) SetDiagnosticResources(res *DiagnosticResources) {
+	if res != nil {
+		a.diag = res
 	}
 }
 
@@ -522,8 +537,8 @@ func (a *ClusterViewAggregator) ClusterView(ctx context.Context) (*ClusterView, 
 	// (2) Bounded admission: reject excess requests promptly instead of
 	// queueing them outside the budget.
 	select {
-	case a.aggSem <- struct{}{}:
-		defer func() { <-a.aggSem }()
+	case a.diag.aggSem <- struct{}{}:
+		defer func() { <-a.diag.aggSem }()
 	default:
 		return nil, errAggregationBusy
 	}
@@ -695,7 +710,17 @@ func (a *ClusterViewAggregator) ClusterView(ctx context.Context) (*ClusterView, 
 // discovery package itself is untouched; only the cluster view's
 // interpretation of its snapshot is corrected.
 func (a *ClusterViewAggregator) buildMembership(local ClusterViewLocal, disc ClusterViewDiscovery) ([]memberEntry, string, bool, int) {
-	suffix := a.identitySuffix
+	return buildClusterMembership(a.identitySuffix, local, disc)
+}
+
+// buildClusterMembership is the shared, bounded membership construction
+// used by the cluster view AND the telemetry aggregator (Milestone 6B
+// Stage 2): the union of the local identity, the discovered peers, and the
+// explicitly established expected identities, deterministically ordered
+// (local first, then by identity) and capped at maxMembershipRows with
+// explicit omission accounting. Extracting it keeps both aggregations on
+// one membership semantic.
+func buildClusterMembership(suffix string, local ClusterViewLocal, disc ClusterViewDiscovery) ([]memberEntry, string, bool, int) {
 	discoveryOff := disc.Mode == discoveryModeOff || disc.Mode == ""
 
 	// Canonical local identity: prefer the identity discovery established
@@ -874,7 +899,7 @@ func (a *ClusterViewAggregator) observeRemote(ctx context.Context, remoteEntries
 					// leaves the row at its explicit not-attempted
 					// outcome, never silently dropped.
 					select {
-					case a.peerSem <- struct{}{}:
+					case a.diag.peerSem <- struct{}{}:
 					case <-ctx.Done():
 						return
 					}
@@ -883,7 +908,7 @@ func (a *ClusterViewAggregator) observeRemote(ctx context.Context, remoteEntries
 					peerCtx, peerCancel := context.WithTimeout(ctx, a.perPeerTimeout)
 					info, err := a.queryPeerStatus(peerCtx, job.dialAddr, job.expectedIdentity)
 					peerCancel()
-					<-a.peerSem
+					<-a.diag.peerSem
 					// The owning worker is the only writer of this row,
 					// so applying the result here needs no cross-goroutine
 					// aggregation and no late-result bookkeeping.

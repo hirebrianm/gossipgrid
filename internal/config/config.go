@@ -155,6 +155,18 @@ const (
 	// a single scheduled retention sweep's delete phase may take (0/unset =
 	// default 10s; the backlog resumes on the next sweep).
 	EnvMessageRetentionMaxSweepDuration = "GOSSIPGRID_MESSAGE_RETENTION_MAX_SWEEP_DURATION"
+
+	// Native event telemetry (Milestone 6B Stage 2). TelemetryEnabled is
+	// opt-in (default false, consistent with every other GossipGrid
+	// subsystem): when false, the in-process telemetry recorder is disabled
+	// and collection is an explicit, honest no-op. TelemetryCapacity and
+	// TelemetryRetention bound the per-replica rolling event buffer
+	// (validated against the telemetry package's bounds when enabled).
+	// Telemetry never affects replication, lifecycle, storage, or
+	// authorization behavior in either mode.
+	EnvTelemetryEnabled   = "GOSSIPGRID_TELEMETRY_ENABLED"
+	EnvTelemetryCapacity  = "GOSSIPGRID_TELEMETRY_CAPACITY"
+	EnvTelemetryRetention = "GOSSIPGRID_TELEMETRY_RETENTION"
 )
 
 // Config holds the validated, runtime configuration for a GossipGrid node.
@@ -293,6 +305,16 @@ type Config struct {
 	MessageRetentionInterval         time.Duration
 	MessageRetentionMaxSweepRows     int64
 	MessageRetentionMaxSweepDuration time.Duration
+
+	// Native event telemetry (Milestone 6B Stage 2). TelemetryCapacity is
+	// the fixed ring-buffer size in events (1..8192; 0 = the telemetry
+	// package default). TelemetryRetention is the maximum age of a retained
+	// event (1m..24h; 0 = the telemetry package default). Both are only
+	// meaningful when TelemetryEnabled is true (they are still validated
+	// when telemetry is on). Telemetry is strictly observational.
+	TelemetryEnabled   bool
+	TelemetryCapacity  int
+	TelemetryRetention time.Duration
 }
 
 // envFunc is the lookup used to read environment values. It is a function field
@@ -625,7 +647,51 @@ func load(lookup envFunc) (*Config, error) {
 		}
 	}
 
+	// Native event telemetry (Milestone 6B Stage 2). Disabled by default
+	// (opt-in, consistent with gossip, anti-entropy, and peer message
+	// exchange): when unset, collection is an explicit no-op and the
+	// existing behavior is preserved exactly. An unrecognised boolean is an
+	// error (a typo must not silently change behavior).
+	if v, ok := lookup(EnvTelemetryEnabled); ok {
+		b, perr := parseBoolEnv(v, EnvTelemetryEnabled)
+		if perr != nil {
+			errs = append(errs, perr)
+		}
+		cfg.TelemetryEnabled = b
+	}
+	if cfg.TelemetryEnabled {
+		capacity, cerr := parseInt64Env(lookup, EnvTelemetryCapacity, 0)
+		if cerr != nil {
+			errs = append(errs, cerr)
+		}
+		cfg.TelemetryCapacity = int(capacity)
+		retention, rerr := parseDurationEnv(lookup, EnvTelemetryRetention, 0)
+		if rerr != nil {
+			errs = append(errs, rerr)
+		}
+		cfg.TelemetryRetention = retention
+		if err := validateTelemetryConfig(cfg); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	return cfg, errors.Join(errs...)
+}
+
+// validateTelemetryConfig validates the telemetry buffer bounds (Milestone
+// 6B Stage 2). The bounds mirror the telemetry package's own validation so
+// a misconfiguration fails fast at startup with a descriptive error naming
+// the offending variable.
+func validateTelemetryConfig(cfg *Config) error {
+	if cfg.TelemetryCapacity != 0 &&
+		(cfg.TelemetryCapacity < 1 || cfg.TelemetryCapacity > 8192) {
+		return fmt.Errorf("%s: telemetry capacity must be between 1 and 8192 (got %d); 0 or unset selects the default", EnvTelemetryCapacity, cfg.TelemetryCapacity)
+	}
+	if cfg.TelemetryRetention != 0 &&
+		(cfg.TelemetryRetention < time.Minute || cfg.TelemetryRetention > 24*time.Hour) {
+		return fmt.Errorf("%s: telemetry retention must be between 1m and 24h (got %v); 0 or unset selects the default", EnvTelemetryRetention, cfg.TelemetryRetention)
+	}
+	return nil
 }
 
 func getEnv(lookup envFunc, key, fallback string) string {

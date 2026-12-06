@@ -293,6 +293,32 @@ messageRetention:
   # sweep.
   maxSweepDuration: ""
 
+# -- Native event telemetry (Milestone 6B Stage 2; opt-in, disabled by default).
+#
+# When enabled, the application records bounded native event telemetry
+# (message creation, outbound gossip delivery, inbound gossip, anti-entropy,
+# bootstrap, lifecycle transitions, initial-sync completion) into a
+# per-replica rolling in-process ring buffer and exposes
+# it through the authenticated /api/telemetry diagnostic endpoint. Telemetry
+# is strictly observational: it never affects replication, lifecycle,
+# storage, or authorization, and a disabled recorder is an explicit no-op.
+#
+# Telemetry is OPT-IN and must stay disabled unless explicitly enabled:
+# when disabled, no telemetry env vars are rendered and the application
+# sees them as unset (the disabled default).
+telemetry:
+  # Master switch. Keep false (disabled) unless explicitly enabled.
+  enabled: false
+  # Ring-buffer capacity per replica: the maximum number of retained
+  # events (integer 1..8192 per application validation). 0/unset = the
+  # application default (1024 events). Only meaningful when enabled is
+  # true; a non-zero value is validated by the application at startup.
+  capacity: 0
+  # Maximum age of a retained event (Go duration string, e.g. "1h";
+  # 1m..24h per application validation). 0/unset = the application
+  # default (1h). Only meaningful when enabled is true.
+  retention: ""
+
 # -- Lifecycle (Milestone 5A).
 #
 # Milestone 7A runs with lifecycle enforcement DISABLED (the default) because

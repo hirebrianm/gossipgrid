@@ -631,6 +631,91 @@ replication, no Redis, no central session database, and no sticky sessions.
   unavailable" (503) by response code only, and never log the underlying cause in a way that reveals
   which credential state produced it.
 
+## Native event telemetry (Milestone 6B Stage 2 — implemented 2026-12-05)
+
+Telemetry adds two read paths and one collection path; none of them introduces a new trust
+domain or privilege:
+
+- **Collection is strictly observational and opt-in.** `GOSSIPGRID_TELEMETRY_ENABLED` defaults
+  to false; when disabled, recording is an explicit no-op and every read reports the honest
+  disabled state. Telemetry never affects replication correctness, lifecycle admission, or
+  storage: producers acquire the recorder lock non-blockingly, so a momentarily busy recorder
+  drops and counts the event (`dropped_contention`) — there is no back-pressure and no blocking
+  on the replication path. A full ring is a rolling buffer (the oldest retained event is
+  overwritten and counted as `evicted_capacity`); either way the loss is accounted, never
+  silent.
+- **No sensitive material in events.** Message bodies are never recorded (events carry message
+  IDs only); credentials, private keys, certificate material, and session tokens are never
+  recorded. Diagnostic reasons are bounded, sanitized strings, and the aggregator never
+  includes raw remote response bodies in a reason (a dedicated regression test asserts a
+  peer-status error body cannot leak through the telemetry page).
+- **Peer read path (`GET /internal/telemetry`) is mTLS-only.** The endpoint lives on the
+  private peer listener behind the existing handshake: an anonymous client, a client signed by
+  an untrusted CA, and a client whose certificate identity is outside the authorized set all
+  fail at the handshake — there is no anonymous telemetry read. Like `GET /internal/status`,
+  it is diagnostic: it is not fenced on lifecycle readiness (an unready replica must remain
+  diagnosable), and it is not reachable on the public web router. Response pages never contain
+  credential material (asserted in tests). Consuming replicas validate remote pages
+  defensively before use — page node identity must equal the authenticated peer identity,
+  canonical 32-hex stream identity, stream/node consistency (restarted streams carry no
+  events; every event belongs to the page's node and stream), requested-count and
+  documented-bound limits, configured-capacity bounds, nonnegative retained counts never
+  exceeding capacity, per-event field validation (canonical message identifiers, legal
+  kind/outcome combinations, bounded aggregate counts, non-zero timestamps), contiguous
+  ascending sequence ordering with cursor-boundary enforcement, retained-range consistency,
+  and the full paging contract (expected returned sequence range, event count, continuation
+  state, and gap reporting validated against the requested cursor and the advertised retained
+  range — silently skipped retained events, unexplained empty pages, wrong continuation flags,
+  and incompatible restart responses are rejected), and bounded response size
+  (transport-enforced) —
+  and reject incompatible observations with the existing typed error classifications; raw peer
+  response bodies are never exposed or stored in diagnostics.
+- **Web read path (`GET /api/telemetry`) uses the existing M6 authentication** (session cookie
+  and the same handler registration as the rest of the UI). The aggregation is bounded exactly
+  like the cluster view: prompt 503 busy-rejection under concurrency, bounded per-peer query
+  budget, membership capped with explicit `omitted_member_count` accounting (never silent
+  truncation), and deterministic replica ordering. The two diagnostic aggregators share ONE
+  resource budget, so the process-wide limits hold across both endpoints together: at most 2
+  simultaneous aggregations, at most 5 in-flight diagnostic peer requests, a 3s per-peer
+  timeout, a 9s aggregation budget below the 10s WriteTimeout, and no waiting queue. Incremental
+  cursor input is bounded at the HTTP boundary (count, identity length, stream-id length,
+  uint64 sequence) and never influences destination resolution — destinations come exclusively
+  from the authorized discovery snapshot, so a cursor can never become a network destination.
+- **Bounded reads and bounded browser state.** Both endpoints clamp their event limits
+  server-side (peer endpoint: default 50, max 200; web aggregator: default 20, max 100 per
+  peer), and the recorder bounds reads independently of the query (its own max read limit and
+  ring capacity). Every piece of browser-side state is bounded: at most 200 retained events, at
+  most 64 per-identity cursors/bookkeeping entries with eviction watermarks, at most 2
+  catch-up rounds per poll, and confirmed-message display retention bounded by both count (10)
+  and lifetime (5 minutes) — a long-lived page cannot grow without limit.
+- **Authority context is operation-specific, bounded, and one-directional.** Events carry the
+  cluster/epoch authority context associated with the operating boundary that recorded them —
+  recorded ONLY when the operation has a real established context (the peer server passes the
+  request's validated authorization context to the inner handler; the message server captures
+  its coherent authorization snapshot at admission; the bootstrap sweep stamps its pinned
+  target cluster/epoch) — not a mutable global that later operations overwrite. Ordinary
+  gossip delivery and anti-entropy establish no operation context of their own and record
+  UNKNOWN, never claiming an epoch from unrelated cached published metadata. Unknown
+  authority stays unknown and a later authority publication never retroactively
+  relabels previously retained events. The web aggregation reports an explicit authority
+  classification context derived from the lifecycle controller's coherent authorization
+  snapshot (metadata freshness and authority validity included — never the potentially stale
+  cached published context; incomplete identities are blanked to unknown), and the browser
+  classifies every event as current-authority,
+  historical-authority, unknown, or lifecycle-disabled — historical events are inspectable
+  but can never be presented as current-epoch activity (the read-time envelope is diagnostic
+  metadata only). Lifecycle telemetry reasons come from a bounded, deliberately selected
+  reason-code vocabulary — the raw internal reason string is never passed through.
+- **Honesty over completeness.** Gaps (evicted history before a cursor) and stream restarts
+  (a changed stream identity) are reported explicitly on the wire and in the UI, and the
+  browser retains them as persistent per-identity evidence across polls — never transient
+  hints that disappear; omitted older retained snapshots and collection-state entries
+  forgotten under identity churn are likewise counted and surfaced. `partial_aggregation` is
+  true whenever any member row was omitted, unavailable, or missing from discovery, so an
+  incomplete membership observation is never presented as complete. Unavailable or disabled
+  telemetry renders as "unavailable"/"disabled", never as fabricated zeros; and a snapshot
+  never implies complete history (continuation state and retained ranges are explicit).
+
 ## Go TLS handling (target design for the remainder)
 
 - Peer client: verify server name, chain, approved identity; bound timeouts and connections (implemented; see above).

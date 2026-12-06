@@ -59,9 +59,11 @@ are implemented, committed, CI-validated, and **cluster-verified via Stage 3E** 
 Stages 3C.3 (initial catch-up) and 3D (synchronization-completion
 `READY` promotion) are implemented, committed, CI-validated, and **cluster-verified via Stage 3E**;
 Stage 3E (end-to-end Kubernetes reconstruction verification) is **complete** (2026-12-03; see
-[execution results](stage-3e-results.md)). Milestones 5C, 6B, 7B,
-and 9 are **designed but not implemented**. Milestone 8 is **partially implemented**: immutable image
-publishing and Argo CD digest-pinned reconciliation work, but automated delivery and promotion are not complete.
+[execution results](stage-3e-results.md)). Milestones 5C, 7B,
+and 9 are **designed but not implemented**. Milestone 6B is **partially implemented** (Stage 1
+cluster view and Stage 2 native telemetry foundation, locally tested). Milestone 8 is **partially
+implemented**: immutable image publishing and Argo CD digest-pinned reconciliation work, but
+automated delivery and promotion are not complete.
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
@@ -69,7 +71,7 @@ publishing and Argo CD digest-pinned reconciliation work, but automated delivery
 | 5B | Kubernetes metadata authority, bootstrap replication admission (Stage 2), authorized joining (Stage 3A), deterministic source selection (Stage 3B), bounded sweep (Stage 3C.1), retry coordination and source failover (Stage 3C.2), catch-up (Stage 3C.3), `READY` promotion (Stage 3D), end-to-end Kubernetes verification (Stage 3E), operator-controlled one-time genesis | ✅ Implemented and CI-validated; exercised workflow cluster-verified via Stage 3E (2026-12-03; see [execution results](stage-3e-results.md)). Individual retry/failover/failure branches remain unverified in Kubernetes. M5C and full M7B acceptance are separate subsequent milestones. |
 | 5C | Operator recovery/reset authorization, catastrophic data-loss handling, epoch transitions, incident audit | 🔜 Designed but not implemented |
 | 6 | Web UI, single-administrator password authentication, credential reload (local; in-cluster Vault → VSO → mounted Secret is M7A) | ✅ Implemented and locally tested; in-cluster delivery deployed and verified in M7A |
-| 6B | Cluster visualization: authenticated diagnostics, interactive SVG topology, native telemetry, replication/lifecycle visualization (4 feature stages) | 🔜 Designed; no implementation started. See [cluster-visualization.md](cluster-visualization.md) |
+| 6B | Cluster visualization: authenticated diagnostics, interactive SVG topology, native telemetry, replication/lifecycle visualization (4 feature stages) | 🔜 Partial: Stage 1 (cluster view + interactive SVG topology) and Stage 2 (native telemetry foundation) implemented and locally tested; Stages 3–4 designed but not implemented. See [cluster-visualization.md](cluster-visualization.md) |
 | 7A | Kubernetes staging: StatefulSet, `emptyDir` SQLite, peer + web Services, shared Cilium Gateway, cert-manager, VSO, Helm, Argo CD | ✅ Deployed and smoke-tested; full acceptance tests pending |
 | 7B | Lifecycle-aware staging: enable lifecycle enforcement, in-cluster recovery and partition tests | 🔜 Designed but not implemented |
 | 8 | GitOps delivery automation: immutable images, digest-based Argo CD reconciliation, automated promotion | 🔜 Partial: immutable image + Argo CD work; automation incomplete |
@@ -242,6 +244,67 @@ by the `gossipgrid credential` CLI.
 - **Logging and secret handling.** Passwords, credential file contents, and session tokens are never logged.
   Diagnostics report credential state (loaded, reload count, last reload time) without disclosing the credential
   material.
+
+### Milestone 6B — Cluster visualization and native telemetry (Stages 1–2 implemented locally)
+
+Stage 1 (2026-12-04) adds the authenticated cluster view (`GET /api/clusterview`) and the
+interactive native SVG topology. Stage 2 (2026-12-05) adds the **native event telemetry
+foundation**:
+
+- **`internal/telemetry`** — a bounded, concurrency-safe, opt-in (`GOSSIPGRID_TELEMETRY_ENABLED`,
+  default off) in-process recorder: fixed-length ring storage (capacity 1..8192) with age-based
+  retention (1m..24h), atomic stream identity and 1-based sequencing, per-kind counters, and
+  cumulative loss accounting across four distinct channels (evicted by capacity — the ring is a
+  rolling buffer whose full ring overwrites the oldest retained event; evicted by age; dropped
+  by contention; dropped as invalid). Recording never blocks a caller and never applies
+  back-pressure to replication, lifecycle, or storage paths: producers acquire the buffer lock
+  non-blockingly. The record path is allocation-free (measured ~583–683 ns/op enabled; ~9–10 ns
+  when disabled or nil). On the outbound replication path, telemetry contributes a measured
+  ~1.4–1.5 µs per delivery operation with zero additional allocations; production p99 evidence
+  remains unverified (see [cluster-visualization.md](cluster-visualization.md)). When collection
+  is disabled, reads report the honest disabled state — never fabricated data.
+- **Events** carry a bounded `Kind`/`Outcome` pair serialized as readable wire strings
+  (`message_local`, `gossip_delivery`, `gossip_inbound`, `antientropy`, `bootstrap`,
+  `lifecycle`, `initial_sync`), a timestamp, an optional message ID, peer/attempt/reason/state
+  and bounded aggregate-count fields, plus the authority context (cluster/epoch) associated
+  with the OPERATING boundary that recorded it — recorded only when the operation has a real
+  established context (the peer server the request's validated authorization context, the
+  message server its coherent admission-boundary snapshot, the bootstrap sweep its pinned
+  target); ordinary gossip delivery and anti-entropy establish no operation context of their
+  own and record UNKNOWN, never claiming an epoch from cached published metadata — unknown
+  authority stays unknown and is never retroactively
+  relabeled; the UI classifies every event against the established context as current,
+  historical, unknown, or lifecycle-disabled. Message **bodies and credentials are never
+  recorded**; diagnostics reasons are bounded and sanitized and never include raw remote
+  response bodies. Instrumentation sits exactly where an outcome is established: local message
+  acceptance (201 only); outbound gossip delivery per attempt (attempted before send,
+  acknowledged on a validated response, failed with a bounded typed classification); inbound
+  gossip boundaries (inserted / duplicate / conflict / expired — with the authenticated mTLS
+  sender identity); anti-entropy reconciliation including partial-commit counts;
+  bootstrap/reconstruction committed progress; committed lifecycle transitions (post-commit
+  hook with a bounded reason-code vocabulary; rejected transitions never fire it); and the
+  initial-sync barrier completion (one-shot). Requests rejected before a boundary record
+  nothing.
+- **Read paths.** Peers read `GET /internal/telemetry` over the existing peer mTLS listener
+  (reachable only after the handshake and identity authorization), with optional incremental
+  cursors (`after_seq`, `stream_id`) and explicit gap/restart/continuation reporting; the
+  browser reads the session-authenticated `GET /api/telemetry`, which aggregates the local page
+  plus every membership row's page under the same bounded admission/budget/membership-cap
+  contracts as the cluster view — and now shares ONE diagnostic resource budget with it (at
+  most 2 aggregations and 5 peer requests process-wide across both endpoints, no waiting
+  queue). Per-source browser cursors make collection incremental and stateless on the server,
+  so Kubernetes load balancing never invalidates a cursor.
+- **UI.** The cluster view page renders a telemetry panel (summary, warnings, bounded event
+  table with message-ID filter). Every piece of browser-side state is bounded: at most 200
+  retained events, at most 64 per-identity cursors/bookkeeping entries with eviction
+  watermarks, at most 2 catch-up rounds per poll, and confirmed-message display retention
+  bounded by both count (10) and lifetime (5 minutes). Polling respects document visibility and
+  refreshes by piggybacking on each successful cluster-view load — no second polling timer.
+  Helm configures collection via `telemetry.enabled` / `telemetry.capacity` /
+  `telemetry.retention` (disabled by default).
+
+Stages 3–4 (replication and lifecycle visualization) remain designed but not implemented.
+See [cluster-visualization.md](cluster-visualization.md) for the full per-stage roadmap.
 
 ### Milestone 7A — Initial Kubernetes staging (deployed and smoke-tested; full acceptance tests pending)
 

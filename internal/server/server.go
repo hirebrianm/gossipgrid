@@ -18,6 +18,7 @@ import (
 	"gossipgrid/internal/lifecycle"
 	"gossipgrid/internal/readiness"
 	"gossipgrid/internal/store"
+	"gossipgrid/internal/telemetry"
 )
 
 // Node identifies the serving replica to the browser.
@@ -57,7 +58,7 @@ func NewWithStoreAndCallback(node Node, s *store.Store, onMessage MessageCallbac
 // existing Milestone 4 behavior is preserved: /readyz always returns 200
 // and POST /api/messages is always accepted.
 func NewWithStoreAndCallbackAndLifecycle(node Node, s *store.Store, onMessage MessageCallback, ctrl *lifecycle.Controller) http.Handler {
-	return newMux(node, s, onMessage, ctrl, 0, nil, time.Now)
+	return newMux(node, s, onMessage, ctrl, 0, nil, time.Now, nil)
 }
 
 // NewWithStoreAndCallbackAndRetention is like NewWithStoreAndCallbackAnd
@@ -83,14 +84,43 @@ func NewWithStoreAndCallbackAndRetention(node Node, s *store.Store, onMessage Me
 // The readiness handler reads only concurrency-safe in-memory state from the
 // tracker; it performs no network requests or SQLite inventory scans.
 // /healthz semantics are preserved unchanged (always 200).
-func NewWithStoreAndCallbackAndRetentionAndInitialSync(node Node, s *store.Store, onMessage MessageCallback, ctrl *lifecycle.Controller, ttl time.Duration, tracker readiness.TrackerProvider) http.Handler {
-	return newMux(node, s, onMessage, ctrl, ttl, tracker, time.Now)
+//
+// Optional MuxOption values (Milestone 6B Stage 2) configure additional
+// observational dependencies, e.g. WithTelemetry for the bounded native
+// event recorder. Telemetry is strictly observational: it never changes
+// admission, storage, or response behavior.
+func NewWithStoreAndCallbackAndRetentionAndInitialSync(node Node, s *store.Store, onMessage MessageCallback, ctrl *lifecycle.Controller, ttl time.Duration, tracker readiness.TrackerProvider, opts ...MuxOption) http.Handler {
+	var mc muxConfig
+	for _, opt := range opts {
+		opt(&mc)
+	}
+	return newMux(node, s, onMessage, ctrl, ttl, tracker, time.Now, &mc)
+}
+
+// MuxOption configures optional observational dependencies of the public
+// message-API mux (Milestone 6B Stage 2). Options are additive and never
+// change the message API's validation, admission, or response semantics.
+type MuxOption func(*muxConfig)
+
+// muxConfig collects the optional dependencies applied by MuxOption values.
+type muxConfig struct {
+	// telemetry is the bounded native event recorder (nil = disabled;
+	// recording successful local message creation is then a no-op).
+	telemetry *telemetry.Recorder
+}
+
+// WithTelemetry returns a MuxOption that records a message_local event
+// after each successful local message creation (POST /api/messages). The
+// recorder may be nil (collection disabled — the explicit, supported
+// telemetry-disabled mode).
+func WithTelemetry(r *telemetry.Recorder) MuxOption {
+	return func(mc *muxConfig) { mc.telemetry = r }
 }
 
 // newMux builds the public message-API mux with an optional lifecycle
-// controller, an optional message retention TTL, and an optional initial-sync
-// barrier tracker.
-func newMux(node Node, s *store.Store, onMessage MessageCallback, ctrl *lifecycle.Controller, ttl time.Duration, tracker readiness.TrackerProvider, now func() time.Time) http.Handler {
+// controller, an optional message retention TTL, an optional initial-sync
+// barrier tracker, and optional observational dependencies.
+func newMux(node Node, s *store.Store, onMessage MessageCallback, ctrl *lifecycle.Controller, ttl time.Duration, tracker readiness.TrackerProvider, now func() time.Time, mc *muxConfig) http.Handler {
 	mux := http.NewServeMux()
 	// "GET /{$}" matches the root path exactly ({$} = end-of-path), so
 	// unrecognized paths fall through to 404 rather than serving the root page.
@@ -120,6 +150,9 @@ func newMux(node Node, s *store.Store, onMessage MessageCallback, ctrl *lifecycl
 		}
 		mh.retentionTTL = ttl
 		mh.now = now
+		if mc != nil {
+			mh.telemetry = mc.telemetry
+		}
 		mux.HandleFunc("POST /api/messages", mh.postMessages)
 		mux.HandleFunc("GET /api/messages", mh.getMessages)
 		mux.HandleFunc("GET /api/messages/{id}", mh.getMessage)

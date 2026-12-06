@@ -103,13 +103,14 @@ func TestClusterView_BusyHTTP503(t *testing.T) {
 	)
 	agg := newTestAggregator(querier, disc, false, true)
 
-	// Occupy both aggregation slots directly (same package).
+	// Occupy both aggregation slots directly (same package; the shared
+	// diagnostic budget lives on the aggregator's diag resources).
 	for i := 0; i < maxConcurrentAggregations; i++ {
-		agg.aggSem <- struct{}{}
+		agg.diag.aggSem <- struct{}{}
 	}
 	defer func() {
 		for i := 0; i < maxConcurrentAggregations; i++ {
-			<-agg.aggSem
+			<-agg.diag.aggSem
 		}
 	}()
 

@@ -98,6 +98,15 @@ type Controller struct {
 	accepted   *ClusterMetadata // accepted authoritative metadata (nil if none)
 	bindingVal *DatabaseBinding // current local database binding
 
+	// authorityObserver is an optional observational callback (Milestone 6B
+	// Stage 2) invoked with the accepted cluster/epoch identities each time
+	// authoritative metadata is successfully accepted. It lets the
+	// composition root publish the established authority context to an
+	// observer (the telemetry recorder) so events can be stamped with the
+	// authority in effect at record time. It is guarded by c.mu and is nil
+	// by default (no observer). See SetAuthorityObserver.
+	authorityObserver func(clusterID, epochID string)
+
 	// Freshness tracking.
 	freshAt time.Time // when the last successful read was
 
@@ -269,7 +278,22 @@ func (c *Controller) evaluateMetadata(ctx context.Context) {
 	// authorization cannot mistakenly resume the invalidated session even
 	// if the original authority returns before its next iteration.
 	c.invalidateSessionOnTargetChangeLocked(&meta)
+	observer := c.authorityObserver
 	c.mu.Unlock()
+
+	// Milestone 6B Stage 2: publish the freshly established authority
+	// context to the optional observer (the telemetry recorder's
+	// SetAuthority) OUTSIDE the controller lock and BEFORE the state
+	// re-evaluation, so a transition fired by the re-evaluation — and the
+	// machine's transition hook — observes the authority context in effect
+	// at record time. The observer is nonblocking by contract (an atomic
+	// pointer store); metadata acceptance never depends on it. A transient
+	// metadata error does NOT retract the established context: the last
+	// accepted authority remains established until a new acceptance
+	// supersedes it.
+	if observer != nil {
+		observer(meta.ClusterID, meta.EpochID)
+	}
 
 	// Re-evaluate the lifecycle state based on the new metadata. The c.mu
 	// lock is released before reevaluateState (the re-evaluation performs a
@@ -2267,6 +2291,26 @@ func (c *Controller) LocalBinding() *DatabaseBinding {
 // binding.
 func (c *Controller) Authorization() AuthorizationSnapshot {
 	return c.authorization()
+}
+
+// SetAuthorityObserver installs an optional observational callback invoked
+// with the accepted cluster/epoch identities each time authoritative
+// metadata is successfully accepted (Milestone 6B Stage 2). It lets the
+// composition root publish the established authority context to an observer
+// — the telemetry recorder's SetAuthority — so recorded events can be
+// stamped with the authority in effect at record time.
+//
+// The observer must be nonblocking and must never panic or call back into
+// the controller (the recorder's SetAuthority is an atomic pointer store and
+// satisfies this). It is invoked OUTSIDE the controller lock on the metadata
+// evaluation path, before the state re-evaluation. Passing nil removes the
+// observer. Installing or removing it never changes authorization,
+// admission, or transition behavior. Only one observer is supported; a
+// second call replaces the first.
+func (c *Controller) SetAuthorityObserver(fn func(clusterID, epochID string)) {
+	c.mu.Lock()
+	c.authorityObserver = fn
+	c.mu.Unlock()
 }
 
 // Authorized reports whether the replica is currently authorized to serve

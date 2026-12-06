@@ -35,6 +35,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -42,6 +43,7 @@ import (
 	"github.com/google/uuid"
 
 	"gossipgrid/internal/lifecycle"
+	"gossipgrid/internal/telemetry"
 )
 
 // maxResponseBodyBytes bounds the response body read from a peer (for
@@ -56,6 +58,14 @@ const maxResponseBodyBytes = 8192
 // body for a 4096-byte stored body, plus the origin/ID/timestamp overhead),
 // i.e. ~256 KiB; see the fetch-batch bounds.
 const maxSyncResponseBodyBytes = 256 * 1024
+
+// maxTelemetryResponseBodyBytes bounds the response body for a telemetry
+// page request (Milestone 6B Stage 2). The page is bounded twice: the
+// endpoint clamps the event count (maxTelemetryEventLimit) and every event
+// field is bounded by the recorder's validation, so the worst case is
+// ~200 bounded events plus counters. 256 KiB provides generous headroom
+// while remaining finite.
+const maxTelemetryResponseBodyBytes = 256 * 1024
 
 // maxMessageOriginBytes bounds the origin field of a message in a sync
 // response. It mirrors the store's origin bound (store.maxMessageOriginBytes,
@@ -1087,6 +1097,405 @@ func (c *Client) GetStatus(ctx context.Context, dialAddr, expectedIdentity strin
 		info.BootstrapKnown = true
 	}
 	return info, nil
+}
+
+// GetTelemetry retrieves a peer's bounded native telemetry page over
+// authenticated mTLS (Milestone 6B Stage 2). It is the read-side companion
+// of the peer listener's GET /internal/telemetry endpoint and follows the
+// same diagnostic semantics as GetStatus:
+//
+//   - the response is validated with the diagnostic envelope contract (an
+//     unready peer with no accepted metadata may not report a full epoch
+//     envelope);
+//   - a malformed or incompatible page is a typed PeerAckError (a protocol
+//     incompatibility, NOT proof the peer is offline);
+//   - transport failures are classified by the shared failure classifier
+//     (PeerTransportError vs. local block vs. invalid response).
+//
+// The limit is clamped to the endpoint's documented bounds ([1,
+// maxTelemetryEventLimit]); an out-of-range value never fails the call.
+// The returned page honestly reports the peer's enabled state, stream
+// identity, retained range, and loss accounting — an unset or disabled
+// recorder on the peer yields the disabled page, never fabricated data.
+//
+// Incremental collection (Milestone 6B Stage 2): afterSeq is the cursor —
+// retained events with Seq strictly greater than the cursor are returned,
+// oldest-first, with explicit continuation state (HasMore/NextSeq), gap
+// reporting (GapBeforeCursor), and stream-restart detection. streamID is
+// the expected stream identity from the previous observation: a NON-EMPTY
+// streamID establishes the stream, so afterSeq == 0 is a valid zero cursor
+// meaning "from the beginning of this stream" (how a previously observed
+// EMPTY stream is completed and how a burst larger than one page is
+// drained via continuation). Only a request with NO expected stream AND a
+// zero cursor selects fresh-snapshot mode (the newest events). A streamID
+// mismatch reports StreamRestarted and never continues a previous stream. Both
+// cursor representations are bounded before the request is sent: the
+// sequence is a uint64 and the expected stream identity is clamped to
+// maxTelemetryStreamIDBytes (the peer endpoint's own bound), keeping the
+// request size deterministic. An over-length expected identity is a caller
+// programming error, reported as a local error — never as a remote
+// condition to classify.
+func (c *Client) GetTelemetry(ctx context.Context, dialAddr, expectedIdentity string, limit int, afterSeq uint64, streamID string) (*telemetry.Page, error) {
+	if limit < 1 {
+		limit = defaultTelemetryEventLimit
+	}
+	if limit > maxTelemetryEventLimit {
+		limit = maxTelemetryEventLimit
+	}
+	if len(streamID) > maxTelemetryStreamIDBytes {
+		return nil, fmt.Errorf("telemetry expected stream identity exceeds %d bytes", maxTelemetryStreamIDBytes)
+	}
+	query := url.Values{}
+	query.Set("limit", strconv.Itoa(limit))
+	if afterSeq > 0 {
+		query.Set("after_seq", strconv.FormatUint(afterSeq, 10))
+	}
+	if streamID != "" {
+		query.Set("stream_id", streamID)
+	}
+
+	respBody, status, respHeaders, reqCtx, err := c.doRequest(ctx, http.MethodGet, "/internal/telemetry?"+query.Encode(), dialAddr, expectedIdentity, nil, maxTelemetryResponseBodyBytes, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, &PeerHTTPStatusError{identity: expectedIdentity, status: status, body: string(respBody)}
+	}
+	var page telemetry.Page
+	if err := json.Unmarshal(respBody, &page); err != nil {
+		// A malformed telemetry page is a protocol-level incompatibility,
+		// not proof that the remote node is offline (same classification
+		// as a malformed status response).
+		return nil, &PeerAckError{identity: expectedIdentity, reason: fmt.Sprintf("decoding peer telemetry: %v", err)}
+	}
+	// Diagnostic envelope validation: identical contract to GetStatus (the
+	// telemetry endpoint is a diagnostic endpoint on the same listener).
+	if err := validateDiagnosticEnvelope(respHeaders, expectedIdentity, c.getProvider(), reqCtx); err != nil {
+		return nil, &PeerAckError{identity: expectedIdentity, reason: err.Error()}
+	}
+	// Defensive page validation (section 5): the page is an observation
+	// from a remote process and is never trusted merely because it decoded
+	// and passed the envelope check. Every documented page invariant is
+	// re-verified here (requested count, canonical stream identity, node
+	// identity agreement with the authenticated peer, per-event field /
+	// enum / kind-outcome-combination validation, contiguous sequence
+	// ordering, retained-range consistency, the paging contract — the
+	// expected window, continuation, and gap state determined by the
+	// requested cursor and the advertised retained range — restart
+	// semantics, fixed-cardinality counter keys). An incompatible page is
+	// rejected with the existing typed classification (PeerAckError); the
+	// raw peer response body is never embedded in the error.
+	//
+	// The page's logical node identity is compared against the AUTHENTICATED
+	// peer identity using the established full-DNS-to-logical-identity
+	// convention (the pod short name before the configured identity
+	// suffix) — an authenticated transport is never confused with
+	// trustworthy application payload semantics.
+	logicalNode := podFromSAN(expectedIdentity, c.mgr.cfg.IdentitySuffix)
+	if err := validateTelemetryPage(&page, limit, afterSeq, streamID, logicalNode); err != nil {
+		return nil, &PeerAckError{identity: expectedIdentity, reason: err.Error()}
+	}
+	return &page, nil
+}
+
+// validateTelemetryPage enforces the documented telemetry.Page contract on a
+// page received from a remote peer (section 5: defensive remote page
+// validation). Every check is an invariant the serving endpoint guarantees
+// by construction (internal/telemetry.Recorder.EventsAfter); a page that
+// violates any of them is an incompatible observation, not data to be
+// trusted. An authenticated transport is never confused with trustworthy
+// application payload semantics: the mTLS handshake and the diagnostic
+// envelope check authenticate the SOURCE, while this function verifies the
+// payload.
+//
+// The checks cover:
+//   - requested event count (the page never exceeds the requested limit or
+//     the documented maximum);
+//   - canonical stream identity representation (the recorder's stream
+//     identity is exactly 32 lowercase hex characters — a 1,000-byte or
+//     non-canonical identity is incompatible);
+//   - stream identity consistency (a requested stream either matches or is
+//     explicitly reported as restarted, and a restarted stream carries no
+//     events);
+//   - node identity agreement: the page's logical node identity must equal
+//     the AUTHENTICATED peer's logical identity (logicalNode, derived by the
+//     caller from the expected full-DNS identity with the established
+//     full-DNS-to-logical-identity convention);
+//   - configured capacity bounds (the recorder's capacity is
+//     constructor-validated to [telemetry.MinCapacity, telemetry.MaxCapacity];
+//     a negative, zero, or out-of-bounds capacity is incompatible);
+//   - retained count and sequence-range consistency (a nonempty retained
+//     window is contiguous: LastSeq-FirstSeq+1 == Count; an empty window
+//     reports no range);
+//   - per-event validation: bounded fields, canonical message identifiers,
+//     valid kinds/outcomes, legal kind/outcome combinations, required
+//     correlation fields, non-zero record timestamps, and membership in the
+//     page's node and stream (telemetry.ValidateEvent + ValidateKindOutcome
+//     — the SAME validation vocabulary the recorder applies locally);
+//   - contiguous returned sequences (the recorder's pages are contiguous
+//     sequence ranges, oldest-first; a cursor request never returns events
+//     at or before the cursor);
+//   - the paging contract (the returned window is FULLY determined by the
+//     requested cursor and the page's advertised retained range: the exact
+//     expected sequence range, event count, continuation state, and gap
+//     reporting are recomputed and compared — silently skipped retained
+//     events, unexplained empty pages, wrong continuation flags, and
+//     incompatible restart responses are rejected);
+//   - fixed-cardinality counter keys (the per-kind accounting map may only
+//     contain documented kind labels — never arbitrary or unknown keys).
+//
+// Bounded response size is enforced at the transport layer
+// (maxTelemetryResponseBodyBytes). Error texts contain only counts and
+// bounds — never peer response body content.
+func validateTelemetryPage(page *telemetry.Page, limit int, afterSeq uint64, streamID, logicalNode string) error {
+	// Requested event count: a well-behaved endpoint returns at most the
+	// requested limit (and never more than the documented maximum).
+	if len(page.Events) > limit {
+		return fmt.Errorf("peer telemetry page contains %d events, exceeding the requested limit of %d", len(page.Events), limit)
+	}
+	if len(page.Events) > maxTelemetryEventLimit {
+		return fmt.Errorf("peer telemetry page exceeds the documented event bound of %d", maxTelemetryEventLimit)
+	}
+	// Canonical stream identity representation: the recorder generates a
+	// 16-byte random identity rendered as exactly 32 lowercase hex
+	// characters. Any other representation (empty, oversized, uppercase,
+	// non-hex) is incompatible.
+	if !isCanonicalTelemetryStreamID(page.StreamID) {
+		return fmt.Errorf("peer telemetry page stream identity is not the canonical 32-hex-character representation")
+	}
+	// Node identity agreement: the page's logical node identity must equal
+	// the authenticated peer's logical identity. An empty page node
+	// identity is incompatible — the authenticated source IS a known node.
+	if page.NodeID != logicalNode {
+		return fmt.Errorf("peer telemetry page node identity does not agree with the authenticated peer identity")
+	}
+	// Stream identity consistency. When a stream was requested, the page
+	// either serves that stream or explicitly reports the restart — and a
+	// restarted stream can never carry events. A restart report on the
+	// REQUESTED stream itself is contradictory (the recorder reports
+	// StreamRestarted only when its current stream differs from the
+	// requested one), so it is incompatible as well.
+	if page.StreamRestarted {
+		if streamID == "" || page.StreamID == streamID {
+			return fmt.Errorf("peer telemetry page reports a restart without a different requested stream")
+		}
+		if len(page.Events) != 0 || page.Count != 0 || page.FirstSeq != 0 || page.LastSeq != 0 ||
+			page.GapBeforeCursor || page.HasMore || page.NextSeq != 0 {
+			return fmt.Errorf("peer telemetry restart page carries retained history or cursor state")
+		}
+	} else if streamID != "" && page.StreamID != streamID {
+		return fmt.Errorf("peer telemetry page serves a different stream than requested without a restart report")
+	}
+	// Configured capacity bounds: the serving recorder's capacity is
+	// constructor-validated to [MinCapacity, MaxCapacity]. A negative,
+	// zero, or out-of-bounds capacity is incompatible (an honest disabled
+	// recorder still reports its real configured capacity).
+	if page.Capacity < telemetry.MinCapacity || page.Capacity > telemetry.MaxCapacity {
+		return fmt.Errorf("peer telemetry page reports a configured capacity outside the documented bounds [%d,%d]", telemetry.MinCapacity, telemetry.MaxCapacity)
+	}
+	// Retained-count bounds: the retained count is nonnegative, never
+	// exceeds the reported ring capacity, and the returned events are a
+	// subset of the retained history.
+	if page.Count < 0 {
+		return fmt.Errorf("peer telemetry page reports a negative retained count")
+	}
+	if page.Count > page.Capacity {
+		return fmt.Errorf("peer telemetry page retains %d events in a ring of capacity %d", page.Count, page.Capacity)
+	}
+	if len(page.Events) > page.Count {
+		return fmt.Errorf("peer telemetry page returns %d events from %d retained", len(page.Events), page.Count)
+	}
+	// Per-event validation: the recorder's own bounded-field and typed-enum
+	// invariants (kind/outcome ranges including the lower bound, required
+	// fields per kind, canonical message IDs, field lengths, authority
+	// field bounds, nonnegative aggregate counts, legal kind/outcome
+	// combinations) PLUS the recorder-assigned fields a remote page must
+	// carry: a non-zero record timestamp, and membership in THIS page's
+	// node and stream. JSON decoding already guarantees valid UTF-8 for
+	// all string fields.
+	for i := range page.Events {
+		if err := telemetry.ValidateEvent(&page.Events[i]); err != nil {
+			return fmt.Errorf("peer telemetry event %d is invalid: %w", i, err)
+		}
+		if err := telemetry.ValidateKindOutcome(&page.Events[i]); err != nil {
+			return fmt.Errorf("peer telemetry event %d has an illegal kind/outcome combination: %v", i, err)
+		}
+		if page.Events[i].Timestamp.IsZero() {
+			return fmt.Errorf("peer telemetry event %d has no record timestamp", i)
+		}
+		if page.Events[i].StreamID != page.StreamID {
+			return fmt.Errorf("peer telemetry event %d belongs to a different stream than the page", i)
+		}
+		if page.Events[i].NodeID != page.NodeID {
+			return fmt.Errorf("peer telemetry event %d belongs to a different node than the page", i)
+		}
+	}
+	// Sequence ordering: the recorder returns CONTIGUOUS sequence ranges,
+	// oldest-first (its pages are slices of one contiguous retained
+	// window); a cursor request never returns events at or before the
+	// cursor.
+	for i := range page.Events {
+		if i > 0 && page.Events[i].Seq != page.Events[i-1].Seq+1 {
+			return fmt.Errorf("peer telemetry event sequences are not contiguous and ascending at index %d", i)
+		}
+		if afterSeq > 0 && page.Events[i].Seq <= afterSeq {
+			return fmt.Errorf("peer telemetry event %d (seq %d) is at or before the requested cursor %d", i, page.Events[i].Seq, afterSeq)
+		}
+	}
+	// Retained-range consistency: a nonempty retained window is contiguous
+	// and 1-based (LastSeq-FirstSeq+1 == Count); a nonempty page sits
+	// inside it; an empty retained window reports no range.
+	if page.Count > 0 {
+		if page.FirstSeq == 0 || page.LastSeq < page.FirstSeq || page.LastSeq-page.FirstSeq+1 != uint64(page.Count) {
+			return fmt.Errorf("peer telemetry retained range is not contiguous and consistent with the retained count")
+		}
+		if len(page.Events) > 0 {
+			if page.Events[0].Seq < page.FirstSeq {
+				return fmt.Errorf("peer telemetry page returns a sequence (%d) older than the retained range start (%d)", page.Events[0].Seq, page.FirstSeq)
+			}
+			if last := page.Events[len(page.Events)-1].Seq; last > page.LastSeq {
+				return fmt.Errorf("peer telemetry page returns a sequence (%d) newer than the retained range end (%d)", last, page.LastSeq)
+			}
+		}
+	} else {
+		if page.FirstSeq != 0 || page.LastSeq != 0 {
+			return fmt.Errorf("peer telemetry page reports a retained range with no retained events")
+		}
+	}
+	// Paging contract (the recorder's EventsAfter guarantee): the returned
+	// window is FULLY determined by the requested cursor and the page's own
+	// advertised retained range — it is not enough that the events are
+	// individually valid and inside the retained window. A page that
+	// silently skips retained events, returns an unexplained empty page,
+	// or misreports continuation/gap state is an incompatible observation
+	// even when every event on it passes validation above.
+	//
+	// The arithmetic below mirrors the serving endpoint's (bounded): the
+	// incremental window starts at max(afterSeq+1, FirstSeq) and spans at
+	// most `limit` events; a fresh snapshot carries the newest
+	// min(Count, limit) events. start is bounded by LastSeq and the
+	// retained-range consistency check above bounds the window span, so
+	// the subtractions cannot underflow; the continuation comparison is
+	// written as a difference to avoid any overflow.
+	//
+	// limit is validated to [1, maxTelemetryEventLimit] by GetTelemetry (the
+	// only production caller), and page.Count is validated nonnegative and
+	// <= Capacity above, so both conversions below are bounded.
+	limitU := uint64(limit)      // #nosec G115: limit validated to [1, maxTelemetryEventLimit] by GetTelemetry
+	countU := uint64(page.Count) // #nosec G115: page.Count validated nonnegative and <= Capacity above
+	incremental := streamID != "" || afterSeq > 0
+	if page.Count > 0 {
+		if incremental {
+			if afterSeq >= page.LastSeq {
+				// Cursor at or ahead of the recorded stream end: the only
+				// conforming response is an EMPTY page with no gap and no
+				// continuation.
+				if len(page.Events) != 0 {
+					return fmt.Errorf("peer telemetry page returns %d events for a cursor (%d) at or past the retained range end (%d), which determines an empty page", len(page.Events), afterSeq, page.LastSeq)
+				}
+				if page.GapBeforeCursor {
+					return fmt.Errorf("peer telemetry page reports a gap for a cursor at or past the retained range end")
+				}
+				if page.HasMore || page.NextSeq != 0 {
+					return fmt.Errorf("peer telemetry page reports continuation state for a cursor-ahead empty page")
+				}
+			} else {
+				start := afterSeq + 1 // safe: afterSeq < LastSeq <= math.MaxUint64
+				expectGap := start < page.FirstSeq
+				if expectGap {
+					start = page.FirstSeq
+				}
+				avail := page.LastSeq - start + 1
+				expectN := limitU
+				if avail < expectN {
+					expectN = avail
+				}
+				if page.GapBeforeCursor != expectGap {
+					return fmt.Errorf("peer telemetry gap reporting (%v) does not match the requested cursor and retained range (expected %v)", page.GapBeforeCursor, expectGap)
+				}
+				if uint64(len(page.Events)) != expectN {
+					return fmt.Errorf("peer telemetry page returned %d events, but the requested cursor and retained range determine exactly %d (silently skipped or extra retained events)", len(page.Events), expectN)
+				}
+				if expectN > 0 && page.Events[0].Seq != start {
+					return fmt.Errorf("peer telemetry page starts at sequence %d, but the requested cursor and retained range determine sequence %d", page.Events[0].Seq, start)
+				}
+				expectMore := avail > limitU
+				if page.HasMore != expectMore {
+					return fmt.Errorf("peer telemetry page reports has_more=%v, but the requested cursor and retained range determine has_more=%v", page.HasMore, expectMore)
+				}
+				if expectMore {
+					// The continuation cursor names the last event of the
+					// expected window (start + limit - 1), compared as a
+					// difference to avoid overflow.
+					if page.NextSeq < start || page.NextSeq-start != limitU-1 {
+						return fmt.Errorf("peer telemetry continuation cursor is inconsistent with the window determined by the requested cursor and retained range")
+					}
+				} else if page.NextSeq != 0 {
+					return fmt.Errorf("peer telemetry page carries a continuation cursor without truncation")
+				}
+			}
+		} else {
+			// Fresh snapshot (no established stream, no cursor): the newest
+			// min(Count, limit) retained events, oldest-first; HasMore
+			// reports the trimmed older history; a snapshot NEVER carries a
+			// forward continuation cursor and never reports a gap.
+			n := countU
+			if n > limitU {
+				n = limitU
+			}
+			if page.GapBeforeCursor {
+				return fmt.Errorf("peer telemetry fresh snapshot page reports history before a cursor")
+			}
+			if uint64(len(page.Events)) != n {
+				return fmt.Errorf("peer telemetry snapshot page returned %d events, but the retained count and requested limit determine exactly %d", len(page.Events), n)
+			}
+			// FirstSeq >= 1 and LastSeq >= FirstSeq+n-1 >= n hold after the
+			// retained-range consistency check above: no underflow.
+			if n > 0 && page.Events[0].Seq != page.LastSeq-n+1 {
+				return fmt.Errorf("peer telemetry snapshot page does not carry the newest retained events (first returned sequence %d, expected %d)", page.Events[0].Seq, page.LastSeq-n+1)
+			}
+			if page.HasMore != (countU > limitU) {
+				return fmt.Errorf("peer telemetry snapshot page reports has_more=%v, but the retained count and requested limit determine has_more=%v", page.HasMore, countU > limitU)
+			}
+			if page.NextSeq != 0 {
+				return fmt.Errorf("peer telemetry fresh snapshot page carries a forward continuation cursor")
+			}
+		}
+	} else {
+		// Nothing retained: an empty page is the only conforming response
+		// (the retained-count checks above already reject events), and it
+		// never carries continuation state. GapBeforeCursor MAY be true —
+		// the validator cannot know the last recorded sequence of an empty
+		// retained window — so the gap flag is not constrained here.
+		if page.HasMore || page.NextSeq != 0 {
+			return fmt.Errorf("peer telemetry page reports continuation state with no retained events")
+		}
+	}
+	// Fixed-cardinality counter keys: the per-kind accounting map may only
+	// contain the documented kind wire labels — never arbitrary, unknown,
+	// or "unknown" keys (the kind enum is fixed and bounded).
+	for key := range page.Counters.ByKind {
+		if !telemetry.IsKnownKindName(key) {
+			return fmt.Errorf("peer telemetry counters carry an unknown per-kind key")
+		}
+	}
+	return nil
+}
+
+// isCanonicalTelemetryStreamID reports whether s is the recorder's
+// canonical stream identity representation: exactly 32 lowercase hex
+// characters (16 random bytes, hex-encoded).
+func isCanonicalTelemetryStreamID(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // SendMessage posts an existing message to a specific expected peer over mTLS.

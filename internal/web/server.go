@@ -26,6 +26,7 @@ import (
 	"gossipgrid/internal/readiness"
 	"gossipgrid/internal/server"
 	"gossipgrid/internal/store"
+	"gossipgrid/internal/telemetry"
 )
 
 // Diagnostics is the non-sensitive diagnostic payload returned by
@@ -134,6 +135,21 @@ type Config struct {
 	// disabled). When nil, the endpoint returns 503.
 	ClusterViewAggregator *ClusterViewAggregator
 
+	// Telemetry is the optional bounded native event recorder (Milestone
+	// 6B Stage 2). When non-nil, it backs GET /api/telemetry (the
+	// authenticated, bounded telemetry read API) and the message_local
+	// instrumentation of the public message mux. When nil (the default),
+	// the endpoint reports the honest disabled state and no events are
+	// collected. Telemetry is strictly observational.
+	Telemetry *telemetry.Recorder
+
+	// TelemetryAggregator is the bounded, read-only cluster telemetry
+	// aggregator (Milestone 6B Stage 2, reusing the Stage 1 cluster-view
+	// machinery). When non-nil, GET /api/telemetry is registered
+	// (authenticated when auth is on, unauthenticated when disabled). When
+	// nil, the endpoint returns 503.
+	TelemetryAggregator *TelemetryAggregator
+
 	// Clock (for tests; nil uses time.Now).
 	Now func() time.Time
 }
@@ -189,11 +205,14 @@ func NewHandler(cfg Config) *Handler {
 	// /readyz: both are the same logical combination of the lifecycle
 	// authorization and the barrier. A nil tracker (the default) preserves
 	// the existing behavior exactly.
+	// Milestone 6B Stage 2: the telemetry recorder (when set) is forwarded
+	// to the public mux so POST /api/messages records message_local events
+	// after a successful local commit. A nil recorder is the disabled state.
 	var publicMux http.Handler
 	if cfg.Lifecycle != nil {
-		publicMux = server.NewWithStoreAndCallbackAndRetentionAndInitialSync(cfg.Node, cfg.Store, cfg.OnMessage, cfg.Lifecycle, cfg.RetentionTTL, cfg.InitialSyncTracker)
+		publicMux = server.NewWithStoreAndCallbackAndRetentionAndInitialSync(cfg.Node, cfg.Store, cfg.OnMessage, cfg.Lifecycle, cfg.RetentionTTL, cfg.InitialSyncTracker, server.WithTelemetry(cfg.Telemetry))
 	} else {
-		publicMux = server.NewWithStoreAndCallbackAndRetentionAndInitialSync(cfg.Node, cfg.Store, cfg.OnMessage, nil, cfg.RetentionTTL, cfg.InitialSyncTracker)
+		publicMux = server.NewWithStoreAndCallbackAndRetentionAndInitialSync(cfg.Node, cfg.Store, cfg.OnMessage, nil, cfg.RetentionTTL, cfg.InitialSyncTracker, server.WithTelemetry(cfg.Telemetry))
 	}
 
 	h.authOn = cfg.AuthProvider != nil
@@ -227,6 +246,14 @@ func NewHandler(cfg Config) *Handler {
 		h.mux.Handle("GET /api/clusterview", h.requireAuth(http.HandlerFunc(h.handleClusterView)))
 	} else {
 		h.mux.HandleFunc("GET /api/clusterview", h.handleClusterView)
+	}
+
+	// Telemetry (Milestone 6B Stage 2): read-only, bounded telemetry
+	// aggregation. Same registration semantics as the cluster view.
+	if h.authOn {
+		h.mux.Handle("GET /api/telemetry", h.requireAuth(http.HandlerFunc(h.handleTelemetry)))
+	} else {
+		h.mux.HandleFunc("GET /api/telemetry", h.handleTelemetry)
 	}
 
 	// The message API and the root UI page are authenticated when auth is on.

@@ -50,6 +50,7 @@ import (
 	"time"
 
 	"gossipgrid/internal/peertls"
+	"gossipgrid/internal/telemetry"
 )
 
 // Config holds the validated gossip parameters for a single node.
@@ -363,6 +364,13 @@ type Engine struct {
 	// admissionCheck means lifecycle protection is disabled (all operations
 	// are permitted).
 	admissionCheck func(ctx context.Context) error
+
+	// tel is the optional bounded native event recorder (Milestone 6B
+	// Stage 2). It is strictly observational: delivery, retry, fanout, and
+	// exclusion behavior are identical whether or not a recorder is set,
+	// and recording never blocks or fails the delivery path. An atomic
+	// pointer keeps the delivery hot path free of mutex traffic.
+	tel atomic.Pointer[telemetry.Recorder]
 }
 
 // New creates an Engine with the given configuration, peer selector,
@@ -408,6 +416,15 @@ func (e *Engine) SetDelivery(d Delivery) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.delivery = d
+}
+
+// SetTelemetry configures the bounded native event recorder for outbound
+// gossip delivery events (Milestone 6B Stage 2). It must be called before
+// Start (like SetDelivery). A nil recorder disables delivery event
+// collection (the explicit, supported telemetry-disabled mode); delivery
+// behavior is unchanged in every mode.
+func (e *Engine) SetTelemetry(r *telemetry.Recorder) {
+	e.tel.Store(r)
 }
 
 // SetAdmissionCheck configures the lifecycle admission guard for outbound
@@ -980,6 +997,29 @@ func (e *Engine) attemptDelivery(ctx context.Context, st *msgState, target PeerT
 		return
 	}
 
+	// Milestone 6B Stage 2: record the actual delivery attempt boundary.
+	// This point is reached only after lifecycle admission passed and
+	// immediately before the transport send. A locally blocked request
+	// (admission failure above) produces NO attempted event: an attempt
+	// event is never claimed for traffic that was not sent toward the
+	// peer, and an attempt is not a confirmed remote acknowledgment.
+	//
+	// Authority association (corrected): ordinary gossip delivery does NOT
+	// establish its own operation authority context. The engine's admission
+	// guard is opaque to it (the decision carries no context), and the
+	// transport's validated epoch context is internal to the peer client —
+	// so delivery events (the attempt, a transient failure, and a later
+	// acknowledgment alike) are recorded under an explicit UNKNOWN context.
+	// They must never claim a specific operation epoch from the recorder's
+	// cached published context, which is unrelated cached metadata and may
+	// be stale relative to the operation.
+	if tel := e.tel.Load(); tel != nil {
+		st.mu.Lock()
+		attemptNo := st.attempts[key]
+		st.mu.Unlock()
+		tel.RecordGossipDeliveryWithAuthority(st.id(), target.Key(), attemptNo, telemetry.OutcomeAttempted, "", "", "")
+	}
+
 	ack, err := e.delivery.Send(ctx, target, st.wire())
 	if err != nil {
 		reason := classifyError(err)
@@ -1007,6 +1047,14 @@ func (e *Engine) attemptDelivery(ctx context.Context, st *msgState, target PeerT
 			slog.Int("attempt", attempt),
 			slog.String("reason", string(reason)),
 		)
+		// Milestone 6B Stage 2: record the failed delivery outcome with
+		// the engine's bounded, typed error classification as the reason
+		// (never a raw error string or response body), under the explicit
+		// UNKNOWN authority context (ordinary gossip delivery establishes
+		// no operation context of its own — see the attempt boundary above).
+		if tel := e.tel.Load(); tel != nil {
+			tel.RecordGossipDeliveryWithAuthority(st.id(), target.Key(), attempt, telemetry.OutcomeFailed, string(reason), "", "")
+		}
 		// Milestone 5A: an epoch mismatch is NOT retried. It is a
 		// permanent rejection: the peer belongs to a different epoch and
 		// will not accept messages until the local epoch is corrected.
@@ -1033,6 +1081,20 @@ func (e *Engine) attemptDelivery(ctx context.Context, st *msgState, target PeerT
 		// re-contacted anyway, but the marker must not linger).
 		delete(st.failedPeers, key)
 		st.mu.Unlock()
+	}
+	// Milestone 6B Stage 2: record the confirmed remote acknowledgment.
+	// This is distinct from the delivery attempt recorded before the send:
+	// an acknowledgment is positive evidence the authenticated peer
+	// accepted the message, not merely that a request was issued. It is
+	// recorded under the same explicit UNKNOWN authority context as the
+	// attempt (ordinary gossip delivery establishes no operation context
+	// of its own; the recorder's cached published context is never claimed
+	// as this operation's epoch evidence).
+	if tel := e.tel.Load(); tel != nil {
+		st.mu.Lock()
+		attemptNo := st.attempts[key]
+		st.mu.Unlock()
+		tel.RecordGossipDeliveryWithAuthority(st.id(), target.Key(), attemptNo, telemetry.OutcomeAcknowledged, "", "", "")
 	}
 }
 

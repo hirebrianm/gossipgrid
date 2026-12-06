@@ -91,3 +91,84 @@ export const healthy5 = () => cvFixture([
   remoteReplica("gossipgrid-3"),
   remoteReplica("gossipgrid-4"),
 ]);
+
+// --- Telemetry fixtures (Milestone 6B Stage 2) ------------------------------
+// Shape mirrors GET /api/telemetry (TelemetryView): local collection state
+// plus per-replica bounded pages (telemetry.Page). Kind/Outcome are the
+// JSON wire strings, exactly as the recorder serializes them.
+
+export function telEvent(extra = {}) {
+  return Object.assign({
+    stream_id: "00000000000000000000000000000000",
+    seq: 1,
+    timestamp: "2026-12-04T12:00:00Z",
+    node_id: "gossipgrid-0",
+    kind: "message_local",
+    outcome: "stored",
+    message_id: "",
+    peer: "",
+    attempt: 0,
+    reason: "",
+    prev_state: "",
+    new_state: "",
+    counts: {},
+  }, extra);
+}
+
+// telPage builds one replica's telemetry.Page (events must be oldest-first).
+export function telPage(streamId, events, extra = {}) {
+  return Object.assign({
+    enabled: true,
+    stream_id: streamId,
+    node_id: "gossipgrid-0",
+    events,
+    first_seq: events.length ? events[0].seq : undefined,
+    last_seq: events.length ? events[events.length - 1].seq : undefined,
+    count: events.length,
+    capacity: 1024,
+    gap_before_cursor: false,
+    stream_restarted: false,
+    counters: {
+      recorded: events.length, evicted_capacity: 0, evicted_age: 0,
+      dropped_contention: 0, dropped_invalid: 0, by_kind: {},
+    },
+  }, extra);
+}
+
+export function telReplica(identity, telemetry, extra = {}) {
+  return Object.assign({
+    identity,
+    node_id: identity,
+    is_local: false,
+    discovery_state: "discovered",
+    observation_outcome: "observed",
+    observed_at: "2026-12-04T12:00:01Z",
+    telemetry,
+  }, extra);
+}
+
+export function telView(replicas, extra = {}) {
+  const outcome = (r) => r.observation_outcome;
+  return Object.assign({
+    enabled: true,
+    node_id: "gossipgrid-0",
+    stream_id: "00000000000000000000000000000000",
+    capacity: 1024,
+    event_limit: 20,
+    aggregated_at: "2026-12-04T12:00:01Z",
+    // Authority classification context (Milestone 6B Stage 2, section 3).
+    // Default: lifecycle-disabled with unknown authority — the honest zero
+    // value (no context published), exactly as an un-wired aggregator
+    // reports it.
+    authority: { lifecycle_enabled: false },
+    observed_count: replicas.filter((r) => outcome(r) === "observed").length,
+    unavailable_count: replicas.filter((r) =>
+      ["incomplete", "peer_rejected", "local_blocked", "invalid_response", "not_attempted"].includes(outcome(r))).length,
+    missing_count: replicas.filter((r) => outcome(r) === "missing_discovery").length,
+    partial_aggregation: replicas.some((r) => outcome(r) !== "observed"),
+    replicas,
+  }, extra);
+}
+
+// disabledTelView is the honest disabled state: enabled=false, no events.
+export const disabledTelView = () => telView([], { enabled: false });

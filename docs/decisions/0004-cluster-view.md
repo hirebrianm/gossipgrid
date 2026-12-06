@@ -21,11 +21,20 @@ The existing `GET /internal/status` peer endpoint (M4A) already returns the pod 
 node ID, version, lifecycle state, readiness, bootstrap-source eligibility, and (when
 lifecycle is enabled) the epoch envelope headers (cluster ID, epoch ID, generation) for each
 peer over mTLS. The `PeerStatusInfo` struct does **not** include message counts or
-initial-sync progress — those are proposed for the M6B Stage 2 telemetry foundation. The
+initial-sync progress — those belong to the M6B Stage 2 telemetry foundation, which is now
+**implemented** (2026-12-05) as a separate, bounded native event stream: each replica records
+observed events in-process (`internal/telemetry`), serves them read-only to authenticated
+peers over mTLS (`GET /internal/telemetry`), and the web handler aggregates every member's
+page into the session-authenticated `GET /api/telemetry`. Status and telemetry remain
+deliberately separate sources; they are never merged into one fabricated view. Every retained
+event is stamped with the authority context (cluster/epoch) established at record time —
+unknown authority stays unknown and is never retroactively relabeled — and reads support
+incremental per-source cursors with explicit gap, stream-restart, and continuation reporting,
+so a snapshot never implies complete history. The
 local replica's `peertls.Client` already has a `GetStatus` method. The discovery snapshot
 already lists the expected peers. The lifecycle state, reachability, and epoch data are
-already available; the message-count and sync-progress data will require the Stage 2
-telemetry infrastructure.
+already available; the message-count and sync-progress data comes from the Stage 2
+telemetry stream.
 
 ## Decision
 
@@ -68,8 +77,14 @@ Key constraints:
 - The cluster view works identically in local development (static discovery) and in-cluster
   (DNS discovery). No new Helm values are required.
 - The cluster view is Stage 1 of Milestone 6B (the complete M6B feature roadmap: Stage 1
-  composed status aggregation, Stage 2 bounded telemetry event buffers, Stage 3
-  propagation/reconciliation visualization, Stage 4 lifecycle/resilience visualization; see
+  composed status aggregation — implemented; Stage 2 bounded telemetry event buffers —
+  implemented 2026-12-05 and corrected after architect review the same day (fixed-length ring
+  with rolling retention and explicit eviction accounting, exact cursor boundary semantics,
+  record-time authority stamping, incremental per-source collection, and one shared diagnostic
+  resource budget across both diagnostic endpoints), including the peer `GET /internal/telemetry`
+  read endpoint and the session-authenticated `GET /api/telemetry` aggregation whose UI panel
+  piggybacks on the cluster view's bounded polling lifecycle rather than adding a second timer; Stage 3
+  propagation/reconciliation visualization; Stage 4 lifecycle/resilience visualization; see
   [cluster-visualization.md](../cluster-visualization.md)). It is a sub-milestone after 6,
   before 7B. It does not block 7B: the lifecycle enforcement and in-cluster recovery tests
   do not depend on a cluster view.
