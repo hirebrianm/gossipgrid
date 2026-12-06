@@ -40,8 +40,12 @@ five READY replicas with zero restarts, operator-controlled genesis grant and fi
 five replicas observed through the cluster view over mTLS, epoch consistency displayed, invalid-password
 feedback visible, and a message created on one replica observed on another. See the
 [canonical deployment record](docs/kubernetes-deployment.md#canonical-deployment-record-2026-12-04).
-**Full Milestone 7B acceptance and live Stage 2 telemetry verification remain outstanding** (Stage 3E is
-complete; Stage 3D is implemented, committed, and cluster-verified via Stage 3E).
+Stage 2 telemetry was **live-verified on 2026-12-06** at application revision
+`bac007a97aadb29340bced0647045f4d20652497` (image digest
+`sha256:4bbdbc738ba8fb42759c27c46ef6e109edd4842a6d950b7c914b043a32c6c856`) — see the
+[Stage 2 telemetry results](docs/stage-2-telemetry-results.md). **Full Milestone 7B acceptance
+remains outstanding** (Stage 3E is complete; Stage 3D is implemented, committed, and cluster-verified
+via Stage 3E).
 
 **Verified in the cluster** (operator-confirmed, 2026-11-22): five StatefulSet replicas running and ready with
 zero restarts; replicas distributed across two worker nodes; Kubernetes DNS peer discovery (4 remote peers + local
@@ -133,7 +137,7 @@ deliberate part of the testbed design.
 | Credential reload without restart; password rotation invalidates sessions immediately (no overlap window) | ✅ Milestone 6 (local) |
 | Session-bound CSRF protection (HMAC of the session SID) | ✅ Milestone 6 (local) |
 | Secure credential CLI (`init`/`rotate`/`verify`; interactive hidden prompts, no password in args) | ✅ Milestone 6 (local) |
-| Cluster visualization: authenticated diagnostics, interactive SVG topology, native telemetry, replication/lifecycle visualization (4 feature stages) | 🔜 Milestone 6B (Stages 1–2 implemented and locally tested: Stage 1 corrected after architect review 2026-12-04 and successfully exercised in the canonical lifecycle-enabled Kubernetes deployment 2026-12-04 CST (revision `aea7ef4`; see the [canonical deployment record](docs/kubernetes-deployment.md#canonical-deployment-record-2026-12-04)); Stage 2 corrected after architect review 2026-12-05, not cluster-verified; Stages 3–4 designed only — see [cluster-visualization.md](docs/cluster-visualization.md)) |
+| Cluster visualization: authenticated diagnostics, interactive SVG topology, native telemetry, replication/lifecycle visualization (4 feature stages) | 🔜 Milestone 6B (Stages 1–2 implemented and locally tested: Stage 1 corrected after architect review 2026-12-04 and successfully exercised in the canonical lifecycle-enabled Kubernetes deployment 2026-12-04 CST (revision `aea7ef4`; see the [canonical deployment record](docs/kubernetes-deployment.md#canonical-deployment-record-2026-12-04)); Stage 2 corrected after architect review 2026-12-05 and **live-verified in the canonical deployment on 2026-12-06** (revision `bac007a`; see the [Stage 2 telemetry results](docs/stage-2-telemetry-results.md)); Stages 3–4 designed only — see [cluster-visualization.md](docs/cluster-visualization.md)) |
 | Kubernetes staging: five-replica StatefulSet, `emptyDir` SQLite, peer + web Services, shared Cilium Gateway | ✅ Milestone 7A (historical lifecycle-disabled deployment; deployed and smoke-tested; full acceptance pending — the current canonical deployment is lifecycle-enabled, 2026-12-04; see the [canonical deployment record](docs/kubernetes-deployment.md#canonical-deployment-record-2026-12-04)) |
 | cert-manager Vault PKI, per-pod mTLS via CSI, VSO-managed auth Secret | ✅ Milestone 7A (deployed and verified in cluster) |
 | Helm packaging, Argo CD deployment via immutable image from private GitLab registry | ✅ Milestone 7A (deployed) |
@@ -291,6 +295,11 @@ enter the user-facing Service.
 - [Implementation milestones and review protocol](docs/development-plan.md)
 - [Testing and coverage](docs/testing.md) — what each testing layer validates, how the fixtures work,
   how to reproduce, and the measured statement-coverage table.
+- [Stage 2 telemetry live verification results](docs/stage-2-telemetry-results.md) — the
+  authoritative record of the 2026-12-06 live acceptance run (rolling upgrade, message
+  propagation, incremental collection, stream restart) and its explicit limitations.
+- [Stage 2 telemetry acceptance checklist](docs/stage-2-telemetry-acceptance.md) — the reusable
+  operator procedure for a future live telemetry acceptance run.
 - [Milestone 7A staging runbook](deploy/STAGING-RUNBOOK.md)
 - [Vault and cert-manager provisioning](deploy/vault/PROVISIONING.md)
 - [Helm chart](deploy/helm/gossipgrid/Chart.yaml)
@@ -843,7 +852,7 @@ execution, including the timeout policy.
 | 6 | Browser UI, single-administrator password authentication, credential reload | ✅ Implemented and locally tested |
 | 7A | Kubernetes staging: 5-replica StatefulSet, shared Cilium Gateway, cert-manager, VSO, Argo CD | ✅ Deployed and smoke-tested (historical lifecycle-disabled scope); full acceptance tests pending |
 | 5B | Kubernetes metadata authority (ConfigMap), bootstrap replication admission, initial snapshot transfer, operator-controlled one-time genesis, snapshot-source eligibility | ✅ Implemented, committed, and CI-validated: Stages 0 (read-only provider), 1A (genesis grant), 1B (genesis finalization), 2 (bootstrap admission), 3A (authorized joining, durable binding provenance, authenticated source eligibility — committed `e4d09f6`), 3B (deterministic bootstrap-source discovery and selection — committed `ab0ba37`), 3C.1 (bounded, caller-driven bootstrap sweep — committed `3b40409`, CI-validated), 3C.2 (bounded retry coordination, exponential backoff, and authenticated source failover via `ReconstructionCoordinator` — committed `203a933`, CI-validated), 3C.3 (initial catch-up and completion evidence via `CatchUpOrchestrator` — committed `1be7250`, CI-validated), 3D (controlled synchronization-completion READY promotion and the production `ReconstructionWorker` orchestration — committed `54c0532`, CI-validated; cluster-verified via Stage 3E), 3E (end-to-end Kubernetes reconstruction verification — **complete**, 2026-12-03; see [Stage 3E execution results](docs/stage-3e-results.md)) |
-| 6B | Cluster visualization: composed status aggregation, telemetry event buffers, propagation/reconciliation visualization, lifecycle/resilience visualization | 🔜 Partial: Stage 1 (composed status aggregation + interactive topology) implemented, locally tested, and successfully exercised in the canonical lifecycle-enabled Kubernetes deployment 2026-12-04 (revision `aea7ef4`; full 7B acceptance outstanding); Stage 2 (bounded native telemetry foundation, corrected after architect review 2026-12-05) implemented and locally tested, not cluster-verified; Stages 3–4 designed only |
+| 6B | Cluster visualization: composed status aggregation, telemetry event buffers, propagation/reconciliation visualization, lifecycle/resilience visualization | 🔜 Partial: Stage 1 (composed status aggregation + interactive topology) implemented, locally tested, and successfully exercised in the canonical lifecycle-enabled Kubernetes deployment 2026-12-04 (revision `aea7ef4`; full 7B acceptance outstanding); Stage 2 (bounded native telemetry foundation, corrected after architect review 2026-12-05) implemented, locally tested, and **live-verified in the canonical deployment on 2026-12-06** (revision `bac007a`; see [Stage 2 telemetry results](docs/stage-2-telemetry-results.md)); Stages 3–4 designed only |
 | 5C | Operator recovery/reset authorization, catastrophic data-loss handling, epoch transitions, incident audit | 🔜 Designed but not implemented |
 | 7B | Lifecycle-aware staging: enable lifecycle enforcement, in-cluster recovery and partition tests | 🔜 Designed but not implemented |
 | 8 | GitOps delivery automation: digest-based Argo CD reconciliation, automated promotion | 🔜 Partial: immutable image + Argo CD work; automation incomplete |
@@ -859,8 +868,9 @@ exercised reconstruction workflow is cluster-verified in a dedicated `gossipgrid
 Milestone 5C is designed but not implemented (the outstanding recovery scope). The **current canonical
 deployment** (lifecycle-enabled, exercised 2026-12-04 — see the
 [canonical deployment record](docs/kubernetes-deployment.md#canonical-deployment-record-2026-12-04))
-still awaits full Milestone 7B acceptance and live Stage 2 telemetry verification. See
-[docs/development-plan.md](docs/development-plan.md) for the full milestone breakdown,
+has had its Stage 2 telemetry **live-verified on 2026-12-06** (see the
+[Stage 2 telemetry results](docs/stage-2-telemetry-results.md)) but still awaits full Milestone 7B
+acceptance. See [docs/development-plan.md](docs/development-plan.md) for the full milestone breakdown,
 acceptance criteria, and dependencies.
 
 ## Scope

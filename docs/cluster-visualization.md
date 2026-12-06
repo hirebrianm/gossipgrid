@@ -7,9 +7,11 @@ canonical lifecycle-enabled Kubernetes deployment on 2026-12-04 (CST)** (applica
 `aea7ef4fcd93f519bf9a870190574a62681373c1`; image digest
 `sha256:559d2921a275ceece0cc13ebef1e7f0043c50af1f78c7aa8ecfe317b50fe3d33`; see the
 [canonical deployment record](kubernetes-deployment.md#canonical-deployment-record-2026-12-04)).
-Stage 2 is **not** cluster-verified (live Stage 2 telemetry acceptance is outstanding — see
-[stage-2-telemetry-acceptance.md](stage-2-telemetry-acceptance.md)). Neither stage is marked fully
-accepted; full Milestone 7B acceptance remains outstanding. Stages 3–4 remain designed but not
+Stage 2 was **live-verified in the canonical deployment on 2026-12-06 (CST)** (application revision
+`bac007a97aadb29340bced0647045f4d20652497`; image digest
+`sha256:4bbdbc738ba8fb42759c27c46ef6e109edd4842a6d950b7c914b043a32c6c856`; see the
+[Stage 2 telemetry results](stage-2-telemetry-results.md)). Neither stage is marked fully accepted;
+full Milestone 7B acceptance remains outstanding. Stages 3–4 remain designed but not
 implemented. This document defines the
 design for a cluster-wide view that composes per-replica diagnostics into a single operator-facing
 dashboard. It is
@@ -243,10 +245,13 @@ Eight explicit outcomes, never collapsed into a single "unreachable" bucket: `ob
   clearly-labelled **synthetic fixture data** (never live Kubernetes observations), captured
   under the work directory and inspected individually.
 - **Not verified:** nothing further for Stage 1 beyond the 2026-12-04 canonical-deployment
-  exercise — full Milestone 7B acceptance (including the in-cluster acceptance checks of
-  [stage-2-telemetry-acceptance.md](stage-2-telemetry-acceptance.md) for Stage 2 telemetry) is
-  **not** claimed. (The Stage 1 browser suite has since grown to 50 scenarios with the Stage 2
-  messages/telemetry coverage — see [testing.md](testing.md).)
+  exercise. Full Milestone 7B acceptance is **not** claimed, and several in-cluster acceptance
+  checks listed in [stage-2-telemetry-acceptance.md](stage-2-telemetry-acceptance.md) were **not**
+  exercised by the 2026-12-06 Stage 2 run — see the per-section breakdown in
+  [§5 of the acceptance checklist](stage-2-telemetry-acceptance.md) and the results record in
+  [stage-2-telemetry-results.md](stage-2-telemetry-results.md). (The Stage 1 browser suite has
+  since grown to 50 scenarios with the Stage 2 messages/telemetry coverage — see
+  [testing.md](testing.md).)
 
 ## Motivation
 
@@ -535,9 +540,10 @@ partial-aggregation semantics that include missing-discovery rows; rewritten def
 remote-page validation covering the full documented check set; and message-acknowledgment
 field validation (canonical UUIDv7 message ID, non-empty body/origin, RFC3339 created-at)
 with ambiguous-vs-definitive outcome classification and a stale-response guard covering every
-observable UI update. No live Kubernetes verification was performed for Stage 2; production
-replication-path p99 remains UNVERIFIED (see below). Summary of what was built, mapped to the
-deliverables and acceptance criteria below:
+observable UI update. **Stage 2 was live-verified in the canonical deployment on 2026-12-06** —
+see the [Stage 2 telemetry results](stage-2-telemetry-results.md) for the executed scenarios,
+measurements, and limitations. Production replication-path p99 remains UNVERIFIED (see below).
+Summary of what was built, mapped to the deliverables and acceptance criteria below:
 
 - **Bounded, concurrency-safe recording** — `internal/telemetry` provides a `Recorder` whose
   backing storage is allocated ONCE at construction: a fixed-length slice of exactly `capacity`
@@ -903,7 +909,26 @@ production p99 evidence remains unverified).
   without any additional configuration and required no new Helm values (exercised in the canonical
   lifecycle-enabled deployment, 2026-12-04); Stage 2 telemetry adds
   the opt-in `telemetry.enabled` / `telemetry.capacity` / `telemetry.retention` Helm values
-  (disabled by default), so a telemetry-enabled deployment sets them explicitly.
+  (disabled by default), so a telemetry-enabled deployment sets them explicitly (set explicitly and
+  exercised live in the canonical deployment on 2026-12-06 — see the
+  [Stage 2 telemetry results](stage-2-telemetry-results.md)).
+
+## Live verification results
+
+The 2026-12-06 live acceptance run for Stage 2 is recorded in
+[stage-2-telemetry-results.md](stage-2-telemetry-results.md): the controlled rolling upgrade, live
+message propagation and its recovered event accounting, incremental collection of retained server
+history after the browser's bounded history wrapped, and a controlled single-replica stream
+restart. The reusable operator procedure and its per-section exercised-vs-outstanding breakdown are
+in [stage-2-telemetry-acceptance.md](stage-2-telemetry-acceptance.md).
+
+The follow-up items surfaced by that run (separate selected-message propagation history, retained
+historical event retrieval, stable topology positioning across observer changes, event-category
+filters, compact expandable diagnostics, propagation animation with adjustable replay speed,
+identity normalization and authority uncertainty, anti-entropy failure visibility and per-replica
+convergence evidence) are recorded there as **Stage 3** work and are **not** implemented here. The
+topology remains dynamic and derived from actual authorized membership; it must never hardcode a
+fixed replica count.
 
 ## ADR
 

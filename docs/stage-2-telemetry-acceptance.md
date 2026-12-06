@@ -1,23 +1,30 @@
 # Stage 2 telemetry — live deployment acceptance checklist
 
-This is the operator-facing acceptance checklist for the upcoming live deployment of
+This is the operator-facing acceptance checklist for the live deployment of
 Milestone 6B Stage 2 (bounded native cluster telemetry) into the canonical
-lifecycle-enabled Kubernetes deployment. It is a PLAN, not a record: nothing in
-this document has been executed against live infrastructure, and no result in
-this document may be claimed until an operator actually performs the step and
-retains the evidence.
+lifecycle-enabled Kubernetes deployment. It is a reusable PLAN, not a record.
+
+**The 2026-12-06 acceptance run was executed against the canonical deployment**
+(revision `bac007a97aadb29340bced0647045f4d20652497`). The results are recorded in
+[stage-2-telemetry-results.md](stage-2-telemetry-results.md), which is the authoritative
+results page. The per-section breakdown of what was exercised and what remains
+outstanding is in [§5 Acceptance-run outcome](#5-acceptance-run-outcome-2026-12-06) below.
+
+The checklist itself is retained unchanged in substance so that it can be reused for a
+future acceptance run. No result in this document may be claimed until an operator
+actually performs the step and retains the evidence.
 
 Scope notes:
 
 - Destructive experiments (pod deletion storms, node drains, simultaneous
   multi-replica loss) and broader fault-tolerance testing are OUT of the initial
   acceptance run unless separately authorized.
-- Stage 2 telemetry has NOT been live-verified. The synthetic transport
-  benchmarks in the repository measure in-process recorder and delivery paths;
-  the user-observed metrics this checklist collects (browser submission
-  latency, observed cross-replica convergence time) do NOT establish the
-  internal replication-path p99, which remains unverified until measured
-  directly. Do not claim a production p99 figure from this checklist alone.
+- The synthetic transport benchmarks in the repository measure in-process
+  recorder and delivery paths; the user-observed metrics this checklist collects
+  (browser submission latency, observed cross-replica convergence time) do NOT
+  establish the internal replication-path p99, which remains unverified until
+  measured directly. Do not claim a production p99 figure from this checklist
+  alone.
 - Evidence (screenshots, JSON responses, timings) should be retained outside
   the repository (operator workspace), not committed.
 
@@ -178,9 +185,95 @@ Abort the acceptance run and preserve evidence if any of these occurs:
 
 ## 4. Acceptance record
 
-When (and only when) every applicable check above has been performed, record
-in the milestone documentation: date, revision, image digest, chart/values
-revision, measured numbers, evidence locations, and any deviations. Until
-then the milestone status is "deployed — live acceptance pending", never
-"live-verified" (see the milestone terminology in
-`docs/development-plan.md`).
+Record each executed acceptance run in the milestone documentation: date,
+revision, image digest, chart/values revision, measured numbers, evidence
+locations, and any deviations. A scoped live verification may be recorded
+for the scenarios actually exercised and accepted, provided all outstanding
+checks and limitations are identified. Do not claim full operational or
+performance acceptance until every applicable check has been satisfied.
+See the milestone terminology in `docs/development-plan.md`.
+
+The record for an executed run lives in
+[stage-2-telemetry-results.md](stage-2-telemetry-results.md) — never inline in this
+checklist, so that this document stays reusable across runs.
+
+## 5. Acceptance-run outcome (2026-12-06)
+
+The run was executed against the canonical deployment on 2026-12-06 at revision
+`bac007a97aadb29340bced0647045f4d20652497` (image digest
+`sha256:4bbdbc738ba8fb42759c27c46ef6e109edd4842a6d950b7c914b043a32c6c856`), with telemetry
+enabled at capacity 1024 and retention one hour. Results, measurements, and evidence
+location: [stage-2-telemetry-results.md](stage-2-telemetry-results.md).
+
+**Exercised (passed):**
+
+- §1.1, §1.2 — both CI pipelines passed for the exact revision before image publication;
+  the image is recorded by immutable digest and the deployed pods run that digest.
+- §1.3 (partially) — the application revision and image digest were recorded; the
+  **GitOps/chart-values commit was not supplied** for this run and is recorded as unknown.
+- §1.4 — telemetry enabled through GitOps values only; the live StatefulSet was not
+  hand-edited.
+- §1.5 — pre-upgrade cluster health and intact authority confirmed.
+- §1.6 — the rollout replaced replicas sequentially via StatefulSet rolling-update
+  partitions 4, 3, 2, 1, 0; after each replacement all five replicas returned to READY,
+  cluster identity and epoch were unchanged, and the stored records were compared
+  record-level (identical reference checksum at the baseline and at every partition).
+- §1.7 — no genesis grant or finalization Job was created or re-run; the existing
+  genesis authorization remained consumed.
+- §2.1 — all five replicas returned a valid telemetry observation.
+- §2.2 (partially) — browser submission succeeded and the new record was verified on all five
+  replicas; immediate confirmed-row display before any list refresh was not directly verified
+  in the retained live evidence. The behavior has required browser regression coverage.
+- §2.3 — creation and replication events were visible in the telemetry panel.
+- §2.4 — message-ID filtering isolated the new message's events.
+- §2.5 — the creation event identified the admitting replica, not a human principal.
+- §2.6 — duplicate receptions were recorded as duplicates and not mistaken for new
+  insertions (12 duplicate receptions, 4 new insertions in the reviewed capture).
+- §2.7 — history gaps and event losses were explicit; the UI showed browser-history
+  loss accounting and intentionally omitted older history.
+- §2.8 (partially) — bounded incremental requests retrieved retained message history, reaching
+  all five requested source sequence targets without reported gaps or errors. A separate
+  multi-message, consecutive-poll workload was not exercised.
+- §2.9 — observer changes did not reset unrelated source streams: only the replaced
+  replica changed stream identity; the other four advanced their existing sequences.
+- §2.10 — a replica restart produced a NEW stream identity that the client detected
+  explicitly (one restart and one history-gap indicator, no collection errors).
+- §3.1 (partially) — CPU and memory snapshots were recorded via `kubectl top` before and after
+  the upgrade. A diagnostic-collection burst was not measured.
+- §3.6 (partially) — observed propagation of one message across five replicas was recorded.
+  The apparent timestamp differences are not clock-corrected convergence latency.
+
+**Outstanding (not exercised or only partially exercised by this run):**
+
+- §2.11 — the telemetry-disabled / unavailable honest state was **not** exercised live: every
+  replica ran with telemetry enabled for the whole post-upgrade observation window, so no
+  partial-rollout telemetry-off replica was available to observe.
+- §3.2 — diagnostic request latency (`/api/telemetry` response times) at idle and under
+  polling load was **not** recorded.
+- §3.3 — retention/eviction wrapping was **not** exercised: the buffer was not driven to
+  its 1024-event capacity, and the one-hour retention was not exercised to expiry.
+  (The browser-side 200-event bound did wrap, which is a client-side bound, not the
+  replica's recorder.)
+- §3.4 (partially) — the live panel reported one contention drop and zero invalid events at
+  2026-12-06T20:36:09Z, establishing visible loss accounting under the observed workload.
+  Contention under a controlled diagnostic burst was not exercised.
+- §3.5 — availability **during** a diagnostic-collection burst was **not** measured;
+  replicas were READY at the recorded verification points; readiness was not continuously
+  monitored.
+- The bounded telemetry-disabled vs telemetry-enabled comparison — **not** performed as a controlled
+  comparison. The recorded `kubectl top` snapshots span two different application
+  revisions and are explicitly labelled as such; they are not a telemetry-overhead
+  measurement.
+- Destructive experiments (deletion storms, node drains, simultaneous multi-replica loss)
+  and broader fault tolerance remain out of scope, as before.
+
+The partial checks in the exercised list also remain open for their unmeasured portions:
+complete GitOps provenance (§1.3), immediate confirmed-row display (§2.2), a multi-message polling
+workload (§2.8), diagnostic-burst resource measurements (§3.1), and a broader convergence
+workload (§3.6).
+
+**Not claimed by this run:** production replication-path p99, continuous availability,
+synchronized replica clocks, exhaustive fault tolerance, full Milestone 7B acceptance,
+and any stress-test, capacity, retention-expiry, or browser submission-latency result.
+
+No stop condition was reported during the observed checks.

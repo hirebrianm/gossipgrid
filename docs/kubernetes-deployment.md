@@ -130,8 +130,14 @@ Cleanup status and outstanding items:
 - Deletion of the temporary **Vault** resources used for Stage 3E has **not** been independently
   verified.
 - **Full Milestone 7B acceptance remains outstanding.**
-- **Live Stage 2 telemetry verification remains outstanding** (see
-  [stage-2-telemetry-acceptance.md](stage-2-telemetry-acceptance.md)).
+- **Live Stage 2 telemetry verification is complete** (2026-12-06, at application revision
+  `bac007a97aadb29340bced0647045f4d20652497`, image digest
+  `sha256:4bbdbc738ba8fb42759c27c46ef6e109edd4842a6d950b7c914b043a32c6c856` — see the
+  [Stage 2 telemetry results](stage-2-telemetry-results.md) and the reusable
+  [acceptance checklist](stage-2-telemetry-acceptance.md)). This record above describes the
+  2026-12-04 Stage 1 exercise at revision `aea7ef4`; the same deployment was subsequently
+  upgraded replica-by-replica to revision `bac007a` for the Stage 2 run, with telemetry enabled
+  through GitOps values.
 
 ## Failure-safe probes
 

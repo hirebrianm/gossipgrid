@@ -24,7 +24,10 @@ hostname `gossipgrid.k8s.lan` — runs with **lifecycle enforcement and initial 
 enabled**: five READY replicas with zero restarts, operator-controlled genesis grant and finalization
 succeeded, all five replicas observed over mTLS, and epoch consistency displayed. See the
 [canonical deployment record](kubernetes-deployment.md#canonical-deployment-record-2026-12-04).
-**Full Milestone 7B acceptance remains outstanding**, as does live Stage 2 telemetry verification.
+**Full Milestone 7B acceptance remains outstanding.** Stage 2 telemetry was
+**live-verified on 2026-12-06** at revision `bac007a97aadb29340bced0647045f4d20652497` (see the
+[Stage 2 telemetry results](stage-2-telemetry-results.md)); that verification is observational only —
+telemetry never carries message bodies or credentials, and the peer read endpoint remains mTLS-only.
 Milestone 5B is **implemented, committed, and CI-validated** (the exercised reconstruction workflow is
 cluster-verified via Stage 3E). Stages 0 (read-only Kubernetes metadata provider), 1A (Kubernetes genesis grant),
 1B (operator-authorized genesis finalization), 2 (bootstrap replication admission),
