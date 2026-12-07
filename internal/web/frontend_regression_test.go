@@ -985,7 +985,7 @@ func TestBrowserTestPolicy(t *testing.T) {
 // scenarios must never pass. Update this constant together with the harness
 // scenario list (the focused regression
 // TestBrowserScenarioResultValidation pins the validation semantics).
-const expectedBrowserScenarioCount = 72
+const expectedBrowserScenarioCount = 84
 
 // browserScenarioResult is one harness scenario result.
 type browserScenarioResult struct {

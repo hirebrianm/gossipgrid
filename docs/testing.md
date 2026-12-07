@@ -186,10 +186,23 @@ The Stage 2 telemetry foundation is covered at four layers:
   protocol against a stub server with switchable fixtures (Node ≥ 22 + Chrome required; the
   test skips with an explicit reason otherwise). The suite grew from 24 to 33, to 41, to 50
   (Stage 2), to 60 with the initial Stage 3A pass, to 71 after the historical
-  retrieval correctness pass, and now to 72 with the final-acceptance corrections
+  retrieval correctness pass, to 72 with the final-acceptance corrections
   (an initially unavailable replica must be accounted in bounded retrieval
   accounting — it prevents a complete cluster-history conclusion and is never
-  queried as though its history were known). Scenarios include: confirmed-message display
+  queried as though its history were known), to 82 with Stage 3B (topology and
+  interface refinements: observer-independent and response-order-independent node
+  coordinates, accurate observation edges and observer marking, selection and viewport
+  preservation across membership change, display-only identity resolution, honest
+  unresolvable-identity reporting, presentation-only category filtering, the compact
+  collection-failure disclosure, persistent collection-failure visibility, and unchanged
+  selected-message retrieval under filtering), and now to 84 with the Stage 3B
+  identity-resolution correction: an identity resolves ONLY from an exact membership
+  identity or an alias the server explicitly established, so an identical Pod name in an
+  unrelated namespace or under an arbitrary DNS suffix stays unresolved instead of being
+  merged, missing alias information is never reconstructed, ambiguous alias information is
+  reported rather than guessed, inherited `Object.prototype` keys (`constructor`,
+  `__proto__`) are not membership identities, and a departed member's alias stops
+  resolving. Scenarios include: confirmed-message display
   after a 201 (pill badge, input cleared,
   telemetry filter focused on the new message ID), confirmed rows surviving server lists that
   lack them and ID-deduplicated merges, the pending submission guard, ambiguous
@@ -360,7 +373,7 @@ The two CI systems map the `make qa` constituent checks onto their execution mod
 | `static-checks` | `fmt-check`, `vet`, `lint`, `security` (gosec), `security-deps` (govulncheck), `docs-lint`, `diagrams-check`, `helm-lint`, `deploy-checks` |
 | `go-tests` | `test` (browser suite explicitly skipped via `GOSSIPGRID_SKIP_BROWSER_TESTS=1`) |
 | `go-tests-race` | `test-race` (browser suite explicitly skipped) |
-| `browser-tests` | `test-browser` — the **required** frontend behavioral gate: Node.js (pinned `actions/setup-node`) and Chrome are provisioned/verified explicitly; `GOSSIPGRID_REQUIRE_BROWSER_TESTS=1` turns every prerequisite, launch, results, and scenario failure into a hard failure; `-count=1` forces a **fresh** execution (a cached result from an earlier run is never accepted as the gate); result-set completeness is validated — the results must contain exactly the 72 harness-defined scenarios with unique nonempty names, so a truncated results file holding only successful scenarios fails |
+| `browser-tests` | `test-browser` — the **required** frontend behavioral gate: Node.js (pinned `actions/setup-node`) and Chrome are provisioned/verified explicitly; `GOSSIPGRID_REQUIRE_BROWSER_TESTS=1` turns every prerequisite, launch, results, and scenario failure into a hard failure; `-count=1` forces a **fresh** execution (a cached result from an earlier run is never accepted as the gate); result-set completeness is validated — the results must contain exactly the 84 harness-defined scenarios with unique nonempty names, so a truncated results file holding only successful scenarios fails |
 | `tools` | `test-evidence`, `test-version-injection`, `test-deploy-pipefail`, `test-coverage-makexpansion` |
 | `build` (gated on all five) | `build` |
 
@@ -378,7 +391,7 @@ reason when Node.js ≥ 22 or Chrome is absent, so backend developers need neith
 same pipeline). Setting both required and skip is a contradiction and fails. The `make test-browser`
 invocation passes `-count=1`, so the required gate always executes a **fresh** run (a cached result
 is never accepted). Result-set **completeness** is validated in every mode: the harness results must
-contain exactly the 72 harness-defined scenarios with unique nonempty names, so a truncated results
+contain exactly the 84 harness-defined scenarios with unique nonempty names, so a truncated results
 file holding only successful scenarios fails (`TestBrowserScenarioResultValidation` pins the
 validation rules).
 

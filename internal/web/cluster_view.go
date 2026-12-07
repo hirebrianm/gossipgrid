@@ -254,6 +254,52 @@ type ClusterView struct {
 	// present), then all other members by identity. The order never depends
 	// on observation completion order.
 	Replicas []ReplicaView `json:"replicas"`
+
+	// IdentityAliases is the EXPLICIT per-member visualization alias mapping
+	// (Milestone 6B Stage 3B, identity-resolution correction). Telemetry
+	// producers do not share one identity spelling: the anti-entropy engine
+	// keys its bookkeeping — and therefore the peer identity recorded on its
+	// events — by the canonical pod identity once discovery confirms one, but
+	// falls back to the full DNS certificate identity before that
+	// (internal/antientropy peerKey). The same logical member can therefore
+	// appear under two spellings.
+	//
+	// This mapping states, for each member, the additional identity strings
+	// that are ESTABLISHED to denote that same member, derived exclusively
+	// from canonical identity information the aggregator already holds: the
+	// member's canonical short identity and the configured peer certificate
+	// identity suffix, combined by the same peertls.ExpectedPeerDNSIdentity
+	// the mTLS transport requires. It is never derived from a recorded event,
+	// a dial address, a request parameter, or a prefix/suffix guess.
+	//
+	// IMPORTANT — configured correspondence is NOT an observation. An entry
+	// here says only that this member's identities are configured to be the
+	// same logical member. It is in NO way evidence that the member was
+	// discovered, reached, or authenticated successfully; that is reported
+	// independently and per row by ObservationOutcome and DiscoveryState.
+	//
+	// Consumers must resolve a recorded identity ONLY by an exact match
+	// against a member identity or one of these explicitly established
+	// aliases. They must never infer equivalence from an arbitrary prefix or
+	// suffix, and must report an identity they cannot resolve exactly.
+	//
+	// Members without an established alias (a non-canonical dotted identity,
+	// or no configured identity suffix) are simply absent: absent alias
+	// information is the honest state, never an implicit "no alias needed".
+	IdentityAliases []IdentityAliasView `json:"identity_aliases,omitempty"`
+}
+
+// IdentityAliasView is one membership member's explicitly established
+// visualization alias mapping (see ClusterView.IdentityAliases).
+//
+// Identity is the canonical membership identity (exactly the value reported
+// in ReplicaView.Identity). Aliases are the additional identity strings
+// established to denote that same member, in deterministic order. Aliases are
+// never network dial addresses and never authorization decisions: they are
+// visualization-only identity correspondence.
+type IdentityAliasView struct {
+	Identity string   `json:"identity"`
+	Aliases  []string `json:"aliases"`
 }
 
 // ReplicaView is a single membership entry in the cluster view. Membership
@@ -597,6 +643,7 @@ func (a *ClusterViewAggregator) ClusterView(ctx context.Context) (*ClusterView, 
 	view.DiscoveryComplete = !disc.Stale && (disc.Mode == discoveryModeOff || !disc.LastUpdated.IsZero())
 	view.ExpectedMembershipKnown = expectedKnown
 	view.OmittedMemberCount = omitted
+	view.IdentityAliases = buildIdentityAliases(entries, a.identitySuffix)
 	if local.LifecycleEnabled {
 		auth := local.LifecycleAuthorized
 		view.LifecycleAuthorized = &auth
@@ -845,6 +892,79 @@ func buildClusterMembership(suffix string, local ClusterViewLocal, disc ClusterV
 		entries = entries[:maxMembershipRows]
 	}
 	return entries, localID, expectedKnown, omitted
+}
+
+// buildIdentityAliases derives the explicit per-member visualization alias
+// mapping (ClusterView.IdentityAliases) from established canonical identity
+// information ONLY: each member's canonical identity plus the configured peer
+// certificate identity suffix, combined by the same peertls.
+// ExpectedPeerDNSIdentity the mTLS transport already requires.
+//
+// The derivation is deliberately narrow and conservative:
+//
+//   - Only members whose canonical identity is a SHORT pod identity (no dot)
+//     receive an alias. A dotted canonical identity is already a full name;
+//     appending the suffix to it would fabricate an identity that no
+//     component ever produces, so no alias is claimed for it.
+//   - With no configured identity suffix there is no established second
+//     spelling, so NO alias is claimed for anyone (an empty result is the
+//     honest state, never an invented default).
+//   - Aliases are collision-checked against every member identity. An alias
+//     that would shadow a member identity is DROPPED rather than emitted, so
+//     the alias and the membership key spaces never overlap and an exact
+//     lookup always has exactly one meaning.
+//
+// The derivation is injective by construction: two distinct canonical
+// identities cannot produce the same alias under one fixed suffix, and a
+// member identity equal to "<identity>.<suffix>" would already have been
+// canonicalized back to "<identity>" and deduplicated. The shadow check is
+// therefore a DEFENSIVE invariant guard, not a reachable defect path: it pins
+// the separation of the two key spaces so that a future change to identity
+// canonicalization cannot silently turn an alias into a shadowing key.
+// Consumers must not rely on the server's internal proof — a consumer that
+// receives the same alias for more than one member has ambiguous alias
+// information and must report it rather than resolve it by ordering luck.
+//
+// This mapping is configured identity correspondence. It is NOT evidence of a
+// successful authenticated observation — ObservationOutcome and
+// DiscoveryState on each row remain the only observation evidence.
+//
+// The result is deterministic (membership order, sorted aliases) and bounded
+// by the already-capped membership size.
+func buildIdentityAliases(entries []memberEntry, suffix string) []IdentityAliasView {
+	normalizedSuffix := strings.ToLower(strings.TrimSpace(suffix))
+	normalizedSuffix = strings.TrimSuffix(normalizedSuffix, ".")
+	if normalizedSuffix == "" {
+		return nil
+	}
+
+	// Collision-safe membership index: the canonical identities an alias must
+	// never shadow.
+	identities := make(map[string]bool, len(entries))
+	for i := range entries {
+		if entries[i].identity != "" {
+			identities[entries[i].identity] = true
+		}
+	}
+
+	out := make([]IdentityAliasView, 0, len(entries))
+	for i := range entries {
+		identity := entries[i].identity
+		if identity == "" || strings.Contains(identity, ".") {
+			// A dotted identity is already a full name: appending the
+			// suffix would invent an identity nothing produces.
+			continue
+		}
+		alias := peertls.ExpectedPeerDNSIdentity(identity, normalizedSuffix)
+		if alias == "" || identities[alias] {
+			continue
+		}
+		out = append(out, IdentityAliasView{Identity: identity, Aliases: []string{alias}})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // observeRemote dispatches the remote observations using a bounded worker

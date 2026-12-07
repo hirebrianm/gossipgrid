@@ -368,6 +368,16 @@ discovered, so the aggregation is partial):
   "discovered_peer_count": 3,
   "partial_aggregation": true,
   "epoch_consistency": "unknown",
+  "identity_aliases": [
+    {
+      "identity": "gossipgrid-0",
+      "aliases": ["gossipgrid-0.gossipgrid-headless.gossipgrid.svc.cluster.local"]
+    },
+    {
+      "identity": "gossipgrid-4",
+      "aliases": ["gossipgrid-4.gossipgrid-headless.gossipgrid.svc.cluster.local"]
+    }
+  ],
   "replicas": [
     {
       "identity": "gossipgrid-0",
@@ -412,6 +422,14 @@ Field semantics:
   information. `ready_count` counts `READY` lifecycle states only.
 - `replicas` is deterministically ordered (local first, then identity); discovery state and
   observation outcome are independent fields.
+- `identity_aliases` is the explicit per-member visualization alias mapping (the
+  **Visualization identity resolution** contract further down this page). Each entry
+  names one member and the additional identity strings the server ESTABLISHED to denote that same
+  member, derived only from the member's canonical identity plus the configured peer certificate
+  identity suffix (`peertls.ExpectedPeerDNSIdentity`). It is omitted entirely when no alias could
+  be established. It is configured identity correspondence, NOT an observation: it never implies
+  the member was discovered, reached, or authenticated. Members with no established alias are
+  absent rather than listed empty, and no dial address, port, or transport detail appears here.
 - Message counts and remote initial-sync progress are M6B Stage 2 telemetry and are intentionally
   absent from this schema; the proposed Stage 2/3 fields of the earlier design draft are not part
   of the Stage 1 response.
@@ -993,9 +1011,317 @@ unavailable-outcome list was also corrected to mirror the server's classificatio
 - No propagation animation (Stage 3C scope, not Stage 3B).
 - No replay playback or adjustable speed.
 - No per-replica message counts.
-- No event-category filtering.
+- No event-category filtering (superseded by Stage 3B, which adds presentation-only
+  category filtering for both the general and the selected-message panels).
 - Cross-replica timestamp differences are displayed but never interpreted as causal ordering.
 - The topology remains dynamic and is never hardcoded to five replicas.
+
+#### Stage 3B — Topology and interface refinements (implemented 2026-12-07)
+
+- **Depends on:** Stage 1 (interactive topology), Stage 2 (telemetry event buffers and UI
+  panel), Stage 3A (selected-message history and its retrieval controls).
+
+**Implementation status:** Stage 3B is implemented and locally tested (2026-12-07), with the
+identity-resolution acceptance correction applied the same day after independent architect
+review. It is **not** marked live-verified or architect-accepted; full Milestone 7B acceptance
+remains outstanding. Stage 3C (propagation animation) is explicitly NOT implemented — Stage 3B
+only prepares the small, reusable interfaces Stage 3C will consume. No animation framework, no
+new telemetry categories, no anti-entropy failure instrumentation, and no per-replica message
+counts were introduced, and no protocol, dependency, or infrastructure change was made.
+
+**Backend scope of the correction:** the original Stage 3B pass was entirely frontend
+(`internal/web/static`). The identity-resolution correction adds ONE narrow, read-only field to
+the existing authenticated cluster-view response — `identity_aliases`
+(`internal/web/cluster_view.go`). It exposes no dial address, introduces no new endpoint, and
+changes no transport, authentication, authorization, discovery, or epoch-fencing behavior. The
+telemetry aggregator and its wire contract are untouched.
+
+Stage 3B corrects three problems observed during the Stage 2 live verification and the
+Stage 3A review:
+
+1. The topology reordered every node when a DIFFERENT replica served the page, because the
+   local observer was sorted first. Unchanged membership therefore looked like a cluster
+   change.
+2. Telemetry producers do not share one peer-identity vocabulary, so the same logical peer
+   could appear under two spellings in the Detail column (the Stage 2 identity-vocabulary
+   caveat, documented under Stage 3 below).
+3. The full-width orange warning banner overwhelmed the interface during normal
+   bounded-history operation, so routine accounting and genuine collection failures carried
+   the same visual weight.
+
+**Stable topology:**
+
+- Node coordinates are a pure function of MEMBERSHIP ONLY: the identity-sorted order and the
+  node count. The observer, the response order, and the current selection take no part in the
+  ordering, so unchanged membership produces byte-identical coordinates.
+- Sorting uses a canonical key (trimmed, lowercased) with the raw identity as the tiebreaker,
+  so two rows that canonicalize to the same value still have a stable, response-independent
+  order.
+- The adaptive circular layout derives its radius from the actual node count and enforces a
+  minimum spacing on both the arc and the chord, well beyond ten replicas. There is no fixed
+  radius cap and the membership is never hardcoded to five replicas.
+- Selection, keyboard focus, zoom, and pan survive refreshes. An ordinary refresh preserves
+  the user's viewport exactly; a membership-SIZE change deliberately re-fits to the new
+  content (the documented, deterministic behavior), and focus is restored onto the re-created
+  node element.
+- Removing the selected replica clears the selection safely and returns the detail panel to
+  its empty state; it never leaves a phantom selection.
+- The observer is marked by a dashed ring in its own SVG layer beneath the nodes. It is never
+  a hit target, never replaces the node's own state color or state label, and the legend names
+  it as "the replica serving this page" — explicitly not a leader.
+- Observation edges (dashed lines from the observing replica to each successfully observed
+  peer) live in a layer under the nodes, are thinner and more transparent than the nodes, and
+  carry their `data-from` / `data-to` endpoints so the relationship is inspectable rather than
+  implied by geometry. They remain status observations, never gossip traffic.
+- Node state labels render in both appearances using a painted halo (`paint-order: stroke
+  fill`) instead of a hardcoded gray, and every node reports its ACTUAL state — the observer
+  included.
+
+**Visualization identity resolution:**
+
+Telemetry does not share one identity vocabulary: the anti-entropy engine keys its per-peer
+bookkeeping by the canonical pod identity once discovery has confirmed one, and falls back to
+the full DNS certificate identity before that (`peerKey` in `internal/antientropy`). Stage 3B
+maps those spellings to one canonical MEMBERSHIP identity for DISPLAY ONLY.
+
+**Evidence rule (corrected after architect review).** An identity is resolved from
+ESTABLISHED EVIDENCE ONLY, and there are exactly two kinds:
+
+1. an EXACT membership identity the current cluster view reports; and
+2. an EXPLICITLY ESTABLISHED ALIAS from the server's per-member mapping,
+   `ClusterView.identity_aliases`.
+
+The server derives that mapping in `buildIdentityAliases`
+(`internal/web/cluster_view.go`) from canonical identity information it already holds: each
+member's canonical identity combined with the configured peer certificate identity suffix by the
+same `peertls.ExpectedPeerDNSIdentity` the mTLS transport requires. Nothing else produces an
+alias — never a recorded event, never a dial address, never a request parameter, and never a
+prefix or suffix inference.
+
+**Nothing is inferred from a prefix or a suffix.** A unique dot-boundary prefix is NOT evidence
+of identity equivalence. When membership consists of short Pod identities, matching a recorded
+string against `"<member>."` is the prohibited first-label matching under another name: with
+`gossipgrid-1` in membership, `gossipgrid-1.other-namespace.svc.cluster.local` and
+`gossipgrid-1.unrelated.example` both stay `unresolved` and are never merged into `gossipgrid-1`.
+An earlier revision accepted a unique strict dot-boundary prefix; that rule was wrong and is
+replaced by the explicit mapping above.
+
+`resolveIdentity(raw)` returns `{input, canonical, status, candidates?}` with exactly these
+statuses:
+
+| Status | Meaning |
+| --- | --- |
+| `empty` | No identity was supplied. |
+| `no_basis` | No cluster membership has been observed yet, so there is nothing to resolve against. The recorded string is shown verbatim and NO alias is claimed. |
+| `exact` | The recorded string IS a membership identity (compared case-insensitively). |
+| `dns_alias` | The recorded string is an EXPLICITLY ESTABLISHED alias of exactly one member (`identity_aliases`). |
+| `ambiguous` | The recorded string is an established alias claimed by MORE THAN ONE member. Every claimant is reported; the identity is never resolved by guessing. |
+| `unresolved` | Neither a membership identity nor an established alias matches. Reported as unresolved, never merged into a peer, never turned into a topology node. |
+
+The contract's invariants:
+
+- Resolution uses only exact membership identities and the server's explicit alias mapping. No
+  prefix rule, no suffix strip, and no shared-first-label merge exists in the resolver.
+- Lookups are collision-safe and prototype-safe. Membership and alias indexes are
+  null-prototype maps compared with an own-property test, so inherited `Object.prototype` keys
+  such as `constructor` and `__proto__` resolve as `unresolved` when no corresponding member
+  exists — they are never read as membership identities through inheritance.
+- The server's alias derivation is injective (distinct canonical identities under one fixed
+  suffix cannot collide) and never emits an alias that would shadow a member identity. A
+  consumer must not rely on that proof: `ambiguous` remains a real status so ambiguous alias
+  information is reported rather than resolved by ordering luck.
+- Configured identity correspondence is NOT an observation. An alias says only that the server
+  configured these spellings to denote one member; it is never evidence that the member was
+  discovered, reached, or authenticated successfully. The row's own `observation_outcome` and
+  `discovery_state` remain the only observation evidence, and the resolution tooltip says so.
+- Recorded identities are never rewritten. The recorded spelling is always shown FIRST and the
+  resolution is appended only when it adds information
+  (`gossipgrid-1.gossipgrid-headless.gossipgrid.svc.cluster.local → gossipgrid-1`).
+- Members with no established alias are simply ABSENT from the mapping — a full dotted identity
+  gets no alias (appending the suffix would fabricate an identity nothing produces), and with no
+  configured suffix nobody gets one. Absence is the honest state, never "no alias needed".
+- The vocabulary is whatever membership the CURRENT cluster-view snapshot reports, rebuilt on
+  every successful load.
+- No topology node is ever invented from an event identity, and `positionOf()` returns `null`
+  for anything that is not a rendered member — including an `unresolved` identity and an
+  `ambiguous` one, whose owner is not established.
+- Certificate validation, authorization, epoch fencing, discovery behavior, and recorded-event
+  semantics are untouched: this is a display-layer concern only. No dial address is exposed and
+  no new endpoint is introduced.
+
+**Documented limitations of the resolver** (stated, not silently worked around): a peer that
+has LEFT the membership can only be `unresolved`, because the alias mapping is rebuilt from the
+current membership; a member that returns under a different spelling keeps only its current
+aliases. Both are honest outcomes; neither is resolved by inventing a suffix rule. The claimant
+list is truncated in the visible text (`a, b, +N more`) but the title attribute always names
+every claimant.
+
+**Telemetry interface refinements:**
+
+- The warning banner is replaced by a compact `<details>` disclosure. The ALWAYS-VISIBLE
+  summary line names the failure count and the failure kinds even while collapsed, so a
+  genuine operational problem is never hidden behind an extra click.
+- Every issue is classified into exactly one of two severities, and both classes are always
+  reported — only the emphasis and the summary differ. Nothing is dropped to make the panel
+  quieter:
+  - `failure` — collection disabled, a request/collection error, incomplete membership
+    observation, a stream restart, a reported history gap, forgotten collection state (the
+    loss-evidence guarantee itself is weakened), or a catch-up budget exhausted while more
+    retained history remained.
+  - `accounting` — routine consequences of the documented bounds: events the browser's bounded
+    history discarded, and older retained events a fresh snapshot intentionally omitted.
+- Persistent loss evidence is preserved: a gap or restart reported in an EARLIER round stays
+  reported even when a later page is clean, and survives a subsequent collection error.
+- Missing/unavailable replicas, recorder contention drops, capacity/age evictions, stream
+  restarts, reported history gaps, browser-discarded events, intentionally omitted historical
+  events, forgotten collection state, and retrieval progress/incomplete results all remain
+  visible.
+- Event-category filtering was added to BOTH the general-activity panel and the
+  selected-message panel. Each control owns an INDEPENDENT category set, and filtering is
+  PRESENTATION ONLY: it decides which rows are RENDERED and never removes an event from the
+  collected history, never changes a collection cursor, and never changes any completeness
+  accounting. The count line and the empty states state this explicitly.
+- The category vocabulary IS the documented telemetry Kind wire-string set plus `unknown` for
+  any kind the server has not documented, so an unexpected kind is never silently hidden and
+  there is no second vocabulary to keep in sync. An unset category defaults to VISIBLE.
+- The existing message-ID filter is preserved and composes with the category filter (both are
+  named in the count line and the empty state).
+- Selected-message retrieval and continuation controls are unchanged and unaffected by
+  filtering: a filtered panel still tracks, retrieves, and concludes identically.
+- Authority classifications are explained accessibly through a disclosure that states why
+  ordinary gossip-delivery and anti-entropy events report `unknown` authority: no epoch context
+  is established for those boundaries, so the panel reports unknown rather than claiming one.
+
+**Visual polish (no general redesign):** unified button spacing/alignment for Submit and
+Refresh, wrapping for long identifiers and lifecycle reasons, a more readable selected-replica
+detail panel, a compact telemetry control row, single-column responsive behavior on narrow
+screens, and visible keyboard focus states — all reusing the existing shared styles.
+
+**Frontend interface (prepared for Stage 3C):**
+
+`window.GossipGridTopology` (`apiVersion: 1`) exposes snapshot copies of exactly what the
+renderer draws — the same single model the SVG is built from, so exported coordinates can never
+drift from what is displayed:
+
+- `nodes()` — rendered nodes in render order: identity, x/y (SVG user units, centered at
+  0,0), radius, stateKey, outcome, lifecycleState, isLocal, isObserver, selected
+- `positionOf(identity)` — `{x, y}` for one identity, or `null` for a non-member (canonical,
+  case-insensitive; never invents a position, and never returns a coordinate for an `unresolved`
+  or `ambiguous` identity — an ambiguous identity's owner is not established)
+- `observer()` / `observerPosition()` — the identity the server reports as serving this view
+  and its coordinate (`null` when the observer is not a rendered member)
+- `edges()` — the observation relationships actually drawn, with identity endpoints AND
+  coordinates, so an animation layer never reverse-engineers them from geometry
+- `resolveIdentity(raw)` — the same resolver the Detail column uses, so Stage 3C correlates
+  events to topology nodes through ONE contract
+- `categories()` — the event-category vocabulary in display order
+
+It deliberately exposes no animation framework and no mutable state: callers cannot move a node
+or change the layout through it.
+
+**Test coverage:**
+
+The headless-Chrome behavioral suite was extended from 72 to 82 scenarios by Stage 3B and from
+82 to 84 by the identity-resolution correction. Those scenarios observe real browser behavior
+only (rendered SVG geometry, computed styles and layout, real CDP mouse input, and the bounded
+public interfaces) — no source-text assertions:
+
+- `topo.node_coordinates_do_not_depend_on_observer` — identical membership and response order
+  with a different observing replica moves the ring and nothing else; the observer is found by
+  flag, never by position; the observer keeps its own state color and label.
+- `topo.node_coordinates_do_not_depend_on_response_order` — three observation-completion
+  orders produce identical coordinates in the SVG AND through the exported interface, which
+  must agree with the drawn geometry exactly.
+- `topo.observation_edges_and_observer_marking_are_accurate` — edges exist only for
+  successfully observed peers, their endpoints are the real node centers, exactly one
+  concentric ring surrounds the observer without being a hit target, the SVG layer order puts
+  nodes last, edges are thinner and more transparent than nodes, and the legend never implies
+  leadership.
+- `topo.membership_change_preserves_selection_and_viewport` — selection, focus, and zoom
+  survive an ordinary refresh; a membership change re-fits and keeps the selection; removing
+  the selected replica clears it safely.
+- `ident.exact_membership_and_established_alias_resolve` — an exact membership identity renders
+  verbatim without an arrow; the server's explicitly established alias (the real chart-derived
+  certificate identity for `gossipgrid-1`, not an invention) resolves for display with the
+  recorded spelling shown first; the tooltip names the established evidence and states that it is
+  NOT an observation; the recorded value is preserved verbatim in the collected history; and no
+  topology node is invented for an alias.
+- `ident.unrelated_namespace_and_arbitrary_suffix_are_unresolved` — the exact identities the
+  architect reproduced (`gossipgrid-1.other-namespace.svc.cluster.local` and
+  `gossipgrid-1.unrelated.example`) plus a shared-first-label stranger all stay `unresolved`
+  with no canonical member and no candidates, render as `(unresolved)` with an explanation that
+  names the absence of prefix/suffix matching, are never merged, invent no topology node, and
+  leave a real membership identity resolving exactly in the same table.
+- `ident.missing_ambiguous_and_inherited_identities_are_not_guessed` — `no_basis` claims nothing
+  before any membership exists; with membership present but NO alias established, the correct
+  full DNS spelling stays `unresolved` rather than being reconstructed; an alias claimed by two
+  members is reported `ambiguous` with every claimant, resolves to no canonical member, and
+  returns no position for either claimant's coordinate; and inherited `Object.prototype` keys
+  (`constructor`, `__proto__`, `toString`, `hasOwnProperty`, `valueOf`, `isPrototypeOf`) resolve
+  as `unresolved` with no position instead of reading as membership identities.
+- `ident.departed_membership_stops_resolving` — an alias resolves while its member is present
+  and becomes `unresolved` after that member leaves, the surviving member is unaffected, and the
+  departed peer's recorded events are preserved verbatim rather than altered or dropped.
+- `tel.category_filter_is_presentation_only` — chips match the wire vocabulary and default to
+  visible; filtering changes rendered rows only, never the history, cursors, or accounting;
+  None/All and the composing message-ID filter are named correctly.
+- `tel.issue_summary_is_compact_and_details_expand` — the failure summary is genuinely visible
+  and compact while collapsed, the body is not rendered until expanded by a real click,
+  accounting-only issues carry no failure emphasis, and a clean observation shows no warning.
+- `tel.collection_failure_stays_visible_across_polls` — a later clean page never erases earlier
+  gap evidence, and a genuine collection failure is named in the always-visible summary and
+  keeps the earlier evidence in its expanded detail.
+- `selmsg.category_filter_never_changes_retrieval` — the two panels' filters are independent,
+  and a multi-page retrieval session with its budget exhausted and its continuation still
+  tracks, retrieves, and concludes identically while a display filter is active.
+
+The visual-acceptance screenshot tool gained a `/api/telemetry` stub endpoint and six new
+captures (telemetry activity with identity-resolved peers, the compact issue summary collapsed
+and expanded, narrow-screen and dark-theme telemetry, and the selected-message panel with its
+own independent category filter). All captures remain badged as synthetic fixture data.
+
+A computed-layout audit (`.qwen/work/scripts/m6b-stage3b-visual-audit.mjs`) complements the
+screenshots by measuring what the page actually computes rather than how it looks: page-level
+horizontal overflow, unintended element overflow, out-of-viewport painting, control spacing and
+wrapping, disclosure visibility and expansion, dark- and light-theme legibility, and real
+interaction. It renders the real embedded static assets in headless Chrome against the same
+synthetic fixtures in four configurations (desktop light, desktop light with collection
+failures, desktop dark, and a 390×844 narrow screen) plus a separate interaction pass.
+
+The audit found two genuine defects, both corrected.
+
+The first: the All and None category actions were separate flex items in the wrapping category
+row, so at 1280 px the chip row filled the first line and split the pair — All ended the first
+line at x=1146 while None wrapped alone onto the next line at x=73. They are now grouped in a
+non-wrapping `.tel-cats-actions` container so the pair moves as a unit; measured `sameLine: true`
+with All at x=73 and None at x=116 on the same y in all configurations.
+
+The second: the Messages Submit and Refresh buttons sit flush against each other. Submit belongs
+to the form and Refresh to the list, so the two action rows necessarily stack, but `.msg-form-actions`
+carried only a top margin, leaving a measured **0 px** gap between them (Submit's bottom edge at
+y=1687 coincided exactly with Refresh's top edge). `.msg-form-actions` now carries an 8 px bottom
+margin as well; measured gap 8 px on desktop and 7 px at 390 px wide (sub-pixel rounding), with
+both buttons sharing the same left edge.
+
+Measured results after those corrections: page-level horizontal overflow is zero in every
+configuration; the only elements reporting content wider than their box are the two SVG node
+labels (inside the SVG viewBox, not page overflow) and the visually-hidden filter help text;
+and the telemetry table sits in an intentional `overflow-x: auto` container, so on the narrow
+screen the 673 px table scrolls inside its 322 px container without widening the page. A
+dedicated long-identifier fixture — an over-long DNS peer identity, an over-long message ID,
+and a long lifecycle reason — produces zero overflowing elements, confirming those strings wrap
+rather than clip. The issue disclosure expands from 34 px to 154 px on a real click and returns
+to 34 px when collapsed. An unchecked category chip is visibly distinguished (opacity 1 → 0.55 plus
+line-through), a topology node is keyboard reachable with `role=button`, `tabindex=0`, an
+explicit `aria-label`, and a visible focus ring, and filtering to no matching events shows the
+filtered empty state while the count line keeps stating that collection is unaffected.
+
+**Remaining narrow-screen limitation (pre-existing, not introduced by Stage 3B):** the
+telemetry table's nowrap columns give the Time column roughly 270 px and the Detail column
+roughly 50 px at 390 px wide, which produces very tall rows (up to 173 px for a single row).
+The data stays reachable by horizontal scrolling and the page never overflows, but the column
+proportions are poor on a phone. That table CSS is untouched by Stage 3B, so it is recorded
+here as a known limitation rather than absorbed as unrequested scope.
 
 #### Stage 3 — Replication visualization
 
@@ -1024,6 +1350,20 @@ unavailable-outcome list was also corrected to mirror the server's classificatio
   changing the recorded identity now would alter the Stage 2 contract; Stage 3 correlation
   must canonicalize both spellings through the same identity canonicalization the cluster
   view uses for membership, and must never treat the two spellings as distinct peers.
+- **Addressed for visualization by Stage 3B (2026-12-07), identity resolution corrected after
+  architect review (2026-12-07):** the cluster view reports an explicit per-member alias mapping
+  (`identity_aliases`) derived from established canonical identity information, and the frontend
+  resolver canonicalizes both spellings to one membership identity for DISPLAY ONLY using that
+  mapping plus exact membership identities. Recorded identities, the Stage 2 wire contract,
+  certificate validation, authorization, discovery behavior, and epoch fencing are unchanged, and
+  an identity with no established evidence is reported `unresolved` rather than guessed. An
+  earlier revision resolved a DNS alias on a unique strict dot-boundary prefix match; that rule
+  was WRONG — with short Pod identities in membership it is the prohibited first-label matching
+  under another name, so `gossipgrid-1.other-namespace.svc.cluster.local` and
+  `gossipgrid-1.unrelated.example` would both have resolved to `gossipgrid-1`. Prefix and suffix
+  inference is gone entirely. Stage 3 correlation must reuse
+  `window.GossipGridTopology.resolveIdentity()` rather than inventing a second vocabulary; the
+  backend caveat itself (two spellings can be recorded for one peer) still stands.
 
 #### Stage 4 — Lifecycle and resilience visualization
 

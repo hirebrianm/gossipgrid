@@ -614,8 +614,12 @@
   // green like READY. Network failure (unreachable/incomplete, slate) is
   // visually distinct from a local authorization block (violet). The
   // legend in index.html mirrors this mapping exactly.
+  //
+  // There is deliberately NO observer-only color: node color encodes the
+  // observation/lifecycle state for EVERY replica including the observer, so
+  // giving the observer its own color would hide its own state. The observer
+  // is marked by a separate dashed ring instead (see cvRenderObserverMarks).
   var CV_COLORS = {
-    local: "#2563eb",
     ready: "#16a34a",
     degraded: "#d97706",
     recovery: "#dc2626",
@@ -625,6 +629,11 @@
     rejected: "#ea580c",
     notObserved: "#cbd5e1"
   };
+
+  var CV_NODE_RADIUS = 24;
+  // The observer ring sits just outside the node circle. It is a decoration
+  // in its own SVG layer, never a hit target.
+  var CV_OBSERVER_RING_RADIUS = CV_NODE_RADIUS + 7;
 
   var cvState = {
     data: null,
@@ -651,29 +660,36 @@
     inView: true
   };
 
-  function cvNodeColor(rv) {
-    if (rv.is_local) return CV_COLORS.local;
+  // cvNodeState returns the state KEY and COLOR for one replica. The key is
+  // the same CSS/legend vocabulary regardless of whether the replica is the
+  // observer, which is what lets the dark palette lighten the state TEXT
+  // without touching the documented stroke/legend color contract.
+  function cvNodeState(rv) {
     switch (rv.observation_outcome) {
       case "observed":
         var s = (rv.lifecycle_state || "").toUpperCase();
-        if (s === "READY") return CV_COLORS.ready;
-        if (s === "DEGRADED") return CV_COLORS.degraded;
-        if (s === "SYNCING") return CV_COLORS.degraded;
-        if (s === "RECOVERY_REQUIRED") return CV_COLORS.recovery;
-        if (s === "") return CV_COLORS.observedUnknown;
-        return CV_COLORS.degraded;
+        if (s === "READY") return { key: "ready", color: CV_COLORS.ready };
+        if (s === "DEGRADED") return { key: "degraded", color: CV_COLORS.degraded };
+        if (s === "SYNCING") return { key: "degraded", color: CV_COLORS.degraded };
+        if (s === "RECOVERY_REQUIRED") return { key: "recovery", color: CV_COLORS.recovery };
+        if (s === "") return { key: "observedUnknown", color: CV_COLORS.observedUnknown };
+        return { key: "degraded", color: CV_COLORS.degraded };
       case "unreachable":
       case "incomplete":
-        return CV_COLORS.unreachable;
+        return { key: "unreachable", color: CV_COLORS.unreachable };
       case "local_blocked":
-        return CV_COLORS.localBlocked;
+        return { key: "localBlocked", color: CV_COLORS.localBlocked };
       case "peer_rejected":
       case "invalid_response":
-        return CV_COLORS.rejected;
+        return { key: "rejected", color: CV_COLORS.rejected };
       default:
         // not_attempted, missing_discovery, or an unknown outcome.
-        return CV_COLORS.notObserved;
+        return { key: "notObserved", color: CV_COLORS.notObserved };
     }
+  }
+
+  function cvNodeColor(rv) {
+    return cvNodeState(rv).color;
   }
 
   function cvNodeLabel(rv) {
@@ -682,9 +698,11 @@
     return id;
   }
 
-  // cvStateLabel is the short label drawn inside the node circle.
+  // cvStateLabel is the short label drawn inside the node circle. It reports
+  // the replica's ACTUAL state for every replica, the observer included —
+  // the observer is marked by its ring, so its state label is never replaced
+  // by an "observer/local" caption that would hide the state.
   function cvStateLabel(rv) {
-    if (rv.is_local) return "LOCAL";
     if (rv.observation_outcome === "observed") {
       var s = (rv.lifecycle_state || "").toUpperCase();
       if (s === "RECOVERY_REQUIRED") return "RECOVERY";
@@ -703,31 +721,230 @@
     return map[rv.observation_outcome] || "UNKNOWN";
   }
 
-  // cvSortedReplicas returns the replicas in a deterministic,
-  // identity-based order: the local replica first, then all other members
-  // sorted by identity. Unchanged membership therefore produces an
-  // unchanged order and unchanged node positions — nodes never rotate or
-  // move merely because the backend returned observations in a different
-  // completion order.
+  // cvSortedReplicas returns the replicas in a deterministic order derived
+  // from replica identity ALONE. Unchanged membership therefore produces an
+  // unchanged order and unchanged node positions: nodes never rotate or move
+  // because the backend returned observations in a different completion
+  // order AND never because a different replica served the request.
+  //
+  // The observer must NOT take part in the ordering. Sorting the local
+  // replica first means a change of observer repositions every node even
+  // though membership is identical, which makes the diagram look as if the
+  // cluster changed. The observer is still visually marked (a ring) and its
+  // row is still the local row; only the coordinate assignment ignores it.
+  //
+  // The raw identity is the tiebreaker so two rows that canonicalize to the
+  // same value still have a stable, response-independent order.
   function cvSortedReplicas(data) {
     var replicas = ((data && data.replicas) || []).slice();
     replicas.sort(function (a, b) {
-      var al = a.is_local ? 1 : 0;
-      var bl = b.is_local ? 1 : 0;
-      if (al !== bl) return bl - al;
-      var ai = String(a.identity || "");
-      var bi = String(b.identity || "");
+      var ai = cvCanonicalKey(a.identity);
+      var bi = cvCanonicalKey(b.identity);
       if (ai < bi) return -1;
       if (ai > bi) return 1;
+      var ar = String((a && a.identity) || "");
+      var br = String((b && b.identity) || "");
+      if (ar < br) return -1;
+      if (ar > br) return 1;
       return 0;
     });
     return replicas;
   }
 
+  function cvCanonicalKey(identity) {
+    return String(identity == null ? "" : identity).trim().toLowerCase();
+  }
+
+  // --- Visualization identity resolution (Milestone 6B Stage 3B) ------------
+  //
+  // Telemetry producers do not share ONE identity vocabulary. The
+  // anti-entropy engine keys its per-peer bookkeeping — and therefore the
+  // peer identity recorded on its events — by the canonical pod identity
+  // once discovery has confirmed one, but falls back to the full DNS
+  // certificate identity before that (internal/antientropy peerKey). The
+  // same logical peer can therefore appear under two spellings depending on
+  // when the event was recorded.
+  //
+  // This resolves those spellings to one canonical MEMBERSHIP identity for
+  // DISPLAY ONLY. It never rewrites a recorded identity, never invents a
+  // topology node, never touches certificate validation, authorization,
+  // epoch fencing, or recorded-event semantics, and never merges identities
+  // merely because their first labels match.
+  //
+  // EVIDENCE RULE (corrected after architect review): resolution uses ONLY
+  // evidence the server explicitly established:
+  //   1. the exact membership identities the current cluster view reports, and
+  //   2. the server's explicit per-member alias mapping
+  //      (ClusterView.identity_aliases, built by the aggregator from the
+  //      canonical member identity plus the configured certificate identity
+  //      suffix — the very identity peertls.ExpectedPeerDNSIdentity
+  //      constructs for the mTLS transport).
+  //
+  // NOTHING is inferred from a prefix or a suffix. A unique dot-boundary
+  // prefix of a recorded string is NOT evidence of identity equivalence: when
+  // membership holds short Pod identities, "gossipgrid-1.anything" would
+  // otherwise resolve to gossipgrid-1, which is exactly the prohibited
+  // first-label matching under another name. An unrelated namespace
+  // ("gossipgrid-1.other-namespace.svc.cluster.local") or an arbitrary DNS
+  // suffix ("gossipgrid-1.unrelated.example") therefore resolves to
+  // UNRESOLVED, never to gossipgrid-1.
+  //
+  // Statuses:
+  //   empty      — no identity was supplied.
+  //   no_basis   — the cluster view has not supplied any membership identity
+  //                yet, so there is nothing to resolve against. The recorded
+  //                string is shown verbatim and NO alias is claimed.
+  //   exact      — the recorded string IS a membership identity (lowercased;
+  //                compared case-insensitively).
+  //   dns_alias  — the recorded string is an EXPLICITLY ESTABLISHED alias of
+  //                exactly one member (the server's identity_aliases mapping).
+  //   ambiguous  — the recorded string is an established alias claimed by
+  //                MORE THAN ONE member. Every claiming member is reported;
+  //                the identity is never resolved by guessing. The server's
+  //                derivation cannot produce this, so it is a defensive
+  //                contract: a consumer must never resolve ambiguous alias
+  //                information rather than report it.
+  //   unresolved — no membership identity and no established alias matches.
+  //                Reported as unresolved and never merged into a peer or
+  //                turned into a topology node.
+  //
+  // CORRESPONDENCE IS NOT AN OBSERVATION: an established alias says only that
+  // the server configured these spellings to denote one member. It is never
+  // evidence that the member was reached or authenticated successfully — the
+  // row's own observation outcome is the only observation evidence.
+  //
+  // LIMITATION (documented, not silently worked around): the vocabulary is
+  // whatever membership the CURRENT cluster view reports. A peer that has
+  // LEFT the membership can only be "unresolved", because the alias mapping is
+  // rebuilt from the current membership; a member that left and returned under
+  // a different spelling keeps its current aliases only. Both are honest
+  // outcomes; neither is resolved by inventing a suffix rule.
+
+  // cvIdentityModel holds the current resolution evidence. `members` is a
+  // NULL-PROTOTYPE map from canonical membership identity to true; `aliases`
+  // is a NULL-PROTOTYPE map from an established alias to the list of claiming
+  // member identities. Null prototypes are load-bearing, not stylistic: with
+  // an ordinary object literal, inherited Object.prototype properties such as
+  // "constructor" and "__proto__" would read as truthy and resolve as exact
+  // membership identities even though no such member exists.
+  var cvIdentityModel = { members: null, aliases: null, count: 0 };
+
+  function cvRebuildIdentityModel(data) {
+    // Object.create(null) so inherited Object.prototype keys can never be
+    // mistaken for membership or alias evidence.
+    var members = Object.create(null);
+    var aliases = Object.create(null);
+    var replicas = (data && data.replicas) || [];
+    var count = 0;
+    for (var i = 0; i < replicas.length; i++) {
+      var id = replicas[i] && replicas[i].identity;
+      var key = cvCanonicalKey(id);
+      if (key) { members[key] = true; count++; }
+    }
+    // The server's explicit per-member alias mapping. An alias claimed by
+    // more than one member is recorded as ambiguous rather than silently
+    // reduced to the last writer.
+    var aliasList = (data && data.identity_aliases) || [];
+    for (var j = 0; j < aliasList.length; j++) {
+      var entry = aliasList[j];
+      if (!entry) continue;
+      var owner = cvCanonicalKey(entry.identity);
+      if (!owner) continue;
+      var list = entry.aliases || [];
+      for (var k = 0; k < list.length; k++) {
+        var alias = cvCanonicalKey(list[k]);
+        if (!alias) continue;
+        if (!aliases[alias]) aliases[alias] = [];
+        if (aliases[alias].indexOf(owner) < 0) aliases[alias].push(owner);
+      }
+    }
+    cvIdentityModel = { members: members, aliases: aliases, count: count };
+  }
+
+  // cvOwn tests a key against a null-prototype map, so only an OWN key
+  // established by the server counts as evidence.
+  function cvOwn(map, key) {
+    return Object.prototype.hasOwnProperty.call(map, key);
+  }
+
+  function resolveIdentity(raw) {
+    var s = String(raw == null ? "" : raw).trim();
+    if (s === "") return { input: s, canonical: "", status: "empty" };
+    if (cvIdentityModel.count === 0) {
+      return { input: s, canonical: "", status: "no_basis" };
+    }
+    var lower = s.toLowerCase();
+    // (1) Exact membership identity.
+    if (cvOwn(cvIdentityModel.members, lower)) {
+      return { input: s, canonical: lower, status: "exact" };
+    }
+    // (2) Explicitly established alias — never a prefix or suffix guess.
+    if (cvOwn(cvIdentityModel.aliases, lower)) {
+      var claimants = cvIdentityModel.aliases[lower].slice().sort();
+      if (claimants.length === 1) {
+        return { input: s, canonical: claimants[0], status: "dns_alias" };
+      }
+      return { input: s, canonical: "", status: "ambiguous", candidates: claimants };
+    }
+    // (3) No established evidence: unresolved. The recorded string is kept
+    // verbatim and is never merged into a peer.
+    return { input: s, canonical: "", status: "unresolved" };
+  }
+
+  // cvFormatPeer renders one recorded peer identity for display. The
+  // RECORDED spelling is always shown first — it is the recorded evidence —
+  // and the resolution is appended only when it adds information.
+  function cvFormatPeer(raw) {
+    var r = resolveIdentity(raw);
+    switch (r.status) {
+      case "exact":
+        return { text: r.input, title: "", resolution: r };
+      case "dns_alias":
+        return {
+          text: r.input + " → " + r.canonical,
+          title: "Recorded under a spelling the server explicitly established as an alias of membership " +
+            "identity \"" + r.canonical + "\". Nothing was inferred from a prefix or a suffix: the " +
+            "cluster view maps this identity to that member directly. This is configured identity " +
+            "correspondence, NOT evidence that the peer was reached or authenticated successfully.",
+          resolution: r
+        };
+      case "ambiguous":
+        return {
+          text: r.input + " (ambiguous: " + cvListCandidates(r.candidates) + ")",
+          title: "This identity is an established alias of more than one membership identity (" +
+            r.candidates.join(", ") + "). The ambiguity is reported, never resolved by guessing.",
+          resolution: r
+        };
+      case "unresolved":
+        return {
+          text: r.input + " (unresolved)",
+          title: "Neither a current membership identity nor an explicitly established alias matches this " +
+            "recorded identity. It is shown exactly as recorded and is never merged into a peer, never " +
+            "matched by a shared prefix or suffix, and never shown as a topology node.",
+          resolution: r
+        };
+      case "no_basis":
+        return {
+          text: r.input,
+          title: "No cluster membership has been observed yet, so no alias resolution is claimed.",
+          resolution: r
+        };
+      default:
+        return { text: "", title: "", resolution: r };
+    }
+  }
+
+  function cvListCandidates(candidates) {
+    if (candidates.length <= 2) return candidates.join(", ");
+    return candidates.slice(0, 2).join(", ") + ", +" + (candidates.length - 2) + " more";
+  }
+
   // cvComputeLayout returns an adaptive circular layout centered at
   // (0,0). The radius is derived from the actual node count so adjacent
   // nodes keep a minimum spacing (minSpacing SVG units) well beyond ten
-  // replicas — there is no fixed radius cap.
+  // replicas — there is no fixed radius cap. Positions depend only on the
+  // index in the identity-sorted order, so they are a pure function of
+  // membership: independent of the observer and of the response order.
   function cvComputeLayout(count) {
     if (count <= 0) return { positions: [], radius: 0 };
     if (count === 1) return { positions: [{ x: 0, y: 0 }], radius: 0 };
@@ -748,10 +965,43 @@
     return { positions: positions, radius: radius };
   }
 
+  // cvTopologyModel computes the current coordinate model ONCE. It is the
+  // SINGLE SOURCE for both the SVG renderer and the public coordinate
+  // interface, so exported coordinates can never drift from what is drawn:
+  // the renderer draws exactly what this returns.
+  //
+  // Coordinates are a pure function of membership (identity-sorted order and
+  // count) — never of the observer, the response order, or the selection.
+  function cvTopologyModel() {
+    if (!cvState.data) return { nodes: [], observer: "", radius: 0 };
+    var replicas = cvSortedReplicas(cvState.data);
+    var layout = cvComputeLayout(replicas.length);
+    var observer = String(cvState.data.observer_id || "");
+    var nodes = replicas.map(function (rv, i) {
+      var st = cvNodeState(rv);
+      return {
+        rv: rv,
+        identity: String(rv.identity || ""),
+        x: layout.positions[i].x,
+        y: layout.positions[i].y,
+        radius: CV_NODE_RADIUS,
+        color: st.color,
+        stateKey: st.key,
+        outcome: String(rv.observation_outcome || ""),
+        lifecycleState: String(rv.lifecycle_state || ""),
+        isLocal: !!rv.is_local,
+        isObserver: !!rv.is_local,
+        selected: cvState.selected === rv.identity
+      };
+    });
+    return { nodes: nodes, observer: observer, radius: layout.radius };
+  }
+
   function cvRenderTopology() {
     var svg = document.getElementById("cv-topology");
     var nodesG = document.getElementById("cv-nodes");
     var edgesG = document.getElementById("cv-edges");
+    var marksG = document.getElementById("cv-observer-marks");
     if (!svg || !nodesG) return;
     // Remember which node (if any) has keyboard focus so focus can be
     // restored after the re-render; selection and focus survive refreshes.
@@ -762,94 +1012,116 @@
     }
     nodesG.innerHTML = "";
     if (edgesG) edgesG.innerHTML = "";
+    if (marksG) marksG.innerHTML = "";
     if (!cvState.data) return;
 
-    var replicas = cvSortedReplicas(cvState.data);
-    var layout = cvComputeLayout(replicas.length);
-    var positions = layout.positions;
+    var NS = "http://www.w3.org/2000/svg";
+    var model = cvTopologyModel();
+    var nodes = model.nodes;
 
-    // Draw edges: observation relationships from the local observer's
-    // perspective (a dashed line means "the local replica successfully
-    // observed this peer's status" — NOT gossip traffic; the caption below
-    // the diagram states this explicitly). Only successfully observed
-    // peers get an edge.
-    var localIdx = -1;
-    for (var i = 0; i < replicas.length; i++) {
-      if (replicas[i].is_local) { localIdx = i; break; }
+    // The observing replica is the row flagged is_local by the server. It is
+    // found by flag, never by position: position is observer-independent by
+    // design, so index 0 is NOT the observer.
+    var observerNode = null;
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].isLocal) { observerNode = nodes[i]; break; }
     }
-    if (edgesG && localIdx >= 0) {
-      for (var j = 0; j < replicas.length; j++) {
-        if (j === localIdx) continue;
-        var rv = replicas[j];
-        if (rv.observation_outcome !== "observed") continue;
-        var line = document.createElementNS("http://www.w3.org/2000/svg", "line");
-        line.setAttribute("x1", positions[localIdx].x);
-        line.setAttribute("y1", positions[localIdx].y);
-        line.setAttribute("x2", positions[j].x);
-        line.setAttribute("y2", positions[j].y);
-        line.setAttribute("stroke", "#94a3b8");
-        line.setAttribute("stroke-width", "1.5");
-        line.setAttribute("stroke-dasharray", "4,3");
-        line.setAttribute("opacity", "0.5");
+
+    // Draw edges: observation relationships from the observing replica's
+    // perspective (a dashed line means "this replica successfully observed
+    // that peer's status" — NOT gossip traffic; the caption below the
+    // diagram states this explicitly). Only successfully observed peers get
+    // an edge. Edges live in a layer UNDER the nodes so they stay visually
+    // subordinate, and carry their endpoints so the relationship is
+    // inspectable rather than implied by geometry alone.
+    if (edgesG && observerNode) {
+      for (var j = 0; j < nodes.length; j++) {
+        var n = nodes[j];
+        if (n.isLocal) continue;
+        if (n.outcome !== "observed") continue;
+        var line = document.createElementNS(NS, "line");
+        line.setAttribute("x1", String(observerNode.x));
+        line.setAttribute("y1", String(observerNode.y));
+        line.setAttribute("x2", String(n.x));
+        line.setAttribute("y2", String(n.y));
+        line.setAttribute("data-from", observerNode.identity);
+        line.setAttribute("data-to", n.identity);
         edgesG.appendChild(line);
       }
     }
 
-    // Draw nodes.
-    var NS = "http://www.w3.org/2000/svg";
-    replicas.forEach(function (rv, i) {
-      var pos = positions[i];
+    // Draw the observer marker: a dashed ring in its own layer beneath the
+    // nodes. It marks ONLY "this replica serves this page" — never a leader,
+    // and never a replacement for the node's own state color or state label.
+    if (marksG && observerNode) {
+      var ring = document.createElementNS(NS, "circle");
+      ring.setAttribute("class", "cv-observer-ring");
+      ring.setAttribute("cx", String(observerNode.x));
+      ring.setAttribute("cy", String(observerNode.y));
+      ring.setAttribute("r", String(CV_OBSERVER_RING_RADIUS));
+      ring.setAttribute("data-identity", observerNode.identity);
+      marksG.appendChild(ring);
+    }
+
+    // Draw nodes — exactly the model's nodes, at the model's coordinates.
+    nodes.forEach(function (n) {
+      var rv = n.rv;
       var g = document.createElementNS(NS, "g");
-      g.setAttribute("class", "cv-node");
+      g.setAttribute("class", "cv-node" + (n.isObserver ? " cv-node-observer" : ""));
       g.setAttribute("data-identity", rv.identity);
+      g.setAttribute("data-state", n.stateKey);
       g.setAttribute("tabindex", "0");
       g.setAttribute("role", "button");
+      g.setAttribute("aria-pressed", n.selected ? "true" : "false");
       g.setAttribute("aria-label", "Replica " + (rv.identity || "unknown") +
-        " (" + (rv.observation_outcome || "unknown") +
-        (rv.lifecycle_state ? ", " + rv.lifecycle_state : "") + ")");
+        " (" + (n.outcome || "unknown") +
+        (n.lifecycleState ? ", " + n.lifecycleState : "") + ")" +
+        (n.isObserver ? ", observer serving this page" : ""));
       g.style.cursor = "pointer";
 
       // <title> exposes the full identity on hover (long identities are
       // truncated in the visible label but remain inspectable).
       var titleEl = document.createElementNS(NS, "title");
-      titleEl.textContent = rv.identity || "unknown";
+      titleEl.textContent = (rv.identity || "unknown") +
+        (n.isObserver ? " — observer serving this page" : "");
       g.appendChild(titleEl);
 
       var circle = document.createElementNS(NS, "circle");
-      circle.setAttribute("cx", pos.x);
-      circle.setAttribute("cy", pos.y);
-      circle.setAttribute("r", "24");
-      circle.setAttribute("fill", cvNodeColor(rv));
+      circle.setAttribute("cx", String(n.x));
+      circle.setAttribute("cy", String(n.y));
+      circle.setAttribute("r", String(n.radius));
+      circle.setAttribute("fill", n.color);
       circle.setAttribute("fill-opacity", "0.15");
-      circle.setAttribute("stroke", cvNodeColor(rv));
+      circle.setAttribute("stroke", n.color);
       circle.setAttribute("stroke-width", "2");
-      if (rv.is_local) {
-        circle.setAttribute("stroke-width", "3");
-      }
-      if (cvState.selected === rv.identity) {
+      if (n.selected) {
         circle.setAttribute("stroke-width", "3.5");
       }
       g.appendChild(circle);
 
+      // Identity label. Fill and weight come from styles.css so the label
+      // stays legible in both appearances (a hardcoded gray does not).
       var text = document.createElementNS(NS, "text");
-      text.setAttribute("x", pos.x);
-      text.setAttribute("y", pos.y + 40);
+      text.setAttribute("class", "cv-node-label" + (n.isObserver ? " cv-node-observer-label" : ""));
+      text.setAttribute("x", String(n.x));
+      text.setAttribute("y", String(n.y + 40));
       text.setAttribute("text-anchor", "middle");
       text.setAttribute("font-size", "11");
-      text.setAttribute("fill", "#6b7280");
       text.setAttribute("font-family", "ui-monospace, 'SF Mono', Menlo, Consolas, monospace");
       text.textContent = cvNodeLabel(rv);
       g.appendChild(text);
 
       // State label inside the circle (explicit "UNKNOWN" when the state
-      // is not reported — never silently blank).
+      // is not reported — never silently blank). It reports the replica's
+      // own state even for the observer.
       var stateText = document.createElementNS(NS, "text");
-      stateText.setAttribute("x", pos.x);
-      stateText.setAttribute("y", pos.y + 4);
+      stateText.setAttribute("class", "cv-node-state");
+      stateText.setAttribute("x", String(n.x));
+      stateText.setAttribute("y", String(n.y + 4));
       stateText.setAttribute("text-anchor", "middle");
       stateText.setAttribute("font-size", "10");
       stateText.setAttribute("font-weight", "600");
-      stateText.setAttribute("fill", cvNodeColor(rv));
+      stateText.setAttribute("fill", n.color);
       stateText.textContent = cvStateLabel(rv);
       g.appendChild(stateText);
 
@@ -924,7 +1196,9 @@
     var rows = [
       ["Identity", val(rv.identity)],
       ["Node ID", val(rv.node_id)],
-      ["Local", rv.is_local ? "yes" : "no"],
+      // "Observer" states the actual fact (this replica serves this page)
+      // without implying any leadership role.
+      ["Observer", rv.is_local ? "yes — serves this page" : "no"],
       ["Expected", rv.is_expected ? "yes" : "no"],
       ["Unexpected", rv.is_unexpected ? "yes" : "no"],
       ["Discovery", val(rv.discovery_state)],
@@ -1069,6 +1343,10 @@
       if (!data) return;
       if (seq !== cvState.lastFetchSeq) return; // stale response: superseded
       cvState.data = data;
+      // The identity vocabulary for display resolution is whatever THIS
+      // snapshot's membership reports — rebuilt on every successful load so
+      // a changed membership changes what can be resolved.
+      cvRebuildIdentityModel(data);
       var overlay = document.getElementById("cv-topology-overlay");
       if (overlay) overlay.hidden = true; // dismiss the loading overlay
       cvUpdateSummary();
@@ -1377,6 +1655,10 @@
                         // re-snapshotted — the UI says so instead of
                         // claiming evicted events can never return.
     filter: "",         // lowercased message-ID substring filter
+    // Event-category filter state (PRESENTATION ONLY): a category is absent
+    // (enabled) or explicitly false (hidden). Never affects collection,
+    // retained history, cursors, or completeness accounting.
+    categories: {},
     requesting: false,
     abortCtrl: null,
     gen: 0,             // generation token: aborted loops bail out
@@ -1654,6 +1936,98 @@
     });
   }
 
+  // --- Event categories (Milestone 6B Stage 3B) -----------------------------
+  //
+  // The category vocabulary is the documented telemetry Kind wire strings
+  // (internal/telemetry Kind.String) plus "unknown" for any kind the server
+  // has not documented, so an unexpected kind is never silently hidden by a
+  // filter. Chips are labeled with the exact wire string shown in the Kind
+  // column: no second vocabulary to keep in sync.
+  //
+  // FILTERING IS PRESENTATION ONLY. A category set decides which rows are
+  // RENDERED. It never removes an event from telState.history or
+  // selMsgState.history, never changes a collection cursor, never changes
+  // the retained history, and never changes any completeness accounting.
+  var TEL_CATEGORIES = [
+    "message_local",
+    "gossip_delivery",
+    "gossip_inbound",
+    "antientropy",
+    "bootstrap",
+    "lifecycle",
+    "initial_sync",
+    "unknown"
+  ];
+
+  function telCategoryOf(ev) {
+    var k = String((ev && ev.kind) == null ? "" : ev.kind);
+    return TEL_CATEGORIES.indexOf(k) >= 0 ? k : "unknown";
+  }
+
+  // telCategoryEnabled is EXCLUSIVE-of-disabled: an unset category is
+  // enabled. A brand-new category therefore defaults to VISIBLE rather than
+  // silently filtered out.
+  function telCategoryEnabled(set, ev) {
+    return !set || set[telCategoryOf(ev)] !== false;
+  }
+
+  function telCategoriesAll(set) {
+    if (!set) return true;
+    for (var i = 0; i < TEL_CATEGORIES.length; i++) {
+      if (set[TEL_CATEGORIES[i]] === false) return false;
+    }
+    return true;
+  }
+
+  function telCategoriesNone(set) {
+    for (var i = 0; i < TEL_CATEGORIES.length; i++) {
+      if (set[TEL_CATEGORIES[i]] !== false) return false;
+    }
+    return true;
+  }
+
+  // telRenderCategoryFilter renders (or refreshes) one category chip row.
+  // Shared by the general-activity and selected-message panels so the two
+  // controls cannot drift apart. Each control owns an INDEPENDENT category
+  // set: filtering the general view must not hide the selected message's
+  // events, and vice versa.
+  function telRenderCategoryFilter(chipsId, set, onToggle) {
+    var host = document.getElementById(chipsId);
+    if (!host) return;
+    if (!host.childNodes.length) {
+      TEL_CATEGORIES.forEach(function (cat) {
+        var label = document.createElement("label");
+        label.className = "tel-cat";
+        var input = document.createElement("input");
+        input.type = "checkbox";
+        input.value = cat;
+        input.checked = set[cat] !== false;
+        input.setAttribute("data-category", cat);
+        input.setAttribute("aria-label", "Event category " + cat);
+        input.addEventListener("change", function () {
+          if (input.checked) { delete set[cat]; } else { set[cat] = false; }
+          onToggle();
+        });
+        label.appendChild(input);
+        label.appendChild(document.createTextNode(cat));
+        host.appendChild(label);
+      });
+    } else {
+      for (var i = 0; i < host.childNodes.length; i++) {
+        var input = host.childNodes[i].querySelector("input[data-category]");
+        if (!input) continue;
+        var cat = input.getAttribute("data-category");
+        input.checked = set[cat] !== false;
+      }
+    }
+  }
+
+  function telSetAllCategories(set, enabled) {
+    TEL_CATEGORIES.forEach(function (cat) {
+      if (enabled) { delete set[cat]; } else { set[cat] = false; }
+    });
+  }
+
   // setTelemetryFilter narrows (or, with an empty argument, clears) the
   // event list to events for one message ID. Used by the filter input and
   // automatically after a confirmed submission.
@@ -1718,13 +2092,30 @@
     set("tel-aggregated-at", "Aggregated: " + (d.aggregated_at || "unknown"));
   }
 
-  function telRenderWarning() {
-    var el = document.getElementById("tel-warning");
-    if (!el) return;
-    var warnings = [];
+  // telCollectIssues classifies every telemetry issue into ONE of two
+  // classes, so routine bounded-history accounting is never presented with
+  // the same weight as an actual collection failure:
+  //
+  //   failure    — a genuine operational problem: collection disabled, a
+  //                request/collection error, incomplete membership
+  //                observation, a stream restart, a reported history gap,
+  //                forgotten collection state (loss evidence no longer
+  //                tracked), or a catch-up budget exhausted while more
+  //                retained history remained.
+  //   accounting — routine consequence of the documented bounds: events the
+  //                browser's bounded history discarded, and older retained
+  //                events a fresh snapshot intentionally omitted.
+  //
+  // Both classes are always reported; only the emphasis and the compact
+  // summary differ. Nothing is dropped to make the panel quieter.
+  function telCollectIssues() {
+    var issues = [];
+    // `kind` is a short stable label for the compact summary line; `text` is
+    // the full explanation shown in the expanded details.
+    var add = function (severity, kind, text) { issues.push({ severity: severity, kind: kind, text: text }); };
     var d = telState.data;
     if (d && d.enabled === false) {
-      warnings.push("Telemetry collection is disabled on the local replica — no local events are being recorded; peers may still report their own events.");
+      add("failure", "collection disabled", "Telemetry collection is disabled on the local replica — no local events are being recorded; peers may still report their own events.");
     }
     // MEMBERSHIP observation gaps are reported distinctly from event-
     // history gaps: partial aggregation means the replica list does not
@@ -1735,7 +2126,7 @@
       if ((d.unavailable_count || 0) > 0) memberGaps.push(d.unavailable_count + " unavailable");
       if ((d.missing_count || 0) > 0) memberGaps.push(d.missing_count + " missing from discovery");
       if ((d.omitted_member_count || 0) > 0) memberGaps.push(d.omitted_member_count + " member row(s) omitted by the cap");
-      warnings.push("Incomplete membership observation: " + (memberGaps.join(", ") || "partial aggregation") +
+      add("failure", "incomplete membership", "Incomplete membership observation: " + (memberGaps.join(", ") || "partial aggregation") +
         " — the replica list does not necessarily cover the full membership. Event-history completeness is reported separately.");
     }
     if (d) {
@@ -1743,15 +2134,15 @@
         var p = rv && rv.telemetry;
         if (!p) return;
         if (p.stream_restarted) {
-          warnings.push("Event stream restarted for " + (rv.identity || "unknown") + "; earlier retained events belong to the previous stream.");
+          add("failure", "stream restart", "Event stream restarted for " + (rv.identity || "unknown") + "; earlier retained events belong to the previous stream.");
         }
         if (p.gap_before_cursor) {
-          warnings.push("History gap reported for " + (rv.identity || "unknown") + "; some retained events were not returned.");
+          add("failure", "history gap", "History gap reported for " + (rv.identity || "unknown") + "; some retained events were not returned.");
         }
       });
     }
     Object.keys(telState.restarted).forEach(function (id) {
-      warnings.push("Event stream identity changed for replica " + id + " since the previous observation (peer process restart); events from both streams are shown.");
+      add("failure", "stream restart", "Event stream identity changed for replica " + id + " since the previous observation (peer process restart); events from both streams are shown.");
     });
     // Persistent gap evidence: a gap reported in an EARLIER round stays
     // reported even when the current page is clean.
@@ -1762,38 +2153,89 @@
     });
     Object.keys(telState.gaps).forEach(function (id) {
       if (currentFlags[id]) return; // the current page already reports it
-      warnings.push("A history gap was reported for replica " + id +
+      add("failure", "history gap", "A history gap was reported for replica " + id +
         " during an earlier collection round; a later successful page does not erase that evidence.");
     });
     // Intentionally omitted older snapshot history: reported explicitly,
-    // never implied to be collected by forward cursors.
+    // never implied to be collected by forward cursors. This is a routine
+    // consequence of the server's bounded ring, not a collection failure.
     Object.keys(telState.omittedOlder).forEach(function (id) {
-      warnings.push("Replica " + id + ": the fresh snapshot intentionally omitted " +
+      add("accounting", "omitted older history", "Replica " + id + ": the fresh snapshot intentionally omitted " +
         telState.omittedOlder[id] + " older retained event(s) (has_more without a forward continuation cursor); " +
         "forward cursors never collect that history — it is reachable only by re-reading the stream incrementally from its beginning.");
     });
     // Forgotten collection state under bounded identity churn: accounted
     // for explicitly rather than claiming evicted events can never return.
+    // It is a FAILURE-class issue: the loss-evidence guarantee itself is
+    // weakened, and that must not read as ordinary bookkeeping.
     if (telState.forgotten > 0) {
-      warnings.push(telState.forgotten + " collection-state entry/entries were forgotten under bounded identity churn (cap " +
+      add("failure", "forgotten collection state", telState.forgotten + " collection-state entry/entries were forgotten under bounded identity churn (cap " +
         TEL_MAX_IDENTITIES + "); loss evidence for those identities is no longer tracked, and previously discarded events " +
         "MAY reappear if such an identity is re-snapshotted.");
     }
     if (telState.catchupPending) {
-      warnings.push("Incomplete history: the bounded catch-up budget was exhausted while at least one stream still reported more retained events. Collection continues from the per-source cursors on the next poll — the history shown is NOT the full stream.");
+      add("failure", "incomplete history", "Incomplete history: the bounded catch-up budget was exhausted while at least one stream still reported more retained events. Collection continues from the per-source cursors on the next poll — the history shown is NOT the full stream.");
     }
     if (telState.browserEvicted > 0) {
-      warnings.push(telState.browserEvicted + " event(s) were discarded by the browser's bounded history (" + TEL_MAX_HISTORY + " events) — older discarded events are not re-fetched; the server remains the source of truth.");
+      add("accounting", "browser-discarded events", telState.browserEvicted + " event(s) were discarded by the browser's bounded history (" + TEL_MAX_HISTORY + " events) — older discarded events are not re-fetched; the server remains the source of truth.");
     }
     if (telState.lastError) {
-      warnings.push(telState.lastError + (telState.data ? " Showing the last aggregated view." : ""));
+      add("failure", "collection error", telState.lastError + (telState.data ? " Showing the last aggregated view." : ""));
     }
-    if (warnings.length === 0) {
+    return issues;
+  }
+
+  // telRenderWarning renders the compact issue summary (Milestone 6B
+  // Stage 3B) inside the #tel-warning disclosure. The ALWAYS-VISIBLE summary
+  // line names the failure count and the failure kinds even while the
+  // details are collapsed, so a genuine collection problem is never hidden
+  // behind an extra click; routine accounting notes are summarized without
+  // the warning emphasis that used to fill the panel.
+  function telRenderWarning() {
+    var el = document.getElementById("tel-warning");
+    if (!el) return;
+    var issues = telCollectIssues();
+    if (issues.length === 0) {
       el.hidden = true;
-      el.textContent = "";
+      el.open = false;
+      var summaryText = document.getElementById("tel-warning-summary-text");
+      var body = document.getElementById("tel-warning-body");
+      if (summaryText) summaryText.textContent = "";
+      if (body) body.innerHTML = "";
       return;
     }
-    el.textContent = warnings.join(" ");
+    var failures = issues.filter(function (i) { return i.severity === "failure"; });
+    var accounting = issues.length - failures.length;
+    var kinds = {};
+    failures.forEach(function (i) { kinds[i.kind] = true; });
+    var kindList = Object.keys(kinds);
+    var summary = document.getElementById("tel-warning-summary-text");
+    if (summary) {
+      var parts = [];
+      if (failures.length > 0) {
+        parts.push(failures.length + " collection failure" + (failures.length === 1 ? "" : "s") +
+          (kindList.length ? " — " + cvListCandidates(kindList) : ""));
+      }
+      if (accounting > 0) {
+        parts.push(accounting + " history accounting note" + (accounting === 1 ? "" : "s"));
+      }
+      summary.textContent = "⚠ " + parts.join(" · ") + " (expand for detail)";
+    }
+    el.classList.toggle("tel-issues-failure", failures.length > 0);
+    var body2 = document.getElementById("tel-warning-body");
+    if (body2) {
+      body2.innerHTML = "";
+      issues.forEach(function (i) {
+        var li = document.createElement("li");
+        li.className = "tel-issue tel-issue-" + i.severity;
+        var tag = document.createElement("span");
+        tag.className = "tel-issue-tag";
+        tag.textContent = i.severity;
+        li.appendChild(tag);
+        li.appendChild(document.createTextNode(i.text));
+        body2.appendChild(li);
+      });
+    }
     el.hidden = false;
   }
 
@@ -1855,12 +2297,17 @@
 
   // telDetail renders the bounded per-event detail column: state
   // transition, peer, attempt, aggregate counts, and reason.
-  function telDetail(ev) {
+  //
+  // The peer identity is rendered through the visualization identity
+  // resolver: the RECORDED spelling is always shown first, and the resolved
+  // membership identity (or an honest ambiguous/unresolved marker) is
+  // appended. The recorded event itself is never rewritten.
+  function telDetail(ev, peer) {
     var parts = [];
     if (ev.prev_state || ev.new_state) {
       parts.push((ev.prev_state || "?") + " → " + (ev.new_state || "?"));
     }
-    if (ev.peer) parts.push("peer " + ev.peer);
+    if (ev.peer) parts.push("peer " + (peer || cvFormatPeer(ev.peer)).text);
     if (ev.attempt) parts.push("attempt " + ev.attempt);
     var c = ev.counts;
     if (c) {
@@ -1895,12 +2342,18 @@
     });
     var filter = telState.filter;
     var total = 0;
+    var shown = 0;
     tbody.innerHTML = "";
     for (var i = 0; i < rows.length && total < TEL_RENDER_MAX; i++) {
       var ev = rows[i].ev;
       var mid = String(ev.message_id || "");
       if (filter && mid.toLowerCase().indexOf(filter) === -1) continue;
+      // Event-category filtering is PRESENTATION ONLY: it skips rendering a
+      // row, never removes it from telState.history, its cursor, or any
+      // completeness accounting (see the count line below).
+      if (!telCategoryEnabled(telState.categories, ev)) continue;
       total++;
+      shown++;
       var tr = document.createElement("tr");
       function telCell(text, cls) {
         var td = document.createElement("td");
@@ -1910,7 +2363,26 @@
         return td;
       }
       telCell(formatTime(ev.timestamp), "tel-time");
-      telCell(telTruncate(rows[i].identity, 20), "tel-replica");
+      var replicaId = String(rows[i].identity || "");
+      var replicaRes = resolveIdentity(replicaId);
+      var replicaText = (replicaRes.status === "exact" || replicaRes.status === "dns_alias")
+        ? replicaRes.canonical : replicaId;
+      var replicaTd = telCell(telTruncate(replicaText, 20), "tel-replica");
+      if (replicaRes.status === "unresolved") {
+        replicaTd.textContent = telTruncate(replicaId, 20) + " (unresolved)";
+        replicaTd.title = "Neither a current membership identity nor an explicitly established alias " +
+          "matches this source. It is shown exactly as recorded and is never matched by a shared " +
+          "prefix or suffix.";
+      } else if (replicaRes.status === "ambiguous") {
+        replicaTd.textContent = telTruncate(replicaId, 20) + " (ambiguous)";
+        replicaTd.title = "This source identity is an established alias of more than one membership " +
+          "identity (" + replicaRes.candidates.join(", ") + "). The ambiguity is reported, never " +
+          "resolved by guessing.";
+      } else if (replicaRes.status === "dns_alias") {
+        replicaTd.title = "Recorded as \"" + replicaId + "\"; the cluster view explicitly establishes " +
+          "that spelling as an alias of membership identity \"" + replicaRes.canonical + "\". This is " +
+          "configured identity correspondence, not an observation.";
+      }
       telCell(String(ev.kind == null ? "unknown" : ev.kind), "tel-kind");
       telCell(String(ev.outcome == null ? "unknown" : ev.outcome), "tel-outcome");
       // The authority classification: current / historical / unknown /
@@ -1922,7 +2394,9 @@
         (ev.epoch_id ? " Recorded epoch: " + ev.epoch_id : "");
       var midTd = telCell(mid ? telTruncate(mid, 13) : "—", "tel-msgid");
       if (mid) midTd.title = mid; // the full ID stays inspectable on hover
-      telCell(telDetail(ev), "tel-detail");
+      var peer = ev.peer ? cvFormatPeer(ev.peer) : null;
+      var detailTd = telCell(telDetail(ev, peer), "tel-detail");
+      if (peer && peer.title) detailTd.title = peer.title;
       tbody.appendChild(tr);
     }
     if (empty) {
@@ -1930,9 +2404,9 @@
         empty.hidden = true;
       } else {
         empty.hidden = false;
-        empty.textContent = (telState.history.length === 0)
+        empty.textContent = telState.history.length === 0
           ? "No telemetry events collected yet."
-          : "No events match the current message ID filter.";
+          : "No events match " + telFilterDescription(filter, telState.categories) + ".";
       }
     }
     var countEl = document.getElementById("tel-event-count");
@@ -1941,9 +2415,35 @@
         (telState.browserEvicted > 0
           ? " · " + telState.browserEvicted + " discarded by the bounded history"
           : "") +
-        (filter ? " · filtered by message ID" : "") +
+        (filter || !telCategoriesAll(telState.categories)
+          ? " · " + shown + " shown, filtered by " +
+            telFilterShortDescription(filter, telState.categories) +
+            " (collection and retained history unaffected)"
+          : "") +
         (total >= TEL_RENDER_MAX ? " · showing first " + TEL_RENDER_MAX : "");
     }
+  }
+
+  // telFilterDescription names exactly which presentation filters are active,
+  // so the count line and the empty state never imply a filter that is not
+  // actually applied (and never claim a filter changed what is collected).
+  function telFilterDescription(messageIdFilter, categories) {
+    var parts = [];
+    if (messageIdFilter) parts.push("message ID");
+    if (!telCategoriesAll(categories)) parts.push("event category");
+    if (parts.length === 0) return "no filters";
+    if (parts.length === 1) return "the current " + parts[0] + " filter";
+    return "the current " + parts.join(" and ") + " filters";
+  }
+
+  // telFilterShortDescription is the bare filter list used inside the count
+  // line ("filtered by message ID"), where the surrounding sentence already
+  // says which filters are meant.
+  function telFilterShortDescription(messageIdFilter, categories) {
+    var parts = [];
+    if (messageIdFilter) parts.push("message ID");
+    if (!telCategoriesAll(categories)) parts.push("event category");
+    return parts.length ? parts.join(" and ") : "nothing";
   }
 
   function telRender() {
@@ -1971,6 +2471,35 @@
         telRenderEvents();
       });
     }
+    // Event-category filter (general activity). Presentation only.
+    telRenderCategoryFilter("tel-cats-chips", telState.categories, telRenderEvents);
+    var catsAllBtn = document.getElementById("tel-cats-all");
+    if (catsAllBtn) catsAllBtn.addEventListener("click", function () {
+      telSetAllCategories(telState.categories, true);
+      telRenderCategoryFilter("tel-cats-chips", telState.categories, telRenderEvents);
+      telRenderEvents();
+    });
+    var catsNoneBtn = document.getElementById("tel-cats-none");
+    if (catsNoneBtn) catsNoneBtn.addEventListener("click", function () {
+      telSetAllCategories(telState.categories, false);
+      telRenderCategoryFilter("tel-cats-chips", telState.categories, telRenderEvents);
+      telRenderEvents();
+    });
+    // Event-category filter (selected-message history). INDEPENDENT of the
+    // general-activity filter; presentation only.
+    telRenderCategoryFilter("selmsg-cats-chips", selMsgState.categories, telRenderSelectedMessage);
+    var selCatsAllBtn = document.getElementById("selmsg-cats-all");
+    if (selCatsAllBtn) selCatsAllBtn.addEventListener("click", function () {
+      telSetAllCategories(selMsgState.categories, true);
+      telRenderCategoryFilter("selmsg-cats-chips", selMsgState.categories, telRenderSelectedMessage);
+      telRenderSelectedMessage();
+    });
+    var selCatsNoneBtn = document.getElementById("selmsg-cats-none");
+    if (selCatsNoneBtn) selCatsNoneBtn.addEventListener("click", function () {
+      telSetAllCategories(selMsgState.categories, false);
+      telRenderCategoryFilter("selmsg-cats-chips", selMsgState.categories, telRenderSelectedMessage);
+      telRenderSelectedMessage();
+    });
     // Stage 3A: selected-message controls.
     var retrieveBtn = document.getElementById("selmsg-retrieve");
     // "Retrieve history" always starts a FRESH session (resume=false).
@@ -2081,7 +2610,11 @@
     // is what bounds retrieval bookkeeping across membership churn: a stale
     // session is discarded wholesale on selection change, and a fresh
     // session never inherits entries from a previous one.
-    retrieveSession: null
+    retrieveSession: null,
+    // Event-category filter for THIS panel only (PRESENTATION ONLY). It is
+    // independent of the general-activity filter and never affects
+    // retrieval, cursors, retained history, or completeness accounting.
+    categories: {}
   };
 
   // selMsgSelect selects a message ID for dedicated history tracking.
@@ -2669,6 +3202,10 @@
       var shown = 0;
       for (var i = 0; i < rows.length && shown < renderMax; i++) {
         var ev = rows[i].ev;
+        // PRESENTATION ONLY: the panel's category filter skips rendering a
+        // row; it never removes it from selMsgState.history, from a
+        // retrieval cursor, or from the completeness conclusion.
+        if (!telCategoryEnabled(selMsgState.categories, ev)) continue;
         var tr = document.createElement("tr");
         function selCell(text, cls) {
           var td = document.createElement("td");
@@ -2678,22 +3215,49 @@
           return td;
         }
         selCell(formatTime(ev.timestamp), "tel-time");
-        selCell(telTruncate(rows[i].identity, 20), "tel-replica");
+        var selReplicaId = String(rows[i].identity || "");
+        var selReplicaRes = resolveIdentity(selReplicaId);
+        var selReplicaTd = selCell(telTruncate(
+          (selReplicaRes.status === "exact" || selReplicaRes.status === "dns_alias")
+            ? selReplicaRes.canonical : selReplicaId, 20), "tel-replica");
+        if (selReplicaRes.status === "unresolved") {
+          selReplicaTd.textContent = telTruncate(selReplicaId, 20) + " (unresolved)";
+          selReplicaTd.title = "Neither a current membership identity nor an explicitly established " +
+            "alias matches this source. It is shown exactly as recorded and is never matched by a " +
+            "shared prefix or suffix.";
+        } else if (selReplicaRes.status === "ambiguous") {
+          selReplicaTd.textContent = telTruncate(selReplicaId, 20) + " (ambiguous)";
+          selReplicaTd.title = "This source identity is an established alias of more than one " +
+            "membership identity (" + selReplicaRes.candidates.join(", ") + "). The ambiguity is " +
+            "reported, never resolved by guessing.";
+        }
         selCell(String(ev.kind == null ? "unknown" : ev.kind), "tel-kind");
         selCell(String(ev.outcome == null ? "unknown" : ev.outcome), "tel-outcome");
         var authState = telClassifyAuthority(ev, telState.data && telState.data.authority);
         var authTd = selCell(TEL_AUTH_LABELS[authState], "tel-authority " + TEL_AUTH_CLASSES[authState]);
         authTd.title = TEL_AUTH_TITLES[authState];
-        selCell(telDetail(ev), "tel-detail");
+        var selPeer = ev.peer ? cvFormatPeer(ev.peer) : null;
+        var selDetailTd = selCell(telDetail(ev, selPeer), "tel-detail");
+        if (selPeer && selPeer.title) selDetailTd.title = selPeer.title;
         historyEl.appendChild(tr);
         shown++;
       }
     }
     if (emptyEl) {
-      emptyEl.hidden = selMsgState.history.length > 0;
-      emptyEl.textContent = selMsgState.history.length === 0
-        ? "No events collected for this message yet. This does NOT mean the message was never propagated — events may still be in server-side retained history. Use Retrieve history to search."
-        : "";
+      var selTotal = selMsgState.history.length;
+      var selRendered = historyEl ? historyEl.childNodes.length : 0;
+      if (selTotal === 0) {
+        emptyEl.hidden = false;
+        emptyEl.textContent = "No events collected for this message yet. This does NOT mean the message was never propagated — events may still be in server-side retained history. Use Retrieve history to search.";
+      } else if (selRendered === 0) {
+        emptyEl.hidden = false;
+        emptyEl.textContent = "No events match " +
+          telFilterDescription("", selMsgState.categories) + ". " + selTotal +
+          " event(s) are still tracked for this message — filtering changes only what is displayed.";
+      } else {
+        emptyEl.hidden = true;
+        emptyEl.textContent = "";
+      }
     }
 
     var session = selMsgState.retrieveSession;
@@ -2710,6 +3274,9 @@
         parts.push("Retrieved " + session.pagesDone + " page(s), " + session.requestsDone + " request(s).");
       }
       parts.push(selMsgState.history.length + " event(s) tracked");
+      if (!telCategoriesAll(selMsgState.categories)) {
+        parts.push("display filtered by category (tracked history and retrieval unaffected)");
+      }
       if (selMsgState.browserEvicted > 0) {
         parts.push(selMsgState.browserEvicted + " discarded by bounded history");
       }
@@ -2766,6 +3333,101 @@
 
   // --- Bounded public interfaces (Stage 3 preparation) ---------------------
   //
+  // window.GossipGridTopology is the small, reusable TOPOLOGY-COORDINATE
+  // interface prepared for Stage 3C (propagation animation). It exposes
+  // snapshot copies of exactly what the renderer draws — the same
+  // cvTopologyModel the SVG is built from — so an animation layer can place
+  // overlays on real node coordinates without reimplementing or guessing the
+  // layout. It deliberately exposes NO animation framework and no mutable
+  // state: callers cannot move a node or change the layout through it.
+  //
+  // resolveIdentity is the same visualization identity resolver the Detail
+  // column uses, so Stage 3C correlates events to topology nodes through one
+  // contract instead of inventing a second one.
+  window.GossipGridTopology = {
+    apiVersion: 1,
+    // nodes returns an independent snapshot of the rendered nodes in render
+    // order: identity, x/y (SVG user units, centered at 0,0), radius,
+    // stateKey, outcome, lifecycleState, isLocal, isObserver, selected.
+    nodes: function () {
+      return cvTopologyModel().nodes.map(function (n) {
+        return {
+          identity: n.identity, x: n.x, y: n.y, radius: n.radius,
+          stateKey: n.stateKey, outcome: n.outcome,
+          lifecycleState: n.lifecycleState, isLocal: n.isLocal,
+          isObserver: n.isObserver, selected: n.selected
+        };
+      });
+    },
+    // positionOf returns {x, y} for one identity, or null when the identity
+    // is not an EXACT rendered member of the current topology. It never
+    // invents a position and never resolves by inference:
+    //   - an unresolved identity (no membership identity, no established
+    //     alias) returns null;
+    //   - an AMBIGUOUS identity returns null even though its candidates are
+    //     members — picking one would report a misleading position for an
+    //     identity whose owner is not established;
+    //   - an inherited Object.prototype key such as "constructor" or
+    //     "__proto__" matches nothing, because membership is compared against
+    //     the rendered node list rather than a prototype-bearing map.
+    // An explicitly established alias may be resolved to its member identity
+    // first via resolveIdentity() when a caller genuinely wants the member's
+    // coordinate; this function reports the position of a RENDERED MEMBER.
+    positionOf: function (identity) {
+      var key = cvCanonicalKey(identity);
+      if (key === "") return null;
+      var nodes = cvTopologyModel().nodes;
+      for (var i = 0; i < nodes.length; i++) {
+        if (cvCanonicalKey(nodes[i].identity) === key) return { x: nodes[i].x, y: nodes[i].y };
+      }
+      return null;
+    },
+    // observer returns the identity the server reports as serving this view
+    // ("" when unknown), and observerPosition its coordinate (null when the
+    // observer is not a rendered member).
+    observer: function () {
+      var m = cvTopologyModel();
+      return m.observer;
+    },
+    observerPosition: function () {
+      var m = cvTopologyModel();
+      for (var i = 0; i < m.nodes.length; i++) {
+        if (m.nodes[i].isLocal) return { x: m.nodes[i].x, y: m.nodes[i].y };
+      }
+      return null;
+    },
+    // edges returns the observation relationships actually drawn: from the
+    // observer to each successfully observed peer. Endpoints are identities,
+    // so an animation layer never has to reverse-engineer them from geometry.
+    edges: function () {
+      var m = cvTopologyModel();
+      var observer = null;
+      for (var i = 0; i < m.nodes.length; i++) {
+        if (m.nodes[i].isLocal) { observer = m.nodes[i]; break; }
+      }
+      if (!observer) return [];
+      var out = [];
+      m.nodes.forEach(function (n) {
+        if (n.isLocal) return;
+        if (n.outcome !== "observed") return;
+        out.push({ from: observer.identity, to: n.identity, x1: observer.x, y1: observer.y, x2: n.x, y2: n.y });
+      });
+      return out;
+    },
+    // resolveIdentity resolves one recorded identity string against the
+    // CURRENT membership vocabulary (see the resolver contract above). It
+    // never mutates the recorded value and never invents a member.
+    resolveIdentity: function (raw) {
+      var r = resolveIdentity(raw);
+      return {
+        input: r.input, canonical: r.canonical, status: r.status,
+        candidates: r.candidates ? r.candidates.slice() : []
+      };
+    },
+    // categories lists the event-category vocabulary in display order.
+    categories: function () { return TEL_CATEGORIES.slice(); }
+  };
+
   // window.GossipGridTelemetry is the reliable event-history interface
   // prepared for Stage 3 (propagation animation) and the behavioral test
   // suite. It exposes SNAPSHOT COPIES only — callers can never mutate

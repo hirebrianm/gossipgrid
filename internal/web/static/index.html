@@ -45,10 +45,14 @@
       <div class="cv-warning" id="cv-warning" hidden></div>
       <div class="cluster-view-body">
         <div class="cluster-topology-container" id="cv-topology-container">
+          <!-- Layer order is significant: observation edges and the observer
+               marker are drawn UNDER the nodes so nodes stay visually
+               dominant. -->
           <svg id="cv-topology" role="img" aria-label="Cluster topology diagram"
                viewBox="0 0 800 400" preserveAspectRatio="xMidYMid meet">
-            <g id="cv-nodes"></g>
             <g id="cv-edges"></g>
+            <g id="cv-observer-marks"></g>
+            <g id="cv-nodes"></g>
           </svg>
           <div class="cv-topology-overlay" id="cv-topology-overlay" hidden>
             <span id="cv-overlay-text">Loading…</span>
@@ -60,9 +64,12 @@
       </div>
       <p class="cv-caption">Interact: click or press Enter/Space on a node to inspect it; drag to pan;
         scroll or use +/− to zoom; “Fit view” frames the current membership. Dashed lines show status
-        observations made by the local replica — they are not gossip traffic.</p>
+        observations made by the replica serving this page — they are not gossip traffic. The dashed ring
+        marks that serving replica (the observer): it identifies the viewpoint, not a leader, and every
+        replica can be the observer. Node positions are derived from replica identity alone, so they do
+        not shift when the observer or the response order changes.</p>
       <div class="cluster-view-legend" id="cv-legend">
-        <span class="cv-legend-item"><span class="cv-dot local"></span> Local</span>
+        <span class="cv-legend-item"><span class="cv-ring"></span> Observer (serves this page)</span>
         <span class="cv-legend-item"><span class="cv-dot ready"></span> Ready</span>
         <span class="cv-legend-item"><span class="cv-dot degraded"></span> Syncing / Degraded</span>
         <span class="cv-legend-item"><span class="cv-dot recovery"></span> Recovery required</span>
@@ -78,11 +85,22 @@
     <div class="panel telemetry-panel" id="telemetry-panel">
       <div class="cluster-view-header">
         <h2>Telemetry — recent events</h2>
-        <div class="cluster-view-controls">
-          <label class="tel-filter-label" for="tel-filter">Message ID filter</label>
-          <input type="text" id="tel-filter" class="tel-filter-input" placeholder="filter events by message ID">
+        <div class="cluster-view-controls tel-controls">
+          <label class="tel-filter-label" for="tel-filter">Message ID</label>
+          <input type="text" id="tel-filter" class="tel-filter-input" placeholder="filter by message ID"
+                 aria-describedby="tel-filter-help">
+          <span id="tel-filter-help" class="visually-hidden">Narrows the displayed events to one message. It never changes what is collected or retained.</span>
           <button type="button" id="tel-refresh" class="btn btn-secondary">Refresh</button>
         </div>
+      </div>
+      <div class="tel-cats" id="tel-cats" role="group" aria-label="Event category filter for general activity">
+        <span class="tel-cats-label">Categories</span>
+        <span class="tel-cats-chips" id="tel-cats-chips"></span>
+        <span class="tel-cats-actions">
+          <button type="button" class="btn btn-telcat btn-secondary" id="tel-cats-all">All</button>
+          <button type="button" class="btn btn-telcat btn-secondary" id="tel-cats-none">None</button>
+        </span>
+        <span class="tel-cats-note" id="tel-cats-note">Presentation only — collection, retained history, cursors, and completeness accounting are unaffected.</span>
       </div>
       <div class="cluster-view-summary" id="tel-summary">
         <span class="cv-summary-item" id="tel-availability">Telemetry: loading…</span>
@@ -92,7 +110,14 @@
         <span class="cv-summary-item" id="tel-gaps">…</span>
         <span class="cv-summary-item" id="tel-aggregated-at">…</span>
       </div>
-      <div class="cv-warning" id="tel-warning" hidden></div>
+      <!-- Compact issue summary with expandable details (Stage 3B). This is a
+           disclosure, not an overlay: the topology and its controls stay usable,
+           and the always-visible summary line keeps genuine collection failures
+           named even while the details are collapsed. -->
+      <details class="tel-issues" id="tel-warning" hidden>
+        <summary id="tel-warning-summary"><span id="tel-warning-summary-text"></span></summary>
+        <ul class="tel-issues-body" id="tel-warning-body"></ul>
+      </details>
       <div class="panel-meta" id="tel-event-count"></div>
       <div class="tel-event-container">
         <table class="tel-table">
@@ -111,13 +136,41 @@
         </table>
         <div class="empty" id="tel-empty" hidden>No telemetry events collected yet.</div>
       </div>
+      <details class="tel-help">
+        <summary>What the columns mean</summary>
+        <div class="tel-help-body">
+          <p><strong>Replica</strong> is the replica whose event stream the row came from. <strong>Kind</strong>
+            is the recording boundary (message acceptance, gossip delivery, gossip receipt, anti-entropy,
+            bootstrap, lifecycle transition, initial sync). <strong>Detail</strong> keeps the identity exactly
+            as the recording replica recorded it; when that spelling is a known alias of a membership
+            identity the resolved identity is appended, and an identity that cannot be resolved is labelled
+            rather than merged into a guessed peer.</p>
+          <p><strong>Authority</strong> classifies the cluster/epoch context the event was recorded under:</p>
+          <ul>
+            <li><span class="tel-auth-current">current</span> — recorded under the context established right now.</li>
+            <li><span class="tel-auth-historical">historical</span> — recorded under a different (usually earlier)
+              context. Still inspectable, but never evidence of current-epoch propagation.</li>
+            <li><span class="tel-auth-unknown">unknown</span> — lifecycle protection is on, but this event carries
+              no authority context.</li>
+            <li><span class="tel-auth-disabled">no lifecycle</span> — lifecycle protection is disabled, so no
+              authority context exists at all.</li>
+          </ul>
+          <p><strong>Why ordinary gossip and anti-entropy events usually report unknown authority.</strong> An
+            authority context is only recorded where the code has an actual, coherent authorization decision to
+            attribute it to — peer request authorization, message admission, and the bootstrap pinned target.
+            Ordinary gossip delivery and anti-entropy transfer run on the engine's own schedule and are not
+            bound to one authorization decision, so they deliberately record <em>no</em> cluster/epoch rather
+            than borrowing the replica's cached published metadata. Recording a borrowed epoch would make an
+            event look like it was authorized under that epoch when it was not. Unknown stays unknown: it is
+            never retroactively relabeled once a context becomes available.</p>
+          <p><strong>Filtering</strong> (message ID and category) changes only which rows are displayed. It never
+            changes what is collected, what history is retained, the incremental cursors, or the completeness
+            accounting reported above.</p>
+        </div>
+      </details>
       <p class="cv-caption">Events are collected by each replica and observed from peers over peer mTLS.
-        The list is a bounded browser-side history (deduplicated by stream and sequence); filtering by
-        message ID narrows the view to one message's events. Availability gaps and stream restarts are
-        reported explicitly, never hidden. Each event's authority column distinguishes current-authority
-        activity from historical-authority activity, unknown authority, and lifecycle-disabled operation —
-        historical events remain inspectable but are never presented as evidence of current-epoch
-        propagation.</p>
+        The list is a bounded browser-side history (deduplicated by stream and sequence). Availability gaps
+        and stream restarts are reported explicitly, never hidden.</p>
 
       <!-- Selected-Message History (Milestone 6B Stage 3A) -->
       <div id="selmsg-container" class="selmsg-container" hidden>
@@ -128,6 +181,13 @@
             <button type="button" id="selmsg-continue" class="btn btn-secondary" hidden title="Continue retrieval (budget was exhausted)">Continue</button>
             <button type="button" id="selmsg-deselect" class="btn btn-secondary" title="Return to general activity view">Back to general</button>
           </div>
+        </div>
+        <div class="tel-cats" id="selmsg-cats" role="group" aria-label="Event category filter for this message's history">
+          <span class="tel-cats-label">Categories</span>
+          <span class="tel-cats-chips" id="selmsg-cats-chips"></span>
+          <button type="button" class="btn btn-telcat btn-secondary" id="selmsg-cats-all">All</button>
+          <button type="button" class="btn btn-telcat btn-secondary" id="selmsg-cats-none">None</button>
+          <span class="tel-cats-note">Presentation only — retrieval, cursors, and completeness accounting are unaffected.</span>
         </div>
         <div id="selmsg-progress" class="panel-meta" hidden></div>
         <div id="selmsg-incomplete" class="cv-warning" hidden></div>
@@ -164,9 +224,11 @@
           <form id="msg-form" class="form-row">
             <label for="msg-body">Submit a message</label>
             <textarea id="msg-body" name="body" rows="3" maxlength="4096" placeholder="Message body (max 4096 bytes)"></textarea>
-            <button type="submit" id="msg-submit" class="btn btn-primary">Submit</button>
+            <div class="msg-form-actions">
+              <button type="submit" id="msg-submit" class="btn btn-primary">Submit</button>
+            </div>
           </form>
-          <div class="form-row" style="display:flex; gap:8px;">
+          <div class="msg-list-actions">
             <button type="button" id="msg-refresh" class="btn btn-secondary">Refresh</button>
           </div>
           <ul class="msg-list" id="msg-list"></ul>

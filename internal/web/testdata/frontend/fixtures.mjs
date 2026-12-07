@@ -42,6 +42,32 @@ export function remoteReplica(identity, extra = {}) {
   }, extra);
 }
 
+// The peer certificate identity suffix used by these fixtures. It matches the
+// value the Helm chart derives for the canonical deployment
+// (deploy/helm/gossipgrid/templates/_helpers.tpl: "<peerService>.<namespace>.
+// svc.<clusterDomain>" → "gossipgrid-headless.gossipgrid.svc.cluster.local"),
+// so the fixture aliases are the identities the real server would report
+// rather than invented ones.
+export const CV_IDENTITY_SUFFIX = "gossipgrid-headless.gossipgrid.svc.cluster.local";
+
+// cvIdentityAliases mirrors the server's buildIdentityAliases
+// (internal/web/cluster_view.go): for each member whose canonical identity is
+// a SHORT pod name (no dot), the single established alias is
+// peertls.ExpectedPeerDNSIdentity(identity, suffix) = identity + "." + suffix.
+// A dotted canonical identity gets NO alias, and members with no alias are
+// absent from the mapping — the fixture must not claim more than the server
+// would.
+export function cvIdentityAliases(ids, suffix = CV_IDENTITY_SUFFIX) {
+  const normalized = String(suffix || "").trim().toLowerCase().replace(/\.$/, "");
+  if (!normalized) return [];
+  const out = [];
+  for (const id of ids) {
+    if (!id || String(id).includes(".")) continue;
+    out.push({ identity: id, aliases: [id + "." + normalized] });
+  }
+  return out;
+}
+
 export function cvFixture(replicas, extra = {}) {
   const ids = replicas.map((r) => r.identity);
   const outcome = (r) => r.observation_outcome;
@@ -73,6 +99,7 @@ export function cvFixture(replicas, extra = {}) {
     discovered_peer_count: replicas.filter((r) => ["discovered", "unexpected"].includes(r.discovery_state)).length,
     partial_aggregation: replicas.some((r) => outcome(r) !== "observed"),
     epoch_consistency: "consistent",
+    identity_aliases: cvIdentityAliases(ids),
     replicas,
   }, extra);
 }

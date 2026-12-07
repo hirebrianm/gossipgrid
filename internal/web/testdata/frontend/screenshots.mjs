@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// GossipGrid frontend visual-acceptance screenshot tool (Milestone 6B Stage 1).
+// GossipGrid frontend visual-acceptance screenshot tool (Milestone 6B Stage 1,
+// extended for Stage 3B).
 //
-// Captures the nine acceptance scenarios of real headless Chrome rendering
-// the REAL static assets (internal/web/static) against SYNTHETIC fixture
-// data. Every screenshot is badged "SYNTHETIC FIXTURE DATA" so it can never
-// be mistaken for a live-cluster observation.
+// Captures the acceptance scenarios of real headless Chrome rendering the
+// REAL static assets (internal/web/static) against SYNTHETIC fixture data.
+// Every screenshot is badged "SYNTHETIC FIXTURE DATA" so it can never be
+// mistaken for a live-cluster observation.
 //
 // Zero npm dependencies: Node >= 22 built-ins plus the DevTools protocol.
 // Prerequisites: node, google-chrome/chromium (CHROME_PATH /
@@ -17,7 +18,10 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { CDP, findChrome, launchChrome, openPage, sleep } from "./cdp.mjs";
-import { cvFixture, healthy5, localReplica, remoteReplica } from "./fixtures.mjs";
+import {
+  cvFixture, healthy5, localReplica, remoteReplica,
+  telEvent, telPage, telReplica, telView,
+} from "./fixtures.mjs";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const staticDir = join(scriptDir, "..", "..", "static");
@@ -107,9 +111,64 @@ const bigFixture = () => {
   return cvFixture(reps);
 };
 
+// --- Telemetry fixtures (Milestone 6B Stage 3B) ------------------------------
+// Shape mirrors GET /api/telemetry exactly as internal/web/telemetry.go and
+// internal/telemetry.Page serialize it. Identities are synthetic test data.
+
+const TEL_STREAM = "0123456789abcdef0123456789abcdef";
+const TEL_MSG = "01a24d12-2127-76aa-a29c-ca3787a13629";
+
+// The documented authority context: lifecycle protection enabled with an
+// established cluster/epoch, so the authority column classifies events as
+// current / historical / unknown instead of always "lifecycle-disabled".
+const TEL_AUTHORITY = {
+  lifecycle_enabled: true, cluster_id: "cluster-1", epoch_id: "epoch-1",
+};
+
+const telEv = (seq, kind, outcome, extra = {}) => telEvent(Object.assign({
+  stream_id: TEL_STREAM,
+  seq,
+  timestamp: "2026-12-04T12:00:0" + (seq % 10) + "Z",
+  kind,
+  outcome,
+}, extra));
+
+// Healthy telemetry: every documented event category represented, one peer
+// recorded under its full DNS identity (the Stage 3B alias-resolution case),
+// and ordinary gossip/anti-entropy events that honestly report UNKNOWN
+// authority because no epoch context is established for them.
+const telHealthyFixture = () => telView([
+  telReplica("gossipgrid-0", telPage(TEL_STREAM, [
+    telEv(1, "message_local", "stored", { message_id: TEL_MSG, counts: { inserted: 1 } }),
+    telEv(2, "gossip_delivery", "acked", { peer: "gossipgrid-2.prod.svc.cluster.local", counts: { delivered: 1 } }),
+    telEv(3, "gossip_inbound", "inserted", { peer: "gossipgrid-3.prod.svc.cluster.local", message_id: TEL_MSG }),
+    telEv(4, "antientropy", "partial", { peer: "gossipgrid-1", counts: { inventoried: 40, missing: 2, fetched: 2, inserted: 1 } }),
+    telEv(5, "bootstrap", "progress", { counts: { pages_completed: 1, records_retained: 120 } }),
+    telEv(6, "lifecycle", "transition", { prev_state: "SYNCING", new_state: "READY", reason: "initial sync complete" }),
+    telEv(7, "initial_sync", "completed", { counts: { records_retained: 512 } }),
+  ], { first_seq: 1, last_seq: 7, count: 7 }), { is_local: true, discovery_state: "local" }),
+  telReplica("gossipgrid-1", telPage(TEL_STREAM, [
+    telEv(11, "gossip_inbound", "duplicate", { peer: "gossipgrid-0" }),
+    telEv(12, "message_local", "stored", { message_id: TEL_MSG }),
+  ], { first_seq: 1, last_seq: 12, count: 12 })),
+], { authority: TEL_AUTHORITY });
+
+// Telemetry with a genuine collection FAILURE (a reported history gap) and a
+// routine ACCOUNTING note (a fresh snapshot that intentionally omitted older
+// retained history). Used for the compact-summary acceptance captures.
+const telIssuesFixture = () => telView([
+  telReplica("gossipgrid-0", telPage(TEL_STREAM, [
+    telEv(8, "gossip_delivery", "failed", { peer: "gossipgrid-4.prod.svc.cluster.local", reason: "peer unreachable" }),
+    telEv(9, "gossip_inbound", "inserted", { peer: "gossipgrid-1", message_id: TEL_MSG }),
+    telEv(10, "antientropy", "partial", { peer: "gossipgrid-2", counts: { inventoried: 18, missing: 0, fetched: 3, inserted: 3 } }),
+  ], { first_seq: 1, last_seq: 34, count: 34, gap_before_cursor: true, has_more: true }),
+    { is_local: true, discovery_state: "local" }),
+], { authority: TEL_AUTHORITY, partial_aggregation: true, unavailable_count: 1 });
+
 // --- Stub server (static assets + switchable fixture API) -------------------
 
 let currentFixture = healthy5();
+let currentTelemetry = telHealthyFixture();
 
 const DIAGNOSTICS = {
   node_id: "gossipgrid-0", version: "v0.1.0-test", ready: true,
@@ -150,6 +209,12 @@ const server = createServer((req, res) => {
   }
   if (req.method === "GET" && url.pathname === "/api/clusterview") {
     return send(200, "application/json", JSON.stringify(currentFixture));
+  }
+  if (req.method === "GET" && url.pathname === "/api/telemetry") {
+    // The stub ignores the incremental cursor parameters: every request
+    // re-serves the current fixture, exactly as a bounded ring with no new
+    // events would.
+    return send(200, "application/json", JSON.stringify(currentTelemetry));
   }
   if (req.method === "GET" && url.pathname === "/api/diagnostics") {
     return send(200, "application/json", JSON.stringify(DIAGNOSTICS));
@@ -196,11 +261,15 @@ async function injectBadge(page) {
     " document.body.appendChild(d); })()");
 }
 
-async function shot(page, name, description) {
+async function shot(page, name, description, opts = {}) {
   await sleep(200); // let rendering settle
   const path = join(outDir, name);
-  await page.screenshot(path);
-  manifest.push({ file: name, description, data: "synthetic fixture (not a live cluster)" });
+  await page.screenshot(path, opts);
+  manifest.push({
+    file: name, description,
+    framing: opts.fullPage ? "full page" : "viewport",
+    data: "synthetic fixture (not a live cluster)",
+  });
   console.error("captured " + name);
 }
 
@@ -228,6 +297,7 @@ try {
 
   const dashboard = async (name, description, fixture, expectedNodes, opts = {}) => {
     currentFixture = fixture;
+    if (opts.telemetry !== undefined) currentTelemetry = opts.telemetry;
     if (opts.metrics) {
       await cdp.send("Emulation.setDeviceMetricsOverride", opts.metrics, page.sessionId);
     }
@@ -246,8 +316,36 @@ try {
         "(document.getElementById('cv-detail').textContent || '').indexOf(" + JSON.stringify(opts.select) + ") >= 0",
         5000, "detail for " + opts.select);
     }
+    if (opts.expectRows) {
+      await waitFor(page,
+        "document.querySelectorAll('#tel-events tr').length === " + opts.expectRows,
+        10000, opts.expectRows + " telemetry rows");
+    }
+    if (opts.extraWait) {
+      await waitFor(page, opts.extraWait, 10000, opts.extraWaitWhat || opts.extraWait);
+    }
+    if (opts.selectMessage) {
+      await page.evalJs("window.GossipGridSelectedHistory.select(" + JSON.stringify(opts.selectMessage) + ")");
+      await waitFor(page, "!document.getElementById('selmsg-container').hidden", 5000, "selected-message panel");
+      await waitFor(page, "document.querySelectorAll('#selmsg-history tr').length > 0", 5000, "selected-message rows");
+    }
+    if (opts.categoryOff) {
+      // A REAL click on the rendered category chip: the capture must show
+      // what a user actually produces, not a property set.
+      await page.evalJs(
+        "(function(){ document.querySelector('#" + opts.categoryOff.scope +
+        " input[data-category=\"" + opts.categoryOff.cat + "\"]').click(); })()");
+      await sleep(200);
+    }
+    if (opts.expandIssues) {
+      await waitFor(page, "!document.getElementById('tel-warning').hidden", 5000, "issue summary");
+      await page.evalJs("document.getElementById('tel-warning-summary').click()");
+      await waitFor(page,
+        "document.getElementById('tel-warning').open && document.getElementById('tel-warning').getBoundingClientRect().height > 60",
+        5000, "expanded issue detail");
+    }
     await injectBadge(page);
-    await shot(page, name, description);
+    await shot(page, name, description, opts);
     if (opts.metrics) {
       await cdp.send("Emulation.clearDeviceMetricsOverride", {}, page.sessionId);
     }
@@ -311,6 +409,59 @@ try {
   await injectBadge(page);
   await shot(page, "09-invalid-password-feedback.png",
     "Login page after an incorrect password: the accessible error alert (role=alert) is visible with 'Invalid password.' and the submit button is re-enabled for retry.");
+
+  // 10. Telemetry activity (Stage 3B): category chips, the presentation-only
+  // note, identity-resolved peers, and the authority-classification help.
+  await dashboard("10-telemetry-activity.png",
+    "Telemetry panel (Stage 3B): event-category chip row with All/None and the presentation-only note, the compact issue disclosure, the message-ID filter, per-row authority classification, and a peer recorded under its full DNS identity resolved to its membership identity.",
+    healthy5(), 5, {
+      telemetry: telHealthyFixture(),
+      expectRows: 9,
+      // The telemetry panel sits below the topology, so a viewport-only
+      // capture would not show it at all.
+      fullPage: true,
+      // The first telemetry response can be processed before the cluster view
+      // supplies the membership vocabulary; wait for the settled render. The
+      // resolved peer is not necessarily the newest row, so every Detail cell
+      // is searched.
+      extraWait: "(function(){ var tds = document.querySelectorAll('#tel-events .tel-detail');" +
+        " for (var i = 0; i < tds.length; i++) {" +
+        "  if (tds[i].textContent.indexOf('gossipgrid-2.prod.svc.cluster.local → gossipgrid-2') >= 0) return true; }" +
+        " return false; })()",
+      extraWaitWhat: "DNS alias resolution rendered",
+    });
+
+  // 11. Compact issue summary, COLLAPSED: a genuine collection failure is
+  // named in the always-visible line without filling the panel.
+  await dashboard("11-telemetry-issues-collapsed.png",
+    "Telemetry issue disclosure COLLAPSED: the always-visible summary names the collection failures (history gap, incomplete membership) and the accounting note count, in one compact line instead of the former full-width orange banner.",
+    healthy5(), 5, { telemetry: telIssuesFixture(), expectRows: 3, fullPage: true });
+
+  // 11b. The same disclosure EXPANDED by a real click on its summary.
+  await dashboard("11b-telemetry-issues-expanded.png",
+    "Telemetry issue disclosure EXPANDED by clicking its summary: every issue is listed with an explicit failure / accounting severity tag and its full explanation; nothing was dropped to make the panel quieter.",
+    healthy5(), 5, { telemetry: telIssuesFixture(), expectRows: 3, expandIssues: true, fullPage: true });
+
+  // 12. Narrow screen with the telemetry panel.
+  await dashboard("12-telemetry-narrow.png",
+    "Narrow 390px viewport with the telemetry panel: the category chips wrap, the event table scrolls inside its own container, and no control overflows the viewport.",
+    healthy5(), 5, { telemetry: telHealthyFixture(), expectRows: 9, metrics: NARROW, fullPage: true });
+
+  // 13. Dark appearance with the telemetry panel.
+  await dashboard("13-telemetry-dark.png",
+    "Dark theme with the telemetry panel: category chips, the compact issue disclosure, and the topology state labels stay legible in the dark palette.",
+    healthy5(), 5, { telemetry: telHealthyFixture(), expectRows: 9, media: DARK, fullPage: true });
+
+  // 14. Selected-message history with its OWN independent category filter.
+  await dashboard("14-selected-message-history.png",
+    "Selected-message history (Stage 3A/3B): the dedicated bounded panel for one message with its own INDEPENDENT event-category chip row, retrieval controls, and progress line.",
+    healthy5(), 5, {
+      telemetry: telHealthyFixture(),
+      expectRows: 9,
+      select: "gossipgrid-2",
+      selectMessage: TEL_MSG,
+      fullPage: true,
+    });
 } finally {
   cdp.close();
   await cleanup();

@@ -15,7 +15,8 @@
 import { writeFileSync } from "node:fs";
 import { CDP, findChrome, launchChrome, openPage, sleep } from "./cdp.mjs";
 import {
-  cvFixture, disabledTelView, healthy3, localReplica, remoteReplica,
+  CV_IDENTITY_SUFFIX, cvFixture, disabledTelView,
+  healthy3, localReplica, remoteReplica,
   telEvent, telPage, telReplica, telView,
 } from "./fixtures.mjs";
 
@@ -3330,6 +3331,1238 @@ scenario("ui.every_button_uses_the_unified_btn_class_system", async (ctx) => {
     "(function(){ var b = document.getElementById('login-submit'); return b ? b.className : null; })()");
   if (!loginBtn || !/\bbtn\b/.test(loginBtn) || !/btn-primary/.test(loginBtn)) {
     throw new Error("login-submit must use the unified btn system: " + JSON.stringify(loginBtn));
+  }
+});
+
+// == Milestone 6B Stage 3B: topology, identity resolution, telemetry UI =====
+//
+// Every scenario below observes REAL browser behavior: rendered SVG geometry,
+// computed styles and layout boxes, real mouse input, and the bounded public
+// interfaces. None of them greps source text.
+//
+// Fixture assumptions are checked against the actual API contract:
+//   - telemetry.Page field names come from internal/telemetry.Page
+//     (gap_before_cursor, stream_restarted, has_more, next_seq, count,
+//     capacity, counters.*); `omitempty` means a clean page simply omits
+//     gap_before_cursor/stream_restarted, which the frontend reads as falsy.
+//   - Cluster-view replicas come from internal/web cluster_view.go shapes.
+//   - Event Kind values are the documented telemetry Kind wire strings.
+
+// The established alias spelling for gossipgrid-1: exactly what the server
+// reports in ClusterView.identity_aliases, built from the real chart-derived
+// peer certificate identity suffix (peertls.ExpectedPeerDNSIdentity).
+const S3B_ALIAS = "gossipgrid-1." + CV_IDENTITY_SUFFIX;
+
+// Identities that are NOT evidence of gossipgrid-1 and must never resolve to
+// it. The first two are the exact cases the architect reproduced against the
+// previous prefix-matching implementation: a unique dot-boundary PREFIX is not
+// identity equivalence.
+const S3B_UNRELATED_NAMESPACE = "gossipgrid-1.other-namespace.svc.cluster.local";
+const S3B_ARBITRARY_SUFFIX = "gossipgrid-1.unrelated.example";
+
+// s3bWaitNodes waits for an exact rendered node count. The budget is the
+// load-tolerant 15s used by the Stage 3A scenarios: under `make qa` this
+// suite runs concurrently with the multi-minute cmd/gossipgrid suite.
+const s3bWaitNodes = (ctx, n) => ctx.waitFor(
+  "document.querySelectorAll('#cv-nodes .cv-node').length === " + n, 15000, n + " topology nodes");
+
+// s3bWaitAgg waits until the cluster-view summary reports a specific
+// aggregation timestamp — the deterministic "this snapshot was rendered"
+// signal for a refresh that keeps the same node count.
+const s3bWaitAgg = (ctx, at) => ctx.waitFor(
+  "(document.getElementById('cv-aggregated-at').textContent || '').indexOf(" + JSON.stringify(at) + ") >= 0",
+  15000, "cluster view snapshot " + at);
+
+// s3bRingOwner returns the identity the observer ring currently marks.
+const s3bRingOwner = (ctx) => ctx.eval(
+  "(function(){ var r = document.querySelector('#cv-observer-marks .cv-observer-ring');" +
+  " return r ? r.getAttribute('data-identity') : null; })()");
+
+// s3bSamePositions compares two identity -> [x, y] maps exactly.
+function s3bSamePositions(a, b) {
+  const ka = Object.keys(a), kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  return ka.every((k) => b[k] &&
+    Math.abs(a[k][0] - b[k][0]) <= 0.01 && Math.abs(a[k][1] - b[k][1]) <= 0.01);
+}
+
+scenario("topo.node_coordinates_do_not_depend_on_observer", async (ctx) => {
+  // The observer must NOT take part in the ordering: a different replica
+  // serving the page moves the ring and nothing else.
+  const base = [localReplica(), remoteReplica("gossipgrid-1"), remoteReplica("gossipgrid-2")];
+  await ctx.ctl({ cluster: cvFixture(base) });
+  await ctx.goto("/");
+  await s3bWaitNodes(ctx, 3);
+  const posA = await ctx.nodePositions();
+  const apiA = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.nodes())"));
+  if (await s3bRingOwner(ctx) !== "gossipgrid-0") {
+    throw new Error("initial ring owner wrong: " + JSON.stringify(await s3bRingOwner(ctx)));
+  }
+
+  // Identical membership AND identical response order; only the observing
+  // replica changes (gossipgrid-2 now serves this page).
+  const swapped = base.map((r) => r.identity === "gossipgrid-2"
+    ? Object.assign({}, r, { is_local: true, discovery_state: "local" })
+    : Object.assign({}, r, { is_local: false, discovery_state: "discovered" }));
+  await ctx.ctl({
+    cluster: cvFixture(swapped, { observer_id: "gossipgrid-2", observer_node_id: "gossipgrid-2" }),
+  });
+  await ctx.eval("document.getElementById('cv-refresh').click()");
+  await ctx.waitFor(
+    "(function(){ var r = document.querySelector('#cv-observer-marks .cv-observer-ring');" +
+    " return !!r && r.getAttribute('data-identity') === 'gossipgrid-2'; })()",
+    15000, "ring following the new observer");
+
+  const posB = await ctx.nodePositions();
+  const apiB = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.nodes())"));
+  if (!s3bSamePositions(posA, posB)) {
+    throw new Error("changing the observer repositioned nodes: " +
+      JSON.stringify(posA) + " -> " + JSON.stringify(posB));
+  }
+  for (let i = 0; i < apiA.length; i++) {
+    const a = apiA[i], b = apiB.find((n) => n.identity === a.identity);
+    if (!b) throw new Error("node " + a.identity + " disappeared when the observer changed");
+    if (Math.abs(a.x - b.x) > 0.01 || Math.abs(a.y - b.y) > 0.01) {
+      throw new Error("exported coordinate for " + a.identity + " moved: " +
+        JSON.stringify([a.x, a.y]) + " -> " + JSON.stringify([b.x, b.y]));
+    }
+  }
+  if (await ctx.nodeCount() !== 3) throw new Error("observer change altered the node count");
+
+  // The observer is identified by the server's flag, never by position: it is
+  // the LAST identity-sorted node here, and the interface still reports it.
+  const observer = await ctx.eval("window.GossipGridTopology.observer()");
+  if (observer !== "gossipgrid-2") throw new Error("GossipGridTopology.observer() = " + JSON.stringify(observer));
+  if (apiB[0].isObserver) throw new Error("the first rendered node must not be assumed to be the observer");
+  const obsNode = apiB.find((n) => n.isObserver);
+  if (!obsNode || obsNode.identity !== "gossipgrid-2") {
+    throw new Error("isObserver flag wrong: " + JSON.stringify(apiB.map((n) => [n.identity, n.isObserver])));
+  }
+  const op = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.observerPosition())"));
+  if (Math.abs(op.x - posB["gossipgrid-2"][0]) > 0.01 || Math.abs(op.y - posB["gossipgrid-2"][1]) > 0.01) {
+    throw new Error("observerPosition() disagrees with the rendered node: " + JSON.stringify(op));
+  }
+
+  // The ring marks the viewpoint WITHOUT obscuring the node's own state.
+  const observerState = await ctx.eval(
+    "(function(){ var g = document.querySelector('#cv-nodes [data-identity=\"gossipgrid-2\"]');" +
+    " var texts = g.querySelectorAll('text');" +
+    " return {state: g.getAttribute('data-state'), label: texts[texts.length - 1].textContent," +
+    "  pressed: g.getAttribute('aria-pressed'), aria: g.getAttribute('aria-label')}; })()");
+  if (observerState.state !== "ready") throw new Error("observer node lost its own state: " + JSON.stringify(observerState));
+  if (observerState.label !== "READY") {
+    throw new Error("observer node state label replaced by an observer caption: " + JSON.stringify(observerState.label));
+  }
+  if (observerState.aria.indexOf("observer serving this page") < 0) {
+    throw new Error("observer not announced accessibly: " + JSON.stringify(observerState.aria));
+  }
+  // Observation edges now radiate from the NEW observer.
+  const edges = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.edges())"));
+  if (edges.length !== 2 || edges.some((e) => e.from !== "gossipgrid-2")) {
+    throw new Error("edges did not follow the observer: " + JSON.stringify(edges));
+  }
+});
+
+scenario("topo.node_coordinates_do_not_depend_on_response_order", async (ctx) => {
+  // The same membership delivered in three different observation-completion
+  // orders must produce byte-identical coordinates — in the SVG and through
+  // the exported interface (one model, one source of truth).
+  const set = [localReplica(), remoteReplica("gossipgrid-1"), remoteReplica("gossipgrid-2")];
+  const orders = [set, [set[2], set[0], set[1]], [set[1], set[2], set[0]]];
+  const stamps = ["2026-12-04T13:01:00Z", "2026-12-04T13:02:00Z", "2026-12-04T13:03:00Z"];
+  let reference = null;
+  for (let i = 0; i < orders.length; i++) {
+    await ctx.ctl({ cluster: cvFixture(orders[i], { aggregated_at: stamps[i] }) });
+    if (i === 0) {
+      await ctx.goto("/");
+      await s3bWaitNodes(ctx, 3);
+    } else {
+      await ctx.eval("document.getElementById('cv-refresh').click()");
+      await s3bWaitAgg(ctx, stamps[i]);
+    }
+    const dom = await ctx.nodePositions();
+    const api = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.nodes())"));
+    if (reference === null) {
+      reference = { dom, api };
+    } else {
+      if (!s3bSamePositions(reference.dom, dom)) {
+        throw new Error("response order " + i + " moved nodes: " +
+          JSON.stringify(reference.dom) + " -> " + JSON.stringify(dom));
+      }
+      for (let k = 0; k < api.length; k++) {
+        const r = reference.api.find((n) => n.identity === api[k].identity);
+        if (!r || Math.abs(r.x - api[k].x) > 0.01 || Math.abs(r.y - api[k].y) > 0.01) {
+          throw new Error("exported coordinate for " + api[k].identity + " changed with response order " + i);
+        }
+      }
+    }
+    // The exported coordinates are exactly what the renderer drew.
+    for (const n of api) {
+      const drawn = dom[n.identity];
+      if (!drawn || Math.abs(drawn[0] - n.x) > 0.01 || Math.abs(drawn[1] - n.y) > 0.01) {
+        throw new Error("node " + n.identity + ": exported coordinate disagrees with the SVG");
+      }
+    }
+  }
+  // positionOf is canonical (trim + case-insensitive) and never invents a
+  // position for a non-member.
+  const p1 = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.positionOf('gossipgrid-1'))"));
+  const p1b = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.positionOf('  GOSSIPGRID-1  '))"));
+  if (Math.abs(p1.x - p1b.x) > 0.01 || Math.abs(p1.y - p1b.y) > 0.01) {
+    throw new Error("positionOf is not canonical: " + JSON.stringify(p1) + " vs " + JSON.stringify(p1b));
+  }
+  const missing = await ctx.eval("window.GossipGridTopology.positionOf('gossipgrid-99')");
+  if (missing !== null) throw new Error("positionOf invented a position: " + JSON.stringify(missing));
+});
+
+scenario("topo.observation_edges_and_observer_marking_are_accurate", async (ctx) => {
+  await ctx.ctl({
+    cluster: cvFixture([
+      localReplica(),
+      remoteReplica("gossipgrid-1"),
+      remoteReplica("gossipgrid-2", {
+        observation_outcome: "unreachable", lifecycle_state: "", ready: null,
+        metadata_present: false, cluster_id: "", epoch_id: "", generation: 0,
+        version: "", observed_at: "",
+      }),
+    ], {
+      ready_count: 2, unreachable_count: 1, partial_aggregation: true, epoch_consistency: "unknown",
+    }),
+  });
+  await ctx.goto("/");
+  await s3bWaitNodes(ctx, 3);
+
+  // Edges express ONLY successfully observed relationships from the
+  // observer's perspective. The unreachable peer gets none.
+  const domEdges = JSON.parse(await ctx.eval(
+    "JSON.stringify(Array.prototype.map.call(document.querySelectorAll('#cv-edges line'), function(l){" +
+    " return {from: l.getAttribute('data-from'), to: l.getAttribute('data-to')," +
+    "  x1: +l.getAttribute('x1'), y1: +l.getAttribute('y1')," +
+    "  x2: +l.getAttribute('x2'), y2: +l.getAttribute('y2')}; }))"));
+  if (domEdges.length !== 1 || domEdges[0].from !== "gossipgrid-0" || domEdges[0].to !== "gossipgrid-1") {
+    throw new Error("wrong observation edges: " + JSON.stringify(domEdges));
+  }
+  const apiEdges = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.edges())"));
+  if (apiEdges.length !== 1 || apiEdges[0].to !== "gossipgrid-1") {
+    throw new Error("exported edges disagree with the rendered edges: " + JSON.stringify(apiEdges));
+  }
+  // Endpoints are the real node centers, not an implied geometry.
+  const p0 = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.positionOf('gossipgrid-0'))"));
+  const p1 = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.positionOf('gossipgrid-1'))"));
+  if (Math.abs(domEdges[0].x1 - p0.x) > 0.01 || Math.abs(domEdges[0].y1 - p0.y) > 0.01 ||
+      Math.abs(domEdges[0].x2 - p1.x) > 0.01 || Math.abs(domEdges[0].y2 - p1.y) > 0.01) {
+    throw new Error("edge endpoints do not match the node centers: " + JSON.stringify(domEdges[0]));
+  }
+
+  // The observer ring: exactly one, on the observing replica, concentric and
+  // LARGER than the node so it surrounds rather than replaces it.
+  const ring = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ var rs = document.querySelectorAll('#cv-observer-marks .cv-observer-ring');" +
+    " if (rs.length !== 1) return {count: rs.length};" +
+    " var r = rs[0]; var c = document.querySelector('#cv-nodes [data-identity=\"' + r.getAttribute('data-identity') + '\"] circle');" +
+    " return {count: 1, id: r.getAttribute('data-identity'), cx: +r.getAttribute('cx')," +
+    "  cy: +r.getAttribute('cy'), r: +r.getAttribute('r'), nodeR: +c.getAttribute('r')," +
+    "  pointerEvents: getComputedStyle(document.getElementById('cv-observer-marks')).pointerEvents}; })())"));
+  if (ring.count !== 1) throw new Error("expected exactly one observer ring, got " + ring.count);
+  if (ring.id !== "gossipgrid-0") throw new Error("ring on the wrong replica: " + ring.id);
+  if (Math.abs(ring.cx - p0.x) > 0.01 || Math.abs(ring.cy - p0.y) > 0.01) {
+    throw new Error("ring is not concentric with the observer node");
+  }
+  if (!(ring.r > ring.nodeR)) {
+    throw new Error("observer ring does not surround the node: " + JSON.stringify(ring));
+  }
+  if (ring.pointerEvents !== "none") {
+    throw new Error("the observer ring must never be a hit target: " + ring.pointerEvents);
+  }
+
+  // Layer order: edges, then marks, then nodes — both decorations paint
+  // UNDER the nodes and stay visually subordinate.
+  const layerOrder = await ctx.eval(
+    "Array.prototype.map.call(document.getElementById('cv-topology').childNodes, function(n){" +
+    " return n.id || null; }).filter(Boolean).join(',')");
+  if (layerOrder !== "cv-edges,cv-observer-marks,cv-nodes") {
+    throw new Error("SVG layer order wrong (nodes must paint last): " + layerOrder);
+  }
+  const weights = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ var l = document.querySelector('#cv-edges line');" +
+    " var c = document.querySelector('#cv-nodes circle');" +
+    " return {edge: parseFloat(getComputedStyle(l).strokeWidth)," +
+    "  edgeOpacity: parseFloat(getComputedStyle(l).opacity)," +
+    "  node: parseFloat(c.getAttribute('stroke-width'))," +
+    "  nodeOpacity: parseFloat(getComputedStyle(c).opacity) || 1}; })())"));
+  if (!(weights.edge < weights.node)) {
+    throw new Error("edges are not thinner than nodes: " + JSON.stringify(weights));
+  }
+  if (!(weights.edgeOpacity < 1)) {
+    throw new Error("edges are not visually subordinate (opacity " + weights.edgeOpacity + ")");
+  }
+
+  // The observer's own state is never obscured by the ring, and the legend
+  // names it as the viewpoint — never as a leader.
+  const obsState = await ctx.eval(
+    "(function(){ var g = document.querySelector('#cv-nodes [data-identity=\"gossipgrid-0\"]');" +
+    " var texts = g.querySelectorAll('text');" +
+    " return {state: g.getAttribute('data-state'), label: texts[texts.length - 1].textContent," +
+    "  stroke: g.querySelector('circle').getAttribute('stroke')}; })()");
+  if (obsState.state !== "ready" || obsState.label !== "READY") {
+    throw new Error("observer state obscured: " + JSON.stringify(obsState));
+  }
+  if (obsState.stroke !== "#16a34a") {
+    throw new Error("the ring must not repaint the observer's state color: " + obsState.stroke);
+  }
+  const unreachableLabel = await ctx.eval(
+    "(function(){ var g = document.querySelector('#cv-nodes [data-identity=\"gossipgrid-2\"]');" +
+    " var texts = g.querySelectorAll('text'); return texts[texts.length - 1].textContent; })()");
+  if (unreachableLabel !== "UNREACHABLE") throw new Error("unreachable label wrong: " + unreachableLabel);
+  const legend = await ctx.eval("document.getElementById('cv-legend').textContent");
+  if (legend.indexOf("serves this page") < 0) throw new Error("legend does not explain the ring: " + legend.slice(0, 200));
+  if (/leader/i.test(legend)) throw new Error("legend must never imply leadership: " + legend.slice(0, 200));
+});
+
+scenario("topo.membership_change_preserves_selection_and_viewport", async (ctx) => {
+  await ctx.ctl({ cluster: healthy3() });
+  await ctx.goto("/");
+  await s3bWaitNodes(ctx, 3);
+  const pos3 = await ctx.nodePositions();
+  const vbFit = await ctx.viewBox();
+
+  await ctx.realClick("gossipgrid-1");
+  await ctx.waitFor(
+    "(document.querySelector('#cv-nodes [data-identity=\"gossipgrid-1\"]') || {getAttribute: function(){return null;}}).getAttribute('aria-pressed') === 'true'",
+    15000, "selection via real mouse input");
+  if ((await ctx.detailText()).indexOf("gossipgrid-1") < 0) {
+    throw new Error("detail panel does not show the selected replica");
+  }
+
+  // Zoom in, then perform an ORDINARY refresh (same membership): the user's
+  // viewport, selection and keyboard focus all survive.
+  await ctx.eval("document.getElementById('cv-zoom-in').click()");
+  const vbZoom = await ctx.viewBox();
+  if (vbZoom.join(",") === vbFit.join(",")) throw new Error("zoom-in did not change the viewBox");
+
+  const at1 = "2026-12-04T13:11:00Z";
+  await ctx.ctl({ cluster: cvFixture([localReplica(), remoteReplica("gossipgrid-1"), remoteReplica("gossipgrid-2")], { aggregated_at: at1 }) });
+  await ctx.eval("document.getElementById('cv-refresh').click()");
+  await s3bWaitAgg(ctx, at1);
+  const vbAfterRefresh = await ctx.viewBox();
+  if (vbAfterRefresh.join(",") !== vbZoom.join(",")) {
+    throw new Error("an ordinary refresh reset the user's viewport: " +
+      JSON.stringify(vbZoom) + " -> " + JSON.stringify(vbAfterRefresh));
+  }
+  if (!s3bSamePositions(pos3, await ctx.nodePositions())) {
+    throw new Error("an ordinary refresh moved nodes: " + JSON.stringify(pos3) + " -> " + JSON.stringify(await ctx.nodePositions()));
+  }
+  const preserved = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ var g = document.querySelector('#cv-nodes [data-identity=\"gossipgrid-1\"]');" +
+    " return {pressed: g.getAttribute('aria-pressed')," +
+    "  focused: (document.activeElement.getAttribute && document.activeElement.getAttribute('data-identity')) || ''}; })())"));
+  if (preserved.pressed !== "true") throw new Error("selection lost across an ordinary refresh");
+  if (preserved.focused !== "gossipgrid-1") {
+    throw new Error("keyboard focus not restored across refresh: " + JSON.stringify(preserved.focused));
+  }
+
+  // A membership change re-fits to the new content and keeps the selection.
+  const at2 = "2026-12-04T13:12:00Z";
+  await ctx.ctl({
+    cluster: cvFixture([
+      localReplica(), remoteReplica("gossipgrid-1"), remoteReplica("gossipgrid-2"),
+      remoteReplica("gossipgrid-3"), remoteReplica("gossipgrid-4"),
+    ], { aggregated_at: at2 }),
+  });
+  await ctx.eval("document.getElementById('cv-refresh').click()");
+  await s3bWaitAgg(ctx, at2);
+  await s3bWaitNodes(ctx, 5);
+  const grown = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ var g = document.querySelector('#cv-nodes [data-identity=\"gossipgrid-1\"]');" +
+    " return {pressed: g.getAttribute('aria-pressed')," +
+    "  detail: (document.getElementById('cv-detail').textContent || '').indexOf('gossipgrid-1') >= 0}; })())"));
+  if (grown.pressed !== "true" || !grown.detail) {
+    throw new Error("selection not preserved across a membership change: " + JSON.stringify(grown));
+  }
+  const vb5 = await ctx.viewBox();
+  if (vb5.join(",") === vbZoom.join(",")) {
+    throw new Error("membership-size change should re-fit the view to the new content");
+  }
+  const inside = await ctx.eval(
+    "(function(){ var vb = document.getElementById('cv-topology').getAttribute('viewBox').split(/\\s+/).map(Number);" +
+    " return Array.prototype.every.call(document.querySelectorAll('#cv-nodes circle'), function(c){" +
+    "  var x = +c.getAttribute('cx'), y = +c.getAttribute('cy'), r = +c.getAttribute('r');" +
+    "  return x - r >= vb[0] - 1 && x + r <= vb[0] + vb[2] + 1 &&" +
+    "         y - r >= vb[1] - 1 && y + r <= vb[1] + vb[3] + 1; }); })()");
+  if (!inside) throw new Error("nodes overflow the re-fitted viewBox");
+
+  // Removing the selected replica clears the selection safely — it never
+  // leaves a phantom selection or throws.
+  const at3 = "2026-12-04T13:13:00Z";
+  await ctx.ctl({
+    cluster: cvFixture([localReplica(), remoteReplica("gossipgrid-2")], { aggregated_at: at3 }),
+  });
+  await ctx.eval("document.getElementById('cv-refresh').click()");
+  await s3bWaitAgg(ctx, at3);
+  await s3bWaitNodes(ctx, 2);
+  const pressedAny = await ctx.eval(
+    "Array.prototype.some.call(document.querySelectorAll('#cv-nodes .cv-node'), function(g){" +
+    " return g.getAttribute('aria-pressed') === 'true'; })");
+  if (pressedAny) throw new Error("a removed replica is still marked selected");
+  if ((await ctx.detailText()).indexOf("Select a node") < 0) {
+    throw new Error("detail did not return to the empty state after removal: " + (await ctx.detailText()).slice(0, 160));
+  }
+});
+
+scenario("ident.exact_membership_and_established_alias_resolve", async (ctx) => {
+  // The ONLY two things that may resolve an identity are (1) an exact
+  // membership identity and (2) an alias the server explicitly established in
+  // ClusterView.identity_aliases. The alias fixture spelling is the real
+  // chart-derived certificate identity for gossipgrid-1, not an invention.
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+        telEvent({ seq: 1, kind: "antientropy", outcome: "inserted", peer: S3B_ALIAS, counts: { inserted: 1 } }),
+        telEvent({ seq: 2, kind: "gossip_inbound", outcome: "inserted", peer: "gossipgrid-2" }),
+      ], { first_seq: 1, last_seq: 2, count: 2 }), { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await s3bWaitNodes(ctx, 3);
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 2", 15000, "telemetry rows");
+  // The first telemetry response can be processed before the cluster view
+  // supplies the membership vocabulary. Drive one more collection round so
+  // the assertions observe the settled render, never a load-order race.
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor(
+    "(function(){ var td = document.querySelector('#tel-events .tel-detail');" +
+    " return !!td && td.textContent.indexOf('" + S3B_ALIAS + " → gossipgrid-1') >= 0; })()",
+    15000, "established alias resolution rendered");
+
+  // Rows are rendered newest-first, so locate the alias row by content rather
+  // than assuming a position.
+  const aliasRow = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ var trs = document.querySelectorAll('#tel-events tr');" +
+    " for (var i = 0; i < trs.length; i++) {" +
+    "  var tds = trs[i].querySelectorAll('td'); var td = tds[tds.length - 1];" +
+    "  if (td.textContent.indexOf('" + S3B_ALIAS + "') >= 0) {" +
+    "   return {text: td.textContent, title: td.getAttribute('title') || ''}; } }" +
+    " return null; })())"));
+  if (!aliasRow) throw new Error("the recorded alias was not rendered at all");
+  const detail = aliasRow.text;
+  if (detail.indexOf(S3B_ALIAS + " → gossipgrid-1") < 0) {
+    throw new Error("established alias not resolved for display: " + JSON.stringify(detail));
+  }
+  if (detail.indexOf(S3B_ALIAS) > detail.indexOf("gossipgrid-1")) {
+    throw new Error("the recorded spelling must be shown first: " + JSON.stringify(detail));
+  }
+  // The explanation must state the evidence and must NOT claim an inference.
+  if (aliasRow.title.indexOf("explicitly established") < 0) {
+    throw new Error("resolution does not name the established evidence: " + JSON.stringify(aliasRow.title));
+  }
+  if (aliasRow.title.indexOf("NOT evidence") < 0) {
+    throw new Error("resolution must distinguish correspondence from an observation: " +
+      JSON.stringify(aliasRow.title));
+  }
+
+  // An exact membership identity is rendered verbatim, with no arrow.
+  const exactRow = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ var trs = document.querySelectorAll('#tel-events tr');" +
+    " for (var i = 0; i < trs.length; i++) {" +
+    "  var tds = trs[i].querySelectorAll('td'); var td = tds[tds.length - 1];" +
+    "  if (td.textContent.indexOf('peer gossipgrid-2') >= 0) return td.textContent; }" +
+    " return null; })())"));
+  if (exactRow === null) throw new Error("the exact peer was not rendered at all");
+  if (exactRow.indexOf("→") >= 0) {
+    throw new Error("an exact identity must render verbatim: " + JSON.stringify(exactRow));
+  }
+
+  // The resolver contract, observed through the public interface.
+  const r = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity(" + JSON.stringify(S3B_ALIAS) + "))"));
+  if (r.status !== "dns_alias" || r.canonical !== "gossipgrid-1") {
+    throw new Error("wrong resolution: " + JSON.stringify(r));
+  }
+  if (r.input !== S3B_ALIAS) throw new Error("the resolver must not rewrite the recorded value: " + JSON.stringify(r));
+  const exact = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity('gossipgrid-2'))"));
+  if (exact.status !== "exact" || exact.canonical !== "gossipgrid-2") {
+    throw new Error("exact resolution wrong: " + JSON.stringify(exact));
+  }
+  // Canonical membership comparison is case-insensitive.
+  const upper = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity('  GOSSIPGRID-2  '))"));
+  if (upper.status !== "exact" || upper.canonical !== "gossipgrid-2") {
+    throw new Error("canonical membership lookup wrong: " + JSON.stringify(upper));
+  }
+  const empty = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity('   '))"));
+  if (empty.status !== "empty") throw new Error("blank identity wrong: " + JSON.stringify(empty));
+
+  // Recorded events are preserved verbatim, and no topology node is invented
+  // from an event identity: an alias is NOT a rendered member.
+  const history = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTelemetry.history())"));
+  if (!history.some((h) => h.event.peer === S3B_ALIAS)) {
+    throw new Error("the recorded peer identity was rewritten: " + JSON.stringify(history.map((h) => h.event.peer)));
+  }
+  if (await ctx.nodeCount() !== 3) throw new Error("an event identity invented a topology node");
+  const invented = await ctx.eval("window.GossipGridTopology.positionOf(" + JSON.stringify(S3B_ALIAS) + ")");
+  if (invented !== null) throw new Error("positionOf invented a position for an alias");
+  // The member itself does have a real coordinate.
+  if (await ctx.eval("window.GossipGridTopology.positionOf('gossipgrid-1')") === null) {
+    throw new Error("positionOf lost the coordinate of a real member");
+  }
+});
+
+scenario("ident.unrelated_namespace_and_arbitrary_suffix_are_unresolved", async (ctx) => {
+  // The exact identities the architect reproduced against the previous
+  // implementation. A unique dot-boundary PREFIX is NOT evidence of identity
+  // equivalence: when membership holds short Pod identities, matching on it is
+  // the prohibited first-label matching under another name. Neither of these
+  // may resolve to gossipgrid-1.
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+        telEvent({ seq: 1, kind: "antientropy", outcome: "inserted", peer: S3B_UNRELATED_NAMESPACE }),
+        telEvent({ seq: 2, kind: "gossip_inbound", outcome: "inserted", peer: S3B_ARBITRARY_SUFFIX }),
+        telEvent({ seq: 3, kind: "bootstrap", outcome: "inserted", peer: "gossipgrid-9.prod.svc.cluster.local" }),
+        telEvent({ seq: 4, kind: "lifecycle", outcome: "stored", peer: "gossipgrid-1" }),
+      ], { first_seq: 1, last_seq: 4, count: 4 }), { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await s3bWaitNodes(ctx, 3);
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor(
+    "(function(){ var td = document.querySelector('#tel-events .tel-detail');" +
+    " return !!td && td.textContent.indexOf('(unresolved)') >= 0; })()",
+    15000, "unresolved identity rendered");
+
+  for (const [identity, want] of [
+    [S3B_UNRELATED_NAMESPACE, "an identical Pod name in an unrelated namespace"],
+    [S3B_ARBITRARY_SUFFIX, "an identical Pod name under an arbitrary DNS suffix"],
+    ["gossipgrid-9.prod.svc.cluster.local", "a shared first label with no established alias"],
+  ]) {
+    const r = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity(" + JSON.stringify(identity) + "))"));
+    if (r.status !== "unresolved") {
+      throw new Error(want + " must not resolve: " + JSON.stringify(r));
+    }
+    if (r.canonical !== "") {
+      throw new Error(want + " must not name a canonical member: " + JSON.stringify(r));
+    }
+    if (r.candidates && r.candidates.length) {
+      throw new Error(want + " must not report candidates it never matched: " + JSON.stringify(r));
+    }
+    if (await ctx.eval("window.GossipGridTopology.positionOf(" + JSON.stringify(identity) + ")") !== null) {
+      throw new Error(want + " became a topology node");
+    }
+  }
+
+  // The rendered rows keep the recorded spelling and say why.
+  const rows = JSON.parse(await ctx.eval(
+    "JSON.stringify(Array.prototype.map.call(document.querySelectorAll('#tel-events tr'), function(tr){" +
+    " var tds = tr.querySelectorAll('td'); return tds[tds.length - 1].textContent; }))"));
+  for (const identity of [S3B_UNRELATED_NAMESPACE, S3B_ARBITRARY_SUFFIX, "gossipgrid-9.prod.svc.cluster.local"]) {
+    if (!rows.some((t) => t.indexOf(identity + " (unresolved)") >= 0)) {
+      throw new Error(identity + " must be marked unresolved: " + JSON.stringify(rows));
+    }
+    // No arrow anywhere for these: nothing was merged.
+    if (rows.some((t) => t.indexOf(identity + " →") >= 0)) {
+      throw new Error(identity + " was merged into a member: " + JSON.stringify(rows));
+    }
+  }
+  const unresolvedTitle = await ctx.eval(
+    "(function(){ var trs = document.querySelectorAll('#tel-events tr');" +
+    " for (var i = 0; i < trs.length; i++) {" +
+    "  var tds = trs[i].querySelectorAll('td'); var t = tds[tds.length - 1].textContent;" +
+    "  if (t.indexOf('" + S3B_UNRELATED_NAMESPACE + "') >= 0) return tds[tds.length - 1].getAttribute('title') || ''; }" +
+    " return ''; })()");
+  if (unresolvedTitle.indexOf("never merged into a peer") < 0) {
+    throw new Error("unresolved identity must explain it is never merged: " + JSON.stringify(unresolvedTitle));
+  }
+  if (unresolvedTitle.indexOf("shared prefix or suffix") < 0) {
+    throw new Error("unresolved identity must explain that no prefix/suffix matching is used: " +
+      JSON.stringify(unresolvedTitle));
+  }
+
+  // A real membership identity in the same table still resolves exactly.
+  const stillExact = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity('gossipgrid-1'))"));
+  if (stillExact.status !== "exact") throw new Error("exact resolution regressed: " + JSON.stringify(stillExact));
+
+  // Recorded values are preserved and membership is not invented.
+  const history = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTelemetry.history())"));
+  for (const peer of [S3B_UNRELATED_NAMESPACE, S3B_ARBITRARY_SUFFIX, "gossipgrid-9.prod.svc.cluster.local", "gossipgrid-1"]) {
+    if (!history.some((h) => h.event.peer === peer)) {
+      throw new Error("recorded peer " + peer + " was altered: " + JSON.stringify(history.map((h) => h.event.peer)));
+    }
+  }
+  const identities = await ctx.eval(
+    "JSON.stringify(window.GossipGridTopology.nodes().map(function(n){ return n.identity; }))");
+  if (identities !== JSON.stringify(["gossipgrid-0", "gossipgrid-1", "gossipgrid-2"])) {
+    throw new Error("topology membership was invented from event identities: " + identities);
+  }
+});
+
+scenario("ident.missing_ambiguous_and_inherited_identities_are_not_guessed", async (ctx) => {
+  // Phase 1 — no membership has EVER been observed: nothing may be resolved,
+  // and no alias may be claimed.
+  await ctx.ctl({
+    cluster: "error:500",
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+        telEvent({ seq: 1, kind: "antientropy", outcome: "inserted", peer: S3B_ALIAS }),
+      ], { first_seq: 1, last_seq: 1, count: 1 }), { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+  const noBasis = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity(" + JSON.stringify(S3B_ALIAS) + "))"));
+  if (noBasis.status !== "no_basis" || noBasis.canonical !== "") {
+    throw new Error("resolution without a membership basis must claim nothing: " + JSON.stringify(noBasis));
+  }
+  const verbatim = await ctx.eval("document.querySelector('#tel-events .tel-detail').textContent");
+  if (verbatim.indexOf(S3B_ALIAS) < 0) throw new Error("recorded identity not shown: " + JSON.stringify(verbatim));
+  if (verbatim.indexOf("→") >= 0) {
+    throw new Error("an alias was claimed without any membership basis: " + JSON.stringify(verbatim));
+  }
+  if (verbatim.indexOf("unresolved") >= 0) {
+    throw new Error("an identity must not be called unresolved before any basis exists: " + JSON.stringify(verbatim));
+  }
+  if (await ctx.nodeCount() !== 0) throw new Error("topology nodes rendered without membership");
+  if (await ctx.eval("window.GossipGridTopology.positionOf('gossipgrid-1')") !== null) {
+    throw new Error("positionOf invented a position without membership");
+  }
+
+  // Phase 2 — MEMBERSHIP EXISTS but the server established NO alias for it.
+  // The correct full DNS spelling is then UNRESOLVED: the browser must not
+  // reconstruct an alias the server never claimed.
+  await ctx.ctl({
+    cluster: cvFixture([localReplica(), remoteReplica("gossipgrid-1")], { identity_aliases: [] }),
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+        telEvent({ seq: 1, kind: "antientropy", outcome: "inserted", peer: S3B_ALIAS }),
+      ], { first_seq: 1, last_seq: 1, count: 1 }), { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await s3bWaitNodes(ctx, 2);
+  const missingAlias = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity(" + JSON.stringify(S3B_ALIAS) + "))"));
+  if (missingAlias.status !== "unresolved" || missingAlias.canonical !== "") {
+    throw new Error("missing alias information must resolve to unresolved, never be reconstructed: " +
+      JSON.stringify(missingAlias));
+  }
+  // The membership identity itself still resolves exactly.
+  const memberStillExact = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity('gossipgrid-1'))"));
+  if (memberStillExact.status !== "exact") {
+    throw new Error("exact membership resolution regressed: " + JSON.stringify(memberStillExact));
+  }
+
+  // Phase 3 — AMBIGUOUS alias information: the server reports the SAME alias
+  // for two members. The ambiguity is reported with every claimant and never
+  // resolved by picking one.
+  const ambiguousAlias = "gossipgrid-1." + CV_IDENTITY_SUFFIX;
+  await ctx.ctl({
+    cluster: cvFixture([localReplica(), remoteReplica("gossipgrid-1")], {
+      identity_aliases: [
+        { identity: "gossipgrid-0", aliases: [ambiguousAlias] },
+        { identity: "gossipgrid-1", aliases: [ambiguousAlias] },
+      ],
+    }),
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+        telEvent({ seq: 1, kind: "antientropy", outcome: "inserted", peer: ambiguousAlias }),
+      ], { first_seq: 1, last_seq: 1, count: 1 }), { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await s3bWaitNodes(ctx, 2);
+  const amb = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity(" + JSON.stringify(ambiguousAlias) + "))"));
+  if (amb.status !== "ambiguous" || amb.canonical !== "") {
+    throw new Error("ambiguous alias information must not be resolved: " + JSON.stringify(amb));
+  }
+  if (JSON.stringify(amb.candidates) !== JSON.stringify(["gossipgrid-0", "gossipgrid-1"])) {
+    throw new Error("ambiguous claimants wrong: " + JSON.stringify(amb.candidates));
+  }
+  // Neither claimant's coordinate may be returned for an ambiguous identity.
+  if (await ctx.eval("window.GossipGridTopology.positionOf(" + JSON.stringify(ambiguousAlias) + ")") !== null) {
+    throw new Error("an ambiguous identity returned a misleading position");
+  }
+  // But each claimant still has its own real coordinate.
+  for (const claimant of ["gossipgrid-0", "gossipgrid-1"]) {
+    if (await ctx.eval("window.GossipGridTopology.positionOf(" + JSON.stringify(claimant) + ")") === null) {
+      throw new Error("claimant " + claimant + " lost its own coordinate");
+    }
+  }
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor(
+    "(function(){ var td = document.querySelector('#tel-events .tel-detail');" +
+    " return !!td && td.textContent.indexOf('(ambiguous:') >= 0; })()",
+    15000, "ambiguous alias rendered");
+  const ambRow = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ var trs = document.querySelectorAll('#tel-events tr');" +
+    " for (var i = 0; i < trs.length; i++) {" +
+    "  var tds = trs[i].querySelectorAll('td'); var td = tds[tds.length - 1];" +
+    "  if (td.textContent.indexOf('" + ambiguousAlias + "') >= 0) {" +
+    "   return {text: td.textContent, title: td.getAttribute('title') || ''}; } }" +
+    " return null; })())"));
+  if (!ambRow) throw new Error("the ambiguous identity was not rendered at all");
+  if (ambRow.text.indexOf("(ambiguous: gossipgrid-0, gossipgrid-1)") < 0) {
+    throw new Error("every claimant must be reported: " + JSON.stringify(ambRow.text));
+  }
+  if (ambRow.title.indexOf("never resolved by guessing") < 0) {
+    throw new Error("the ambiguity must be explained: " + JSON.stringify(ambRow.title));
+  }
+
+  // Phase 4 — INHERITED Object.prototype keys. With no corresponding member,
+  // these are ordinary unresolved strings; they must never read as exact
+  // membership identities through prototype inheritance.
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+        telEvent({ seq: 1, kind: "antientropy", outcome: "inserted", peer: "constructor" }),
+        telEvent({ seq: 2, kind: "gossip_inbound", outcome: "inserted", peer: "__proto__" }),
+        telEvent({ seq: 3, kind: "bootstrap", outcome: "inserted", peer: "toString" }),
+        telEvent({ seq: 4, kind: "lifecycle", outcome: "stored", peer: "hasOwnProperty" }),
+      ], { first_seq: 1, last_seq: 4, count: 4 }), { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await s3bWaitNodes(ctx, 3);
+  for (const key of ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf", "isPrototypeOf"]) {
+    const r = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity(" + JSON.stringify(key) + "))"));
+    if (r.status === "exact" || r.status === "dns_alias" || r.canonical !== "") {
+      throw new Error("inherited Object.prototype key \"" + key + "\" resolved as a membership identity: " +
+        JSON.stringify(r));
+    }
+    if (r.status !== "unresolved") {
+      throw new Error("inherited key \"" + key + "\" has the wrong status: " + JSON.stringify(r));
+    }
+    if (await ctx.eval("window.GossipGridTopology.positionOf(" + JSON.stringify(key) + ")") !== null) {
+      throw new Error("inherited key \"" + key + "\" returned a position");
+    }
+  }
+  const protoRows = JSON.parse(await ctx.eval(
+    "JSON.stringify(Array.prototype.map.call(document.querySelectorAll('#tel-events tr'), function(tr){" +
+    " var tds = tr.querySelectorAll('td'); return tds[tds.length - 1].textContent; }))"));
+  for (const key of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+    if (!protoRows.some((t) => t.indexOf(key + " (unresolved)") >= 0)) {
+      throw new Error("inherited key \"" + key + "\" must render as unresolved: " + JSON.stringify(protoRows));
+    }
+  }
+  // Membership and recorded evidence are untouched by all of the above.
+  const identities = await ctx.eval(
+    "JSON.stringify(window.GossipGridTopology.nodes().map(function(n){ return n.identity; }))");
+  if (identities !== JSON.stringify(["gossipgrid-0", "gossipgrid-1", "gossipgrid-2"])) {
+    throw new Error("topology membership was invented: " + identities);
+  }
+  const history = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTelemetry.history())"));
+  for (const key of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+    if (!history.some((h) => h.event.peer === key)) {
+      throw new Error("recorded peer " + key + " was altered: " + JSON.stringify(history.map((h) => h.event.peer)));
+    }
+  }
+});
+
+scenario("ident.departed_membership_stops_resolving", async (ctx) => {
+  // The alias vocabulary is whatever the CURRENT cluster view reports. A peer
+  // that has LEFT the membership can only be unresolved: the browser must not
+  // keep resolving a departed member's alias, and must not keep its recorded
+  // events or invent a topology node for it.
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+        telEvent({ seq: 1, kind: "antientropy", outcome: "inserted", peer: S3B_ALIAS }),
+        telEvent({ seq: 2, kind: "gossip_inbound", outcome: "inserted", peer: "gossipgrid-2" }),
+      ], { first_seq: 1, last_seq: 2, count: 2 }), { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await s3bWaitNodes(ctx, 3);
+  const before = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity(" + JSON.stringify(S3B_ALIAS) + "))"));
+  if (before.status !== "dns_alias" || before.canonical !== "gossipgrid-1") {
+    throw new Error("the alias should resolve while the member is present: " + JSON.stringify(before));
+  }
+
+  // gossipgrid-1 departs: it is no longer a member and its alias is gone.
+  await ctx.ctl({
+    cluster: cvFixture([localReplica(), remoteReplica("gossipgrid-2")]),
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+        telEvent({ seq: 1, kind: "antientropy", outcome: "inserted", peer: S3B_ALIAS }),
+        telEvent({ seq: 2, kind: "gossip_inbound", outcome: "inserted", peer: "gossipgrid-2" }),
+      ], { first_seq: 1, last_seq: 2, count: 2 }), { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await s3bWaitNodes(ctx, 2);
+  const after = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity(" + JSON.stringify(S3B_ALIAS) + "))"));
+  if (after.status !== "unresolved" || after.canonical !== "") {
+    throw new Error("a departed member's alias must become unresolved: " + JSON.stringify(after));
+  }
+  if (await ctx.eval("window.GossipGridTopology.positionOf(" + JSON.stringify(S3B_ALIAS) + ")") !== null) {
+    throw new Error("a departed member's alias returned a position");
+  }
+  // The remaining member is unaffected.
+  const survivor = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.resolveIdentity('gossipgrid-2'))"));
+  if (survivor.status !== "exact") throw new Error("the surviving member regressed: " + JSON.stringify(survivor));
+
+  // The recorded history still carries the departed peer verbatim: departures
+  // change what can be RESOLVED, never what was recorded.
+  const history = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTelemetry.history())"));
+  if (!history.some((h) => h.event.peer === S3B_ALIAS)) {
+    throw new Error("a departed member's recorded event was altered: " + JSON.stringify(history.map((h) => h.event.peer)));
+  }
+  const identities = await ctx.eval(
+    "JSON.stringify(window.GossipGridTopology.nodes().map(function(n){ return n.identity; }))");
+  if (identities !== JSON.stringify(["gossipgrid-0", "gossipgrid-2"])) {
+    throw new Error("the departed member is still rendered: " + identities);
+  }
+});
+
+scenario("tel.category_filter_is_presentation_only", async (ctx) => {
+  const kinds = ["message_local", "gossip_inbound", "gossip_inbound", "antientropy", "bootstrap", "future_kind"];
+  const events = kinds.map((k, i) => telEvent({
+    seq: i + 1, kind: k, outcome: "stored", message_id: "msg-" + (i + 1),
+  }));
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, events, { first_seq: 1, last_seq: 6, count: 6 }),
+        { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 6", 15000, "6 telemetry rows");
+
+  // The chip vocabulary IS the documented Kind wire vocabulary — one set,
+  // never a second vocabulary to drift. An undocumented kind is never
+  // silently hidden: it is categorized "unknown" and gets its own chip.
+  const cats = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.categories())"));
+  if (cats.length !== 8 || cats.indexOf("unknown") < 0) {
+    throw new Error("unexpected category vocabulary: " + JSON.stringify(cats));
+  }
+  const chips = JSON.parse(await ctx.eval(
+    "JSON.stringify(Array.prototype.map.call(document.querySelectorAll('#tel-cats-chips input[data-category]'), function(i){" +
+    " return {value: i.value, checked: i.checked, aria: i.getAttribute('aria-label')}; }))"));
+  if (chips.length !== cats.length) {
+    throw new Error("chip count " + chips.length + " != category count " + cats.length);
+  }
+  chips.forEach((c, i) => {
+    if (c.value !== cats[i]) throw new Error("chip " + i + " = " + c.value + ", want wire category " + cats[i]);
+    if (!c.checked) throw new Error("category " + c.value + " must default to VISIBLE");
+    if (c.aria !== "Event category " + cats[i]) throw new Error("chip " + c.value + " lacks an accessible name: " + c.aria);
+  });
+
+  // Guard the column index: the Kind column must actually carry the recorded
+  // wire strings, so the assertions below cannot pass on the wrong cell.
+  const kindsBefore = JSON.parse(await ctx.eval(
+    "JSON.stringify(Array.prototype.map.call(document.querySelectorAll('#tel-events tr'), function(tr){" +
+    " return tr.querySelectorAll('td')[2].textContent; }).sort())"));
+  const expectedKinds = kinds.slice().sort();
+  if (JSON.stringify(kindsBefore) !== JSON.stringify(expectedKinds)) {
+    throw new Error("Kind column mismatch: " + JSON.stringify(kindsBefore) + " vs " + JSON.stringify(expectedKinds));
+  }
+
+  const snapshot = () => ctx.eval(
+    "JSON.stringify({stats: window.GossipGridTelemetry.stats()," +
+    " cursors: window.GossipGridTelemetry.cursors()," +
+    " kinds: window.GossipGridTelemetry.history().map(function(h){ return h.identity + ':' + h.event.seq + ':' + h.event.kind; })})");
+  const before = JSON.parse(await snapshot());
+
+  const toggle = (scope, cat) => ctx.eval(
+    "(function(){ document.querySelector('#" + scope + " input[data-category=\"" + cat + "\"]').click(); })()");
+
+  await toggle("tel-cats-chips", "gossip_inbound");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 4", 8000, "rows after filtering");
+  const renderedKinds = JSON.parse(await ctx.eval(
+    "JSON.stringify(Array.prototype.map.call(document.querySelectorAll('#tel-events tr'), function(tr){" +
+    " return tr.querySelectorAll('td')[2].textContent; }))"));
+  if (renderedKinds.indexOf("gossip_inbound") >= 0) {
+    throw new Error("a disabled category still rendered: " + JSON.stringify(renderedKinds));
+  }
+  const after = JSON.parse(await snapshot());
+  if (after.stats.historyCount !== before.stats.historyCount) {
+    throw new Error("filtering changed the collected history count: " +
+      before.stats.historyCount + " -> " + after.stats.historyCount);
+  }
+  if (JSON.stringify(after.cursors) !== JSON.stringify(before.cursors)) {
+    throw new Error("filtering changed a collection cursor: " +
+      JSON.stringify(before.cursors) + " -> " + JSON.stringify(after.cursors));
+  }
+  if (JSON.stringify(after.kinds) !== JSON.stringify(before.kinds)) {
+    throw new Error("filtering changed collected events: " + JSON.stringify(after.kinds));
+  }
+  const count1 = await ctx.eval("document.getElementById('tel-event-count').textContent");
+  if (count1.indexOf("4 shown, filtered by event category") < 0) {
+    throw new Error("count line does not report the active filter: " + JSON.stringify(count1));
+  }
+  if (count1.indexOf("(collection and retained history unaffected)") < 0) {
+    throw new Error("count line must state that collection is unaffected: " + JSON.stringify(count1));
+  }
+  // The disabled chip is genuinely unchecked in the rendered control.
+  if (await ctx.eval("document.querySelector('#tel-cats-chips input[data-category=\"gossip_inbound\"]').checked")) {
+    throw new Error("chip state did not update in the rendered control");
+  }
+
+  // Re-enabling restores every row.
+  await toggle("tel-cats-chips", "gossip_inbound");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 6", 8000, "rows restored");
+
+  // None / All.
+  await ctx.eval("document.getElementById('tel-cats-none').click()");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 0", 8000, "all categories off");
+  if (await ctx.eval("document.getElementById('tel-empty').hidden")) throw new Error("empty state not shown");
+  const emptyText = await ctx.eval("document.getElementById('tel-empty').textContent");
+  if (emptyText.indexOf("No events match the current event category filter.") < 0) {
+    throw new Error("empty state must name the active filter: " + JSON.stringify(emptyText));
+  }
+  const restored = JSON.parse(await snapshot());
+  if (restored.stats.historyCount !== before.stats.historyCount) {
+    throw new Error("hiding every category changed the collected history");
+  }
+  await ctx.eval("document.getElementById('tel-cats-all').click()");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 6", 8000, "All restores rows");
+  const count2 = await ctx.eval("document.getElementById('tel-event-count').textContent");
+  if (count2.indexOf("filtered by") >= 0) {
+    throw new Error("count line claims a filter after All: " + JSON.stringify(count2));
+  }
+
+  // The message-ID filter is preserved and composes with categories.
+  await ctx.eval(
+    "(function(){ var i = document.getElementById('tel-filter'); i.value = 'msg-1';" +
+    " i.dispatchEvent(new Event('input', {bubbles: true})); })()");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 1", 8000, "message-ID filter");
+  await toggle("tel-cats-chips", "message_local");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 0", 8000, "combined filters");
+  const emptyBoth = await ctx.eval("document.getElementById('tel-empty').textContent");
+  if (emptyBoth.indexOf("the current message ID and event category filters") < 0) {
+    throw new Error("empty state must name BOTH filters: " + JSON.stringify(emptyBoth));
+  }
+  const count3 = await ctx.eval("document.getElementById('tel-event-count').textContent");
+  if (count3.indexOf("filtered by message ID and event category") < 0) {
+    throw new Error("count line must name both filters: " + JSON.stringify(count3));
+  }
+  const filterKept = await ctx.eval("document.getElementById('tel-filter').value");
+  if (filterKept !== "msg-1") throw new Error("the message-ID filter was lost: " + JSON.stringify(filterKept));
+});
+
+scenario("tel.issue_summary_is_compact_and_details_expand", async (ctx) => {
+  // FAILURE class: a reported history gap.
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [telEvent({ seq: 1 }), telEvent({ seq: 2 })],
+        { first_seq: 1, last_seq: 2, count: 2, gap_before_cursor: true }),
+        { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 2", 15000, "telemetry rows");
+  await ctx.waitFor("!document.getElementById('tel-warning').hidden", 8000, "issue disclosure visible");
+
+  const collapsed = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ var d = document.getElementById('tel-warning');" +
+    " var body = document.getElementById('tel-warning-body');" +
+    " var sum = document.getElementById('tel-warning-summary');" +
+    " return {tag: d.tagName, open: d.open, hidden: d.hidden, cls: d.className," +
+    "  summaryText: document.getElementById('tel-warning-summary-text').textContent," +
+    "  summaryDisplay: getComputedStyle(sum).display," +
+    "  summaryHeight: sum.getBoundingClientRect().height," +
+    "  bodyHeight: body.getBoundingClientRect().height," +
+    "  bodyVisible: typeof body.checkVisibility === 'function'" +
+    "    ? body.checkVisibility({contentVisibilityAuto: true, opacityProperty: true, visibilityProperty: true})" +
+    "    : body.getBoundingClientRect().height > 0," +
+    "  height: d.getBoundingClientRect().height}; })())"));
+  if (collapsed.tag !== "DETAILS") throw new Error("the issue panel must be a native disclosure: " + collapsed.tag);
+  if (collapsed.hidden || collapsed.open) throw new Error("unexpected disclosure state: " + JSON.stringify(collapsed));
+  if (collapsed.summaryDisplay === "none" || !(collapsed.summaryHeight > 0)) {
+    throw new Error("the summary line must be genuinely visible while collapsed: " + JSON.stringify(collapsed));
+  }
+  if (collapsed.summaryText.indexOf("collection failure") < 0 || collapsed.summaryText.indexOf("history gap") < 0) {
+    throw new Error("a genuine failure must be named while collapsed: " + JSON.stringify(collapsed.summaryText));
+  }
+  // A closed <details> hides its content with content-visibility, so the
+  // body can still report its intrinsic size. What matters is that it is not
+  // rendered AND that the disclosure occupies only the summary line.
+  if (collapsed.bodyVisible) {
+    throw new Error("the detail body is rendered while collapsed: " + JSON.stringify(collapsed));
+  }
+  if (collapsed.height > collapsed.summaryHeight + 4) {
+    throw new Error("the collapsed disclosure occupies more than its summary line: " + JSON.stringify(collapsed));
+  }
+  // Compactness is measured, not assumed: the former full-width orange
+  // banner is replaced by a single collapsed line.
+  if (!(collapsed.height > 0 && collapsed.height <= 60)) {
+    throw new Error("collapsed issue summary is not compact: " + collapsed.height.toFixed(1) + "px");
+  }
+  if (collapsed.cls.indexOf("tel-issues-failure") < 0) {
+    throw new Error("a genuine failure must carry the failure emphasis: " + collapsed.cls);
+  }
+
+  await ctx.eval("document.getElementById('tel-warning-summary').click()");
+  await ctx.waitFor("document.getElementById('tel-warning').open", 5000, "disclosure expanded");
+  const expanded = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ var body = document.getElementById('tel-warning-body');" +
+    " var d = document.getElementById('tel-warning');" +
+    " return {detailsHeight: d.getBoundingClientRect().height," +
+    "  summaryHeight: document.getElementById('tel-warning-summary').getBoundingClientRect().height," +
+    "  bodyHeight: body.getBoundingClientRect().height," +
+    "  bodyVisible: typeof body.checkVisibility === 'function'" +
+    "    ? body.checkVisibility({contentVisibilityAuto: true, opacityProperty: true, visibilityProperty: true})" +
+    "    : body.getBoundingClientRect().height > 0," +
+    "  items: Array.prototype.map.call(body.querySelectorAll('li'), function(li){" +
+    "   return {cls: li.className, tag: (li.querySelector('.tel-issue-tag') || {}).textContent," +
+    "    text: li.textContent}; })}; })())"));
+  if (!expanded.bodyVisible || !(expanded.bodyHeight > 0)) {
+    throw new Error("the expanded body renders no visible content: " + JSON.stringify(expanded));
+  }
+  if (!(expanded.detailsHeight > collapsed.height + collapsed.summaryHeight)) {
+    throw new Error("expanding did not add the detail body to the disclosure: " + JSON.stringify(expanded));
+  }
+  if (expanded.items.length !== 1) throw new Error("expected 1 issue, got " + expanded.items.length);
+  if (expanded.items[0].cls.indexOf("tel-issue-failure") < 0) {
+    throw new Error("issue severity class missing: " + expanded.items[0].cls);
+  }
+  if (expanded.items[0].tag !== "failure") throw new Error("issue tag wrong: " + expanded.items[0].tag);
+  if (expanded.items[0].text.indexOf("History gap reported for gossipgrid-0") < 0) {
+    throw new Error("expanded detail lost the specific evidence: " + JSON.stringify(expanded.items[0].text));
+  }
+  // Collapsing again genuinely removes the body from layout.
+  await ctx.eval("document.getElementById('tel-warning-summary').click()");
+  await ctx.waitFor("!document.getElementById('tel-warning').open", 5000, "disclosure collapsed");
+  const recollapsed = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ var b = document.getElementById('tel-warning-body');" +
+    " return {visible: typeof b.checkVisibility === 'function'" +
+    "   ? b.checkVisibility({contentVisibilityAuto: true, opacityProperty: true, visibilityProperty: true})" +
+    "   : b.getBoundingClientRect().height > 0," +
+    "  height: document.getElementById('tel-warning').getBoundingClientRect().height}; })())"));
+  if (recollapsed.visible) throw new Error("the body is still rendered after collapsing: " + JSON.stringify(recollapsed));
+  if (recollapsed.height > collapsed.summaryHeight + 4) {
+    throw new Error("the disclosure still occupies the expanded body after collapsing: " + JSON.stringify(recollapsed));
+  }
+
+  // ACCOUNTING class: a fresh snapshot that intentionally omitted older
+  // retained history. Routine bounded-history accounting must NOT be
+  // presented with failure emphasis.
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [telEvent({ seq: 1 })],
+        { first_seq: 1, last_seq: 30, count: 30, has_more: true }),
+        { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("!document.getElementById('tel-warning').hidden", 15000, "accounting disclosure");
+  const acct = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ return {cls: document.getElementById('tel-warning').className," +
+    "  summaryText: document.getElementById('tel-warning-summary-text').textContent}; })())"));
+  if (acct.cls.indexOf("tel-issues-failure") >= 0) {
+    throw new Error("routine accounting must not carry failure emphasis: " + acct.cls);
+  }
+  if (acct.summaryText.indexOf("history accounting note") < 0) {
+    throw new Error("accounting must still be summarized: " + JSON.stringify(acct.summaryText));
+  }
+  if (acct.summaryText.indexOf("collection failure") >= 0) {
+    throw new Error("accounting must not be described as a collection failure: " + JSON.stringify(acct.summaryText));
+  }
+  await ctx.eval("document.getElementById('tel-warning-summary').click()");
+  await ctx.waitFor("document.getElementById('tel-warning').open", 5000, "accounting expanded");
+  const acctItem = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ var li = document.querySelector('#tel-warning-body li');" +
+    " return {cls: li.className, tag: li.querySelector('.tel-issue-tag').textContent, text: li.textContent}; })())"));
+  if (acctItem.cls.indexOf("tel-issue-accounting") < 0 || acctItem.tag !== "accounting") {
+    throw new Error("accounting issue misclassified: " + JSON.stringify(acctItem));
+  }
+  if (acctItem.text.indexOf("intentionally omitted") < 0) {
+    throw new Error("the omission must be explained explicitly: " + JSON.stringify(acctItem.text));
+  }
+
+  // A clean observation shows NO warning at all.
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [telEvent({ seq: 1 })],
+        { first_seq: 1, last_seq: 1, count: 1 }),
+        { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+  const clean = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ var d = document.getElementById('tel-warning');" +
+    " return {hidden: d.hidden, open: d.open, text: document.getElementById('tel-warning-summary-text').textContent}; })())"));
+  if (!clean.hidden) throw new Error("a clean observation must show no issue summary: " + JSON.stringify(clean));
+  if (clean.open) throw new Error("the disclosure must not start expanded");
+  if (clean.text !== "") throw new Error("a hidden summary must be cleared: " + JSON.stringify(clean.text));
+});
+
+scenario("tel.collection_failure_stays_visible_across_polls", async (ctx) => {
+  const gapView = telView([
+    telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+      telEvent({ seq: 1, kind: "gossip_inbound" }), telEvent({ seq: 2, kind: "gossip_inbound" }),
+    ], { first_seq: 1, last_seq: 2, count: 2, gap_before_cursor: true }),
+      { is_local: true, discovery_state: "local" }),
+  ]);
+  // A LATER clean page: no gap, no restart. The earlier evidence must
+  // survive it — a successful continuation never erases loss evidence.
+  const cleanView = telView([
+    telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+      telEvent({ seq: 3, kind: "antientropy" }), telEvent({ seq: 4, kind: "antientropy" }),
+    ], { first_seq: 1, last_seq: 4, count: 4 }),
+      { is_local: true, discovery_state: "local" }),
+  ]);
+
+  await ctx.ctl({ cluster: healthy3(), telemetry: { mode: "script", views: [gapView, cleanView] } });
+  await ctx.goto("/");
+  // Take control of the polling lifecycle so every collection round below is
+  // explicit rather than timer-driven.
+  await ctx.eval(
+    "(function(){ var a = document.getElementById('cv-auto'); a.checked = false;" +
+    " a.dispatchEvent(new Event('change', {bubbles: true})); })()");
+  await ctx.waitFor("!document.getElementById('tel-warning').hidden", 15000, "gap reported");
+  const gapSummary = await ctx.eval("document.getElementById('tel-warning-summary-text').textContent");
+  if (gapSummary.indexOf("history gap") < 0) {
+    throw new Error("gap not reported: " + JSON.stringify(gapSummary));
+  }
+
+  // Drive collection rounds until the CLEAN page has been processed (its two
+  // antientropy events join the bounded history).
+  let sawClean = false;
+  for (let i = 0; i < 8 && !sawClean; i++) {
+    await ctx.eval("window.GossipGridTelemetry.reload()");
+    await ctx.waitFor("!window.GossipGridTelemetry.stats().requesting", 8000, "collection round done");
+    sawClean = await ctx.eval(
+      "Array.prototype.some.call(document.querySelectorAll('#tel-events tr'), function(tr){" +
+      " return tr.querySelectorAll('td')[2].textContent === 'antientropy'; })");
+  }
+  if (!sawClean) throw new Error("the clean page was never collected");
+
+  const persistent = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ return {summary: document.getElementById('tel-warning-summary-text').textContent," +
+    " cls: document.getElementById('tel-warning').className," +
+    " gaps: document.getElementById('tel-gaps').textContent," +
+    " gapReportedCount: window.GossipGridTelemetry.stats().gapReportedCount," +
+    " historyCount: window.GossipGridTelemetry.stats().historyCount}; })())"));
+  if (persistent.summary.indexOf("history gap") < 0) {
+    throw new Error("a later clean page ERASED the gap evidence: " + JSON.stringify(persistent.summary));
+  }
+  if (persistent.cls.indexOf("tel-issues-failure") < 0) {
+    throw new Error("persistent loss evidence lost its failure emphasis: " + persistent.cls);
+  }
+  if (persistent.gapReportedCount !== 1) {
+    throw new Error("gap accounting wrong: " + JSON.stringify(persistent));
+  }
+  if (persistent.gaps.indexOf("Streams with reported gaps/restarts: 1") < 0) {
+    throw new Error("gap summary line wrong: " + JSON.stringify(persistent.gaps));
+  }
+  if (persistent.historyCount !== 4) {
+    throw new Error("collected history wrong after the clean page: " + persistent.historyCount);
+  }
+
+  // A genuine collection FAILURE is named in the always-visible summary.
+  await ctx.ctl({ telemetry: "error:500" });
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor("!window.GossipGridTelemetry.stats().requesting", 8000, "failed round done");
+  await ctx.waitFor(
+    "(document.getElementById('tel-warning-summary-text').textContent || '').indexOf('collection error') >= 0",
+    8000, "collection error named in the summary");
+  const errState = JSON.parse(await ctx.eval(
+    "JSON.stringify((function(){ return {summary: document.getElementById('tel-warning-summary-text').textContent," +
+    " cls: document.getElementById('tel-warning').className," +
+    " hidden: document.getElementById('tel-warning').hidden}; })())"));
+  if (errState.hidden) throw new Error("a collection failure must never be hidden");
+  if (errState.cls.indexOf("tel-issues-failure") < 0) {
+    throw new Error("a collection failure must carry failure emphasis: " + errState.cls);
+  }
+  await ctx.eval("document.getElementById('tel-warning-summary').click()");
+  await ctx.waitFor("document.getElementById('tel-warning').open", 5000, "error detail expanded");
+  const errBody = await ctx.eval("document.getElementById('tel-warning-body').textContent");
+  if (errBody.indexOf("500") < 0) {
+    throw new Error("the expanded detail must state the actual failure: " + JSON.stringify(errBody));
+  }
+  if (errBody.indexOf("history gap") < 0) {
+    throw new Error("the earlier gap evidence must survive a collection error: " + JSON.stringify(errBody));
+  }
+});
+
+scenario("selmsg.category_filter_never_changes_retrieval", async (ctx) => {
+  const msgId = SEL_MSG_A;
+  const matchAt = { 3: msgId, 57: msgId, 120: msgId, 203: msgId, 260: msgId, 299: msgId };
+  const views = selBuildStream(300, matchAt);
+  // Vary the recorded Kind so the category filter has something to hide: the
+  // matching events stay gossip_inbound, the rest alternate between two
+  // other documented categories. This mutates the FIXTURE before it is
+  // served, never a recorded event.
+  views.forEach((v) => v.replicas.forEach((rv) => rv.telemetry.events.forEach((ev) => {
+    if (!ev.message_id) ev.kind = (ev.seq % 3 === 0) ? "message_local" : "antientropy";
+  })));
+
+  await ctx.ctl({ cluster: "error:500", telemetry: { mode: "script", views: views } });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 50", 15000, "initial snapshot");
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 8000, "selmsg visible");
+  await ctx.waitFor("document.querySelectorAll('#selmsg-history tr').length === 2", 8000, "2 seeded rows");
+  const generalRows0 = await ctx.eval("document.querySelectorAll('#tel-events tr').length");
+
+  // Filter the SELECTED-message panel only.
+  await ctx.eval("(function(){ document.querySelector('#selmsg-cats-chips input[data-category=\"gossip_inbound\"]').click(); })()");
+  await ctx.waitFor("document.querySelectorAll('#selmsg-history tr').length === 0", 8000, "panel filtered");
+  const generalRows1 = await ctx.eval("document.querySelectorAll('#tel-events tr').length");
+  if (generalRows1 !== generalRows0) {
+    throw new Error("the selected-message filter leaked into the general panel: " +
+      generalRows0 + " -> " + generalRows1);
+  }
+  const emptyText = await ctx.eval("document.getElementById('selmsg-empty').textContent");
+  if (emptyText.indexOf("the current event category filter") < 0) {
+    throw new Error("the filtered panel must name its filter: " + JSON.stringify(emptyText));
+  }
+  if (emptyText.indexOf("2 event(s) are still tracked") < 0) {
+    throw new Error("the filtered panel must state that tracked history is unaffected: " + JSON.stringify(emptyText));
+  }
+  const prog = await ctx.eval("document.getElementById('selmsg-progress').textContent");
+  if (prog.indexOf("display filtered by category (tracked history and retrieval unaffected)") < 0) {
+    throw new Error("progress line must state the filter is display-only: " + JSON.stringify(prog));
+  }
+  let s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.historyCount !== 2) throw new Error("filtering changed tracked history: " + s.historyCount);
+
+  // Retrieve + Continue with the filter ACTIVE: the bounded session, its
+  // cursors and its completeness conclusion are untouched by presentation.
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 15000, "retrieval action 1 done");
+  s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.retrievePagesDone !== 5) throw new Error("action 1 should fetch exactly 5 pages, got " + s.retrievePagesDone);
+  if (!s.retrieveBudgetExhausted) throw new Error("action 1 should report the budget exhausted: " + JSON.stringify(s));
+  if (s.retrieveComplete) throw new Error("action 1 must not claim completion");
+  if (s.historyCount !== 6) throw new Error("filtering changed tracked history during retrieval: " + s.historyCount);
+  if (await ctx.eval("document.querySelectorAll('#selmsg-history tr').length") !== 0) {
+    throw new Error("retrieval silently cleared the display filter");
+  }
+  if (await ctx.eval("document.getElementById('selmsg-continue').hidden")) {
+    throw new Error("Continue must be offered while a source is pending");
+  }
+  await ctx.eval("document.getElementById('selmsg-continue').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 15000, "retrieval action 2 done");
+  s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.retrievePagesDone !== 6) throw new Error("continuation should add exactly 1 page, got " + s.retrievePagesDone);
+  if (!s.retrieveComplete) throw new Error("session should be complete after continuation: " + JSON.stringify(s));
+  if (s.historyCount !== 6) throw new Error("dedup or tracking broken under an active filter: " + s.historyCount);
+  if (s.retrieveSourceStatus["gossipgrid-0"] !== "complete") {
+    throw new Error("source status wrong: " + JSON.stringify(s.retrieveSourceStatus));
+  }
+  if (await ctx.eval("document.querySelectorAll('#selmsg-history tr').length") !== 0) {
+    throw new Error("the display filter was lost across retrieval");
+  }
+
+  // Restoring the category restores every tracked event.
+  await ctx.eval("document.getElementById('selmsg-cats-all').click()");
+  await ctx.waitFor("document.querySelectorAll('#selmsg-history tr').length === 6", 8000, "rows restored");
+
+  // Independence, other direction: filtering the GENERAL panel must not hide
+  // the selected message's events.
+  await ctx.eval("(function(){ document.querySelector('#tel-cats-chips input[data-category=\"antientropy\"]').click(); })()");
+  await ctx.waitFor(
+    "(document.getElementById('tel-event-count').textContent || '').indexOf('filtered by event category') >= 0",
+    8000, "general panel filter applied");
+  if (await ctx.eval("document.querySelectorAll('#selmsg-history tr').length") !== 6) {
+    throw new Error("the general filter leaked into the selected-message panel");
   }
 });
 
