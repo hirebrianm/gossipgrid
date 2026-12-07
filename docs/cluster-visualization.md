@@ -10,9 +10,11 @@ canonical lifecycle-enabled Kubernetes deployment on 2026-12-04 (CST)** (applica
 Stage 2 was **live-verified in the canonical deployment on 2026-12-06 (CST)** (application revision
 `bac007a97aadb29340bced0647045f4d20652497`; image digest
 `sha256:4bbdbc738ba8fb42759c27c46ef6e109edd4842a6d950b7c914b043a32c6c856`; see the
-[Stage 2 telemetry results](stage-2-telemetry-results.md)). Neither stage is marked fully accepted;
-full Milestone 7B acceptance remains outstanding. Stages 3–4 remain designed but not
-implemented. This document defines the
+[Stage 2 telemetry results](stage-2-telemetry-results.md)). Stage 3A (dedicated message
+propagation history and historical-retrieval correctness) implemented and locally tested
+(2026-12-06). Neither stage is marked fully
+accepted; full Milestone 7B acceptance remains outstanding. Stages 3B–4 remain designed but not
+implemented; the propagation animation is **Stage 3C** scope, not Stage 3B. This document defines the
 design for a cluster-wide view that composes per-replica diagnostics into a single operator-facing
 dashboard. It is
 **not** a new authorization mechanism, **not** a new transport, and **not** a new synchronization
@@ -846,6 +848,154 @@ production p99 evidence remains unverified).
   static analysis); the replication path's p99 latency is not measurably degraded by telemetry
   collection (benchmarks before/after); the UI correctly shows dropped events and "unknown"
   when data is unavailable.
+
+#### Stage 3A — Dedicated message propagation history (implemented 2026-12-06)
+
+**Implementation status:** Stage 3A is implemented and locally tested (2026-12-06), including
+the historical-retrieval correctness pass applied the same day: bounded retrieval sessions with
+a fixed source set and pinned stream identities, per-action retrieval budgets (reset on every
+Retrieve/Continue invocation), shared live/history request ownership so polling and retrieval
+never overlap, and honest terminal source outcomes (complete / gap / incomplete /
+stream_restarted / missing / unavailable / disabled / unestablished). The final-acceptance
+corrections pass (2026-12-06) additionally fixed two independently reproduced defects:
+initially unavailable telemetry sources are now included in bounded retrieval accounting
+(the session's fixed source set is the union of established live cursors AND the actual
+membership observation; sources without sufficient stream information remain explicitly
+incomplete and are never retrieved from), and the coverage-helper regression is deterministic
+under any TMPDIR configuration (isolated synthetic repositories with sibling temporary bases
+inside the scratch area). It is
+**not** marked live-verified or architect-accepted; full Milestone 7B acceptance remains
+outstanding. Stages 3B–4 remain designed but not implemented; the propagation animation is
+Stage 3C scope, not Stage 3B.
+
+Stage 3A solves the demonstrated problem from the Stage 2 live verification: routine
+anti-entropy activity displaced all events associated with the selected message from the
+browser's bounded 200-event general history, requiring browser-console scripts to recover
+49 message-specific events through the existing incremental telemetry API.
+
+**Selected-message history:**
+
+- A separate, bounded event history (max 500 events) for ONE explicitly selected immutable
+  message ID is maintained independently of the general telemetry history.
+- A message is automatically selected after a valid successful submission (201 with a
+  validated acknowledgment body).
+- An existing message can be selected by clicking its ID in the message list.
+- Selected-message history is seeded from matching events already in the general history.
+- Subsequent matching events are captured into the selected history BEFORE general-history
+  eviction, so they survive even when >200 unrelated events displace them from the general view.
+- Deduplication uses the same stream-identity:sequence-number key as the general history.
+- An explicit maximum retained event count (500) with browser-discarded event accounting.
+- All associated indexes, cursors, and bookkeeping are bounded.
+- Selection changes clear and replace the previous state coherently.
+- No persistent browser storage is used.
+
+**Historical event retrieval:**
+
+- Reuses `GET /api/telemetry` and its existing per-source incremental cursor contract.
+- A visible "Retrieve history" control retrieves retained historical events for the selected
+  message from all source replicas.
+- "Retrieve history" always starts a NEW bounded retrieval session: a fixed source set (the
+  union of the established live cursor identities AND the rows of the actual membership
+  observation when the session begins — later membership churn cannot alter it), a pinned
+  stream identity per source (a restart response is terminal and never silently
+  re-pinned to a replacement stream), and persistent per-source cursors.
+- Initially missing, unavailable, disabled, or unknown members (no live cursor) join the
+  fixed source set as terminal, explicitly incomplete sources: the session NEVER retrieves
+  from an unestablished stream as though its history were known, and the creation-time
+  membership summary counts (unavailable / missing-from-discovery / omitted-by-cap /
+  partial-aggregation) are accounted in the session and exposed via `stats()` — omitted
+  membership can never be silently narrowed out of the conclusion.
+- "Continue history" resumes the EXISTING session: sequence targets and per-source cursors are
+  never reset, so continuation genuinely advances past the previous action's stopping point.
+- Uses established stream identities and explicit zero cursors to retrieve older retained history.
+- Historical retrieval cursors are kept SEPARATE from normal live collection cursors — live
+  cursors are never overwritten.
+- A finite per-source sequence target (captured from the live cursor at session start, never
+  recomputed) prevents indefinite chasing of newly generated events; events beyond the target
+  window are excluded from the merge.
+- Bounded pages (max 5) and requests (max 8) per retrieval action — each Retrieve/Continue
+  invocation resets its own budget; cumulative counters still report session totals.
+- Explicit progress reporting and continuation controls when the budget is exhausted.
+- Live polling and historical retrieval never run simultaneously: one shared request-ownership
+  slot ("live" vs "history") is acquired before any telemetry request and released on every
+  completion, cancellation, error, and empty-source path.
+- Coordinates with existing polling and cancellation (hidden-document cancels retrieval; a
+  selection change cancels it and a delayed response for the old selection cannot modify the
+  new one).
+- Every source reaches an honest terminal status — complete, gap, incomplete, stream_restarted,
+  missing, unavailable, disabled, or unestablished (no established stream cursor/identity for
+  this session — insufficient stream information). A reported gap or a stream restart is never
+  accepted as complete, and the session is only reported complete when EVERY source in the
+  fixed set reached its target with the clean "complete" status AND the creation-time
+  membership observation fully covered the membership (no omitted, missing-from-discovery, or
+  unavailable members). An empty result never implies the message was never propagated.
+- Never automatically repeats an unlimited historical scan.
+
+**Resource bounds:**
+
+| Bound | Value | Purpose |
+| --- | --- | --- |
+| SELMSG_MAX_HISTORY | 500 | Maximum retained selected-message events |
+| SELMSG_RETRIEVE_MAX_PAGES | 5 | Bounded pages per retrieval action |
+| SELMSG_RETRIEVE_MAX_REQUESTS | 8 | Bounded total requests per retrieval action |
+| TEL_MAX_HISTORY | 200 | General history (unchanged) |
+| TEL_MAX_IDENTITIES | 64 | Per-identity bookkeeping cap (unchanged) |
+
+**Frontend interface (prepared for Stage 3C propagation animation):**
+
+`window.GossipGridSelectedHistory` exposes:
+
+- `selected()` — the currently selected message ID ("" = none)
+- `history()` — independent snapshot copies of the selected-message event history
+- `stats()` — bounded accounting (history count, evictions, retrieval state, per-source
+  status snapshot, and creation-time membership accounting)
+- `select(messageId)` / `deselect()` — programmatic selection
+- `retrieve()` — start a FRESH bounded historical retrieval session
+- `continueRetrieve()` — resume the existing retrieval session (never resets targets or cursors)
+- `authorityClass(event)` — classify one event using the same rules as the general panel
+
+**Test coverage:**
+
+The headless-Chrome behavioral suite was extended from 50 to 60 scenarios in the initial
+Stage 3A pass (auto-selection on submission, survival of matching events beyond 200 unrelated
+events, historical retrieval recovering omitted events, retrieval not disturbing live cursors,
+selection changes clearing history coherently, deselection, bounded history with discard
+accounting, hidden-document cancellation, message-ID click selection, and honest empty-result
+indicators).
+
+The historical-retrieval correctness pass (2026-12-06) reworked all 10 Stage 3A fixtures to
+honor the real telemetry API contract — canonical 32-hex stream identities, at most 50 events
+per page, contiguous page sequences, and fresh-snapshot vs incremental-read semantics matching
+the server — and extended the suite from 60 to 71 scenarios. The 11 new scenarios cover:
+multi-page retrieval continuing across actions with per-action budgets, the retrieval window
+excluding events beyond the target, honest gap and stream-restart reporting, distinct terminal
+source outcomes (missing/disabled/unavailable/initially-unavailable), cancellation with delayed
+responses during selection changes, live and history requests never overlapping (proven with
+stub-server telemetry concurrency tracking), live events updating the visible selected-message
+panel and authority column, the fixed source set across membership churn, deduplication and
+independent snapshot copies, and ownership release on empty-source retrieval.
+
+The final-acceptance corrections pass (2026-12-06) extended the suite from 71 to 72 scenarios
+and corrected the two fixture expectations that had deliberately excluded an initially
+unavailable replica from the retrieval session: an initially unavailable member (no live
+cursor) is now accounted from the membership observation as a terminal, explicitly incomplete
+source whose later-delivered events are still never merged. The new scenario proves the
+architect's reproduction as a regression: with one fully observed and one initially
+unavailable replica, the observable source completes while the unavailable replica prevents
+any "complete" cluster-history conclusion — it appears in the source-status snapshot and the
+membership accounting, is named by the incomplete-history indicator, and is never queried
+(proven through the stub's recorded `after` request parameters). The fixture helper's
+unavailable-outcome list was also corrected to mirror the server's classification exactly
+(`unreachable` counts as unavailable).
+
+**Limitations:**
+
+- No propagation animation (Stage 3C scope, not Stage 3B).
+- No replay playback or adjustable speed.
+- No per-replica message counts.
+- No event-category filtering.
+- Cross-replica timestamp differences are displayed but never interpreted as causal ordering.
+- The topology remains dynamic and is never hardcoded to five replicas.
 
 #### Stage 3 — Replication visualization
 

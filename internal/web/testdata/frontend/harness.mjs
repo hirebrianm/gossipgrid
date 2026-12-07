@@ -371,15 +371,19 @@ scenario("cv.selection_detail_removal_and_preservation", async (ctx) => {
   if (!detail.includes("READY")) throw new Error("detail missing lifecycle state: " + detail.slice(0, 200));
 
   // Selection is preserved across an ordinary refresh when the node exists.
+  // The two detail waits are load-tolerant (15s): under `make qa` this suite
+  // runs concurrently with the multi-minute cmd/gossipgrid suite, and a 5s
+  // render wait was observed to time out once under that parallel load. The
+  // assertion itself is unchanged — only the settle budget.
   await ctx.ctl({ cluster: cvFixture([localReplica(), remoteReplica("gossipgrid-1"), remoteReplica("gossipgrid-2")], { aggregated_at: "2026-12-04T12:06:00Z" }) });
   await ctx.eval("document.getElementById('cv-refresh').click()");
-  await ctx.waitFor("(document.getElementById('cv-detail').textContent || '').indexOf('gossipgrid-1') >= 0", 5000, "detail preserved after refresh");
+  await ctx.waitFor("(document.getElementById('cv-detail').textContent || '').indexOf('gossipgrid-1') >= 0", 15000, "detail preserved after refresh");
 
   // When the selected replica is genuinely removed, the detail safely
   // returns to the empty state (cvRenderDetail(null) must not throw).
   await ctx.ctl({ cluster: cvFixture([localReplica(), remoteReplica("gossipgrid-2")], { aggregated_at: "2026-12-04T12:07:00Z" }) });
   await ctx.eval("document.getElementById('cv-refresh').click()");
-  await ctx.waitFor("(document.getElementById('cv-detail').textContent || '').indexOf('Select a node') >= 0", 5000, "empty detail after removal");
+  await ctx.waitFor("(document.getElementById('cv-detail').textContent || '').indexOf('Select a node') >= 0", 15000, "empty detail after removal");
 });
 
 scenario("cv.keyboard_selection_and_focus_retention", async (ctx) => {
@@ -2029,6 +2033,1264 @@ scenario("tel.polling_respects_visibility_and_cancels_in_flight_work", async (ct
 
 // == Unified button system ====================================================
 
+// == Selected-Message History (Milestone 6B Stage 3A) =========================
+
+// Shared Stage 3A fixture helpers.
+//
+// Stream identities are CANONICAL 32-hex-digit strings — the exact form the
+// telemetry recorder produces (16 bytes, lowercase hex) — so the fixtures
+// match the real GET /api/telemetry contract. Every scripted page honours the
+// browser's requested page limit (limit=50): no fixture page returns more
+// than 50 events, and page sequences are contiguous (page N+1 starts at the
+// previous page's last sequence + 1), exactly as the server's incremental
+// cursor contract produces. First/last/count describe the RETAINED range,
+// as the recorder reports it.
+const SEL_STREAM = "0123456789abcdef0123456789abcdef";
+const SEL_STREAM_REPLACEMENT = "fedcba9876543210fedcba9876543210";
+const SEL_MSG_A = "01a24d12-2127-76aa-a29c-ca3787a13629";
+const SEL_MSG_B = "01a24d12-2127-76aa-a29c-ca3787a13630";
+
+// selEv builds one event of the selected-message fixture stream.
+function selEv(seq, messageId, extra) {
+  return telEvent(Object.assign({
+    stream_id: SEL_STREAM,
+    seq: seq,
+    timestamp: "2026-12-04T12:00:00Z",
+    kind: "gossip_inbound",
+    outcome: "inserted",
+    message_id: messageId || "",
+  }, extra || {}));
+}
+
+// selPage builds one contract-honouring page on SEL_STREAM: `retained`
+// describes the retained range {first, last, count} as the server reports it.
+function selPage(events, retained, extra) {
+  return telPage(SEL_STREAM, events, Object.assign({
+    first_seq: retained.first,
+    last_seq: retained.last,
+    count: retained.count,
+  }, extra || {}));
+}
+
+// selBuildStream builds the contract-honouring view sequence for a stream
+// that retains `total` events and where matchAt maps absolute sequence ->
+// messageId for the selected-message events:
+//   - view 1: the FRESH SNAPSHOT the first cursor-less request receives —
+//     the newest min(total, 50) retained events (has_more reports the
+//     uncollected older history; a snapshot carries no continuation cursor),
+//   - following views: the incremental retrieval pages — contiguous,
+//     oldest-first, at most 50 events each, with has_more + next_seq while
+//     the page is truncated by the limit.
+function selBuildStream(total, matchAt) {
+  const evFor = (s) => selEv(s, matchAt[s] || "unrelated-" + s);
+  const range = (from, to) => {
+    const out = [];
+    for (let s = from; s <= to; s++) out.push(evFor(s));
+    return out;
+  };
+  const snapCount = Math.min(total, 50);
+  const snapshot = telView([telReplica("gossipgrid-0", selPage(
+    range(total - snapCount + 1, total),
+    { first: 1, last: total, count: total },
+    total > 50 ? { has_more: true } : {}),
+    { is_local: true, discovery_state: "local" })]);
+  const views = [snapshot];
+  for (let from = 1; from <= total; from += 50) {
+    const to = Math.min(from + 49, total);
+    views.push(telView([telReplica("gossipgrid-0", selPage(
+      range(from, to),
+      { first: 1, last: total, count: total },
+      to === total ? {} : { has_more: true, next_seq: to })) ]));
+  }
+  return views;
+}
+
+// selWaitTelReady waits until the telemetry panel has rendered its first
+// response (the deterministic readiness signal for scenarios that select a
+// message before loading events).
+function selWaitTelReady(ctx) {
+  return ctx.waitFor(
+    "(function(){ var el = document.getElementById('tel-availability');" +
+    " return el && el.textContent.indexOf('Replicas:') === 0; })()",
+    8000, "telemetry panel ready");
+}
+
+// selWaitCounter polls the stub counters until the predicate holds.
+async function selWaitCounter(ctx, pred, timeoutMs, what) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const c = await ctx.counters();
+    if (pred(c)) return c;
+    if (Date.now() > deadline) throw new Error("timeout waiting for counters: " + what);
+    await sleep(50);
+  }
+}
+
+scenario("selmsg.submission_auto_selects_message_and_shows_dedicated_history", async (ctx) => {
+  // A successful submission auto-selects the message for dedicated history.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", selPage(
+        [selEv(1, msgId, { kind: "message_local", outcome: "stored" })],
+        { first: 1, last: 1, count: 1 }), { is_local: true, discovery_state: "local" }),
+    ]),
+    msgPost: { mode: "ok", id: msgId, body: "test message", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    messages: { messages: [{ id: msgId, body: "test message", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" }], total: 1 },
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length >= 1", 8000, "telemetry row");
+
+  // Submit a message.
+  await ctx.eval(
+    "(function(){ document.getElementById('msg-body').value = 'test message';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor("document.getElementById('selmsg-container') && !document.getElementById('selmsg-container').hidden", 8000, "selmsg container visible");
+
+  // Verify the selected message ID is displayed.
+  const selId = await ctx.eval("document.getElementById('selmsg-id').textContent");
+  if (!selId.includes(msgId)) throw new Error("selected message ID not shown: " + selId);
+
+  // Verify the public interface reports the selection.
+  const stats = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())");
+  const s = JSON.parse(stats);
+  if (s.messageId !== msgId) throw new Error("stats.messageId wrong: " + JSON.stringify(s));
+  if (s.historyCount < 1) throw new Error("stats.historyCount should be >= 1 after seeding: " + JSON.stringify(s));
+});
+
+scenario("selmsg.matching_events_survive_200_unrelated_events", async (ctx) => {
+  // Selected-message events are preserved even when >200 unrelated events
+  // would displace them from the general 200-event history. The unrelated
+  // flood is delivered in CONTRACT-HONOURING pages — 4x50 + 6 = 206 events
+  // in contiguous 50-event pages, exactly what incremental collection with
+  // limit=50 produces — never one impossible 206-event page.
+  // Two-phase: select first, then load events so capture happens before eviction.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({ cluster: "error:500", telemetry: disabledTelView() });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+
+  // Select the message BEFORE loading events.
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  // Five contiguous pages (seq 1..206); seq 1 matches the selected message.
+  const views = [];
+  let seq = 0;
+  for (let p = 0; p < 5; p++) {
+    const pageSize = p < 4 ? 50 : 6;
+    const events = [];
+    for (let i = 0; i < pageSize; i++) {
+      seq++;
+      events.push(seq === 1
+        ? selEv(1, msgId, { kind: "message_local", outcome: "stored" })
+        : selEv(seq, "unrelated-" + seq));
+    }
+    views.push(telView([telReplica("gossipgrid-0",
+      selPage(events, { first: 1, last: seq, count: seq }),
+      { is_local: true, discovery_state: "local" })]));
+  }
+  await ctx.ctl({ telemetry: { mode: "script", views: views } });
+  for (let k = 1; k <= 5; k++) {
+    await ctx.eval("window.GossipGridTelemetry.reload()");
+    // The general history caps at 200: pages 1-4 fill it, page 5 evicts.
+    await ctx.waitFor(
+      "window.GossipGridTelemetry.stats().historyCount === " + Math.min(50 * k, 200),
+      8000, "page " + k + " merged");
+  }
+  // The final page pushes the general history over its 200-event cap: the
+  // 6 excess events are explicitly accounted for as browser evictions.
+  await ctx.waitFor("window.GossipGridTelemetry.stats().browserEvicted === 6", 8000, "general eviction");
+
+  // The selected history should have the 1 matching event.
+  const selHist = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())");
+  const hist = JSON.parse(selHist);
+  if (hist.length !== 1) throw new Error("expected 1 selected event, got " + hist.length);
+  if (hist[0].event.message_id !== msgId) throw new Error("wrong event in selected history");
+
+  // General history should have evicted some events (>200 total, cap 200).
+  const telStats = await ctx.eval("JSON.stringify(window.GossipGridTelemetry.stats())");
+  const ts = JSON.parse(telStats);
+  if (ts.historyCount !== 200) throw new Error("general history should be capped at 200, got " + ts.historyCount);
+  if (ts.browserEvicted !== 6) throw new Error("general history should report 6 evictions: " + JSON.stringify(ts));
+
+  // The selected history still has the event (preserved despite eviction),
+  // with NO evictions of its own.
+  const selHistAfter = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())");
+  const histAfter = JSON.parse(selHistAfter);
+  if (histAfter.length !== 1) throw new Error("selected event was lost after general eviction");
+  const selStats = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (selStats.browserEvicted !== 0) throw new Error("selected history should have no evictions: " + JSON.stringify(selStats));
+});
+
+scenario("selmsg.historical_retrieval_recovers_omitted_events", async (ctx) => {
+  // Historical retrieval recovers matching events that the initial snapshot
+  // never collected. Contract model: the stream retains 60 events; the
+  // first (cursor-less) request is a FRESH SNAPSHOT returning the newest 50
+  // (seq 11..60, has_more=true, no continuation cursor — the older history
+  // is reachable only by incremental reads). Retrieval then drains the
+  // full retained range in contiguous 50-event pages with the explicit
+  // zero cursor.
+  const msgId = SEL_MSG_A;
+  // seq 55 is inside the snapshot; seq 5 was omitted from it.
+  const views = selBuildStream(60, { 5: msgId, 55: msgId });
+
+  await ctx.ctl({
+    cluster: "error:500",
+    telemetry: { mode: "script", views: views },
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 50", 8000, "initial snapshot");
+
+  // Select the message: the snapshot's matching event (seq 55) seeds the
+  // dedicated history; seq 5 was never collected by the snapshot.
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  // Initial selected history has 1 event (seeded from general).
+  let selHist = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())");
+  if (JSON.parse(selHist).length !== 1) throw new Error("expected 1 seeded event");
+
+  // Trigger historical retrieval (both pages fit one action's budget).
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("window.GossipGridSelectedHistory.stats().retrievePagesDone >= 1", 8000, "retrieval page done");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 8000, "retrieval complete");
+
+  // Now should have 2 events (seq 55 seeded + seq 5 recovered).
+  selHist = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())");
+  const hist = JSON.parse(selHist);
+  if (hist.length !== 2) throw new Error("expected 2 events after retrieval, got " + hist.length);
+  const seqs = hist.map((h) => h.event.seq).sort((a, b) => a - b);
+  if (seqs[0] !== 5 || seqs[1] !== 55) throw new Error("wrong event sequences: " + JSON.stringify(seqs));
+
+  // Verify the retrieval is honestly complete and the source reached its
+  // finite target (the live cursor the session captured at creation).
+  const stats = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())");
+  const s = JSON.parse(stats);
+  if (!s.retrieveComplete) throw new Error("retrieval should be complete: " + JSON.stringify(s));
+  if (s.retrieveSourceStatus["gossipgrid-0"] !== "complete") {
+    throw new Error("source status wrong: " + JSON.stringify(s.retrieveSourceStatus));
+  }
+});
+
+scenario("selmsg.retrieval_does_not_disturb_live_cursors", async (ctx) => {
+  // Historical retrieval uses separate cursors and does not overwrite the
+  // live collection cursors or the general history. Contract model: a
+  // 60-event stream, fresh snapshot 11..60, retrieval drains 1..50 then
+  // 51..60 in contiguous pages.
+  const msgId = SEL_MSG_A;
+  const views = selBuildStream(60, { 5: msgId, 55: msgId });
+  await ctx.ctl({ cluster: "error:500", telemetry: { mode: "script", views: views } });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 50", 8000, "initial snapshot");
+
+  // Record live cursors and general history before retrieval.
+  const cursorsBefore = await ctx.eval("JSON.stringify(window.GossipGridTelemetry.cursors())");
+  const cb = JSON.parse(cursorsBefore);
+  if (!cb["gossipgrid-0"] || cb["gossipgrid-0"].afterSeq !== 60) {
+    throw new Error("snapshot cursor did not reach the retained last sequence: " + cursorsBefore);
+  }
+  const generalBefore = await ctx.eval("window.GossipGridTelemetry.stats().historyCount");
+
+  // Select and retrieve.
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("window.GossipGridSelectedHistory.stats().retrievePagesDone >= 2", 8000, "retrieval pages");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 8000, "retrieval done");
+
+  // Live cursors must be unchanged.
+  const cursorsAfter = await ctx.eval("JSON.stringify(window.GossipGridTelemetry.cursors())");
+  if (cursorsBefore !== cursorsAfter) {
+    throw new Error("live cursors changed after retrieval: before=" + cursorsBefore + " after=" + cursorsAfter);
+  }
+  // The general history must be unchanged too (retrieval never merges into
+  // it — only the bounded selected-message history grows).
+  const generalAfter = await ctx.eval("window.GossipGridTelemetry.stats().historyCount");
+  if (generalAfter !== generalBefore) {
+    throw new Error("general history changed after retrieval: " + generalBefore + " -> " + generalAfter);
+  }
+  // The retrieval session tracked its own separate progress to completion.
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (!s.retrieveComplete || s.retrieveSourceStatus["gossipgrid-0"] !== "complete") {
+    throw new Error("retrieval session did not complete cleanly: " + JSON.stringify(s));
+  }
+});
+
+scenario("selmsg.selection_change_clears_previous_history", async (ctx) => {
+  // Changing the selection clears the previous message's history coherently.
+  const msgA = SEL_MSG_A;
+  const msgB = SEL_MSG_B;
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", selPage([
+        selEv(1, msgA, { kind: "message_local", outcome: "stored" }),
+        selEv(2, msgB, { kind: "message_local", outcome: "stored" }),
+      ], { first: 1, last: 2, count: 2 }), { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length >= 2", 8000, "telemetry");
+
+  // Select message A.
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgA) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+  let hist = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())");
+  if (JSON.parse(hist).length !== 1) throw new Error("expected 1 event for msgA");
+
+  // Switch to message B.
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgB) + ")");
+  await ctx.waitFor("true", 2000, "settle");
+  hist = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())");
+  const h = JSON.parse(hist);
+  if (h.length !== 1) throw new Error("expected 1 event for msgB, got " + h.length);
+  if (h[0].event.message_id !== msgB) throw new Error("wrong message in history after selection change");
+
+  const selId = await ctx.eval("document.getElementById('selmsg-id').textContent");
+  if (!selId.includes(msgB)) throw new Error("selected ID not updated: " + selId);
+
+  // Re-selecting the ALREADY-selected message preserves its history exactly
+  // (a deliberate re-click must not discard retrieved/seeded history).
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgB) + ")");
+  hist = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())");
+  const h2 = JSON.parse(hist);
+  if (h2.length !== 1 || h2[0].event.message_id !== msgB) {
+    throw new Error("re-selecting the same message changed its history: " + JSON.stringify(h2));
+  }
+});
+
+scenario("selmsg.deselection_returns_to_general_view", async (ctx) => {
+  // Deselecting clears the selected-message state and hides the container,
+  // and "Back to general" must NOT retain the exact-message filter that a
+  // confirmed submission sets automatically: the general activity view is
+  // restored unfiltered.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", selPage([
+        selEv(1, msgId, { kind: "message_local", outcome: "stored" }),
+        selEv(2, "unrelated-2"),
+      ], { first: 1, last: 2, count: 2 }), { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 2", 8000, "telemetry");
+
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  // Reproduce the submission-time automatic exact-message filter.
+  await ctx.eval("window.GossipGridTelemetry.filter(" + JSON.stringify(msgId) + ")");
+  const filteredRows = await ctx.eval("document.querySelectorAll('#tel-events tr').length");
+  if (filteredRows !== 1) throw new Error("filter should narrow to the one matching event, got " + filteredRows);
+
+  // Click "Back to general".
+  await ctx.eval("document.getElementById('selmsg-deselect').click()");
+  await ctx.waitFor("document.getElementById('selmsg-container').hidden", 5000, "selmsg hidden");
+
+  const filterAfter = await ctx.eval("document.getElementById('tel-filter').value");
+  if (filterAfter !== "") throw new Error("Back to general retained the exact-message filter: " + JSON.stringify(filterAfter));
+  const rowsAfter = await ctx.eval("document.querySelectorAll('#tel-events tr').length");
+  if (rowsAfter !== 2) throw new Error("general view should be unfiltered after deselect, got " + rowsAfter + " rows");
+
+  const stats = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())");
+  const s = JSON.parse(stats);
+  if (s.messageId !== "") throw new Error("messageId should be empty after deselect");
+  if (s.historyCount !== 0) throw new Error("history should be empty after deselect");
+});
+
+scenario("selmsg.bounded_history_accounts_for_discarded_events", async (ctx) => {
+  // The selected-message history is bounded and accounts for discards.
+  // The 510-event flood is delivered in CONTRACT-HONOURING pages — 10x50 +
+  // 10 contiguous events, exactly what incremental collection with
+  // limit=50 produces — never one impossible 510-event page.
+  // Two-phase: select first, then load events so capture happens before eviction.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({ cluster: "error:500", telemetry: disabledTelView() });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+
+  // Select the message BEFORE loading events.
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  // 11 contiguous pages covering seq 1..510 (exceeds the 500 cap).
+  const views = [];
+  for (let from = 1; from <= 501; from += 50) {
+    const to = Math.min(from + 49, 510);
+    const events = [];
+    for (let s = from; s <= to; s++) events.push(selEv(s, msgId));
+    views.push(telView([telReplica("gossipgrid-0",
+      selPage(events, { first: 1, last: 510, count: 510 }),
+      { is_local: true, discovery_state: "local" })]));
+  }
+  await ctx.ctl({ telemetry: { mode: "script", views: views } });
+  for (let k = 1; k <= 10; k++) {
+    await ctx.eval("window.GossipGridTelemetry.reload()");
+    await ctx.waitFor(
+      "window.GossipGridSelectedHistory.stats().historyCount === " + (50 * k),
+      8000, "selected page " + k + " captured");
+  }
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor("window.GossipGridSelectedHistory.stats().browserEvicted === 10", 8000, "bounded eviction");
+
+  const stats = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())");
+  const s = JSON.parse(stats);
+  if (s.historyCount !== 500) throw new Error("history should be capped at 500, got " + s.historyCount);
+  if (s.browserEvicted !== 10) throw new Error("expected 10 evictions, got " + s.browserEvicted);
+  if (s.maxHistory !== 500) throw new Error("maxHistory should be 500: " + JSON.stringify(s));
+});
+
+scenario("selmsg.hidden_document_cancels_retrieval", async (ctx) => {
+  // Hiding the document cancels in-flight historical retrieval AND releases
+  // the shared request-ownership slot, so live collection can resume the
+  // moment the tab becomes visible again.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: { mode: "slow", ms: 2000, fixture: telView([
+      telReplica("gossipgrid-0", selPage(
+        [selEv(1, msgId, { kind: "message_local", outcome: "stored" })],
+        { first: 1, last: 1, count: 1 }), { is_local: true, discovery_state: "local" }),
+    ]) },
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length >= 1", 8000, "telemetry");
+
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  // Start retrieval (will be slow).
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await sleep(100); // let the request start
+
+  // Simulate document hidden.
+  await ctx.eval(
+    "(function(){ Object.defineProperty(document, 'hidden', {value:true, writable:true, configurable:true});" +
+    " document.dispatchEvent(new Event('visibilitychange')); })()");
+  await sleep(200);
+
+  // Retrieval should be cancelled.
+  const stats = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())");
+  const s = JSON.parse(stats);
+  if (s.retrieving) throw new Error("retrieval should be cancelled on hide: " + JSON.stringify(s));
+
+  // Restore document.hidden. Collection resumes immediately (the cancelled
+  // retrieval released its ownership slot — a stuck owner would block this).
+  await ctx.eval(
+    "(function(){ delete document.hidden;" +
+    " document.dispatchEvent(new Event('visibilitychange')); })()");
+  await ctx.waitFor("!window.GossipGridTelemetry.stats().requesting", 10000, "resumed poll settled");
+});
+
+scenario("selmsg.message_id_click_selects_for_history", async (ctx) => {
+  // Clicking a message ID in the message list selects it for history.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", selPage(
+        [selEv(1, msgId, { kind: "message_local", outcome: "stored" })],
+        { first: 1, last: 1, count: 1 }), { is_local: true, discovery_state: "local" }),
+    ]),
+    messages: { messages: [{ id: msgId, body: "click test", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" }], total: 1 },
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#msg-list li').length >= 1", 8000, "message list");
+
+  // Click the message ID element.
+  await ctx.eval(
+    "(function(){ var el = document.querySelector('#msg-list .msg-id');" +
+    " if (el) el.click(); })()");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible after click");
+
+  const selId = await ctx.eval("document.getElementById('selmsg-id').textContent");
+  if (!selId.includes(msgId)) throw new Error("clicked message not selected: " + selId);
+});
+
+scenario("selmsg.empty_result_does_not_imply_non_propagation", async (ctx) => {
+  // An empty selected-message history shows an honest indicator that does
+  // NOT imply the message was never propagated.
+  const msgId = SEL_MSG_A;
+  // Telemetry with NO events for this message.
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", selPage(
+        [selEv(1, "other-msg")],
+        { first: 1, last: 1, count: 1 }), { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length >= 1", 8000, "telemetry");
+
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  // The empty state should be visible and honest.
+  const emptyVisible = await ctx.eval("!document.getElementById('selmsg-empty').hidden");
+  if (!emptyVisible) throw new Error("empty state should be visible");
+  const emptyText = await ctx.eval("document.getElementById('selmsg-empty').textContent");
+  if (!/does NOT mean/.test(emptyText)) {
+    throw new Error("empty state must not imply non-propagation: " + JSON.stringify(emptyText));
+  }
+  if (!/Retrieve history/.test(emptyText)) {
+    throw new Error("empty state should suggest Retrieve history: " + JSON.stringify(emptyText));
+  }
+});
+
+// == Stage 3A Historical Retrieval Correctness regressions ====================
+//
+// The scenarios below demonstrate the corrected retrieval semantics with
+// fixtures that honour the real GET /api/telemetry contract (canonical
+// 32-hex stream identities, contiguous page sequences, at most the
+// requested 50 events per page).
+
+scenario("selmsg.multi_page_retrieval_continues_across_actions", async (ctx) => {
+  // A 300-event stream: ONE retrieval action is budgeted at 5 pages (250
+  // events), so the first Retrieve cannot reach the target — and "Continue"
+  // resumes the SAME session (targets and cursors are not reset) to finish
+  // the remaining page. The retrieval cursors carried by the requests prove
+  // the persistent progress: the action-1 requests end at cursor 200 and
+  // the continuation's request carries cursor 250 — never zero again.
+  const msgId = SEL_MSG_A;
+  const views = selBuildStream(300, { 3: msgId, 57: msgId, 120: msgId, 203: msgId, 260: msgId, 299: msgId });
+  await ctx.ctl({ cluster: "error:500", telemetry: { mode: "script", views: views } });
+  await ctx.goto("/");
+  // The fresh snapshot delivers the newest 50 events (seq 251..300).
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 50", 8000, "initial snapshot");
+
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+  // Seeded from the snapshot: the matches at seq 260 and 299.
+  let s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.historyCount !== 2) throw new Error("expected 2 seeded events, got " + s.historyCount);
+
+  // Action 1: Retrieve — 5 pages (seq 1..250), then the per-action budget
+  // stops with the source still pending.
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 8000, "action 1 done");
+  s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.retrievePagesDone !== 5) throw new Error("action 1 should fetch exactly 5 pages, got " + s.retrievePagesDone);
+  if (!s.retrieveBudgetExhausted) throw new Error("action 1 should report the budget exhausted: " + JSON.stringify(s));
+  if (s.retrieveComplete) throw new Error("action 1 must NOT claim completion (target 300 not reached)");
+  if (!s.hasPendingSources) throw new Error("the source should still be pending: " + JSON.stringify(s));
+  if (s.historyCount !== 6) throw new Error("expected 6 events after action 1 (2 seeded + 4 merged), got " + s.historyCount);
+  // The Continue control is offered exactly while a session has pending work.
+  const contVisible = await ctx.eval("!document.getElementById('selmsg-continue').hidden");
+  if (!contVisible) throw new Error("Continue should be visible after an exhausted action");
+  // GENUINELY rendered, not merely property-visible: an author CSS display
+  // rule can override the hidden attribute, so assert computed display too.
+  const contDispOn = await ctx.eval("getComputedStyle(document.getElementById('selmsg-continue')).display");
+  if (contDispOn === "none") throw new Error("Continue should be genuinely rendered after an exhausted action");
+  // The persistent progress: the last action-1 request carried cursor 200.
+  let c = await ctx.counters();
+  if (c.telLastAfter !== "gossipgrid-0:" + SEL_STREAM + ":200") {
+    throw new Error("action-1 last cursor wrong: " + JSON.stringify(c.telLastAfter));
+  }
+
+  // Action 2: Continue — resumes the SAME session and fetches the final
+  // page (seq 251..300) from cursor 250. The matches at 260/299 were
+  // already seen (delivered by the snapshot), so dedup keeps the count.
+  await ctx.eval("document.getElementById('selmsg-continue').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 8000, "action 2 done");
+  s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.retrievePagesDone !== 6) throw new Error("continuation should add exactly 1 page, got " + s.retrievePagesDone);
+  if (!s.retrieveComplete) throw new Error("session should be complete after continuation: " + JSON.stringify(s));
+  if (s.hasPendingSources) throw new Error("no sources should be pending after completion");
+  if (s.retrieveSourceStatus["gossipgrid-0"] !== "complete") {
+    throw new Error("source status wrong: " + JSON.stringify(s.retrieveSourceStatus));
+  }
+  if (s.historyCount !== 6) throw new Error("dedup failed: expected 6 unique events, got " + s.historyCount);
+  // The continuation's request carried the PERSISTED cursor (250), proving
+  // targets/cursors were not reset by the resume.
+  c = await ctx.counters();
+  if (c.telLastAfter !== "gossipgrid-0:" + SEL_STREAM + ":250") {
+    throw new Error("continuation cursor wrong (must resume from 250, not 0): " + JSON.stringify(c.telLastAfter));
+  }
+  // Continue is hidden once no source has pending work — and GENUINELY
+  // hidden: the .btn display rule must not keep it visibly rendered
+  // (regression: the hidden property was true while the button still
+  // painted, because author CSS overrode the UA [hidden] style).
+  const contHidden = await ctx.eval("document.getElementById('selmsg-continue').hidden");
+  if (!contHidden) throw new Error("Continue should be hidden after completion");
+  const contDispOff = await ctx.eval("getComputedStyle(document.getElementById('selmsg-continue')).display");
+  if (contDispOff !== "none") throw new Error("Continue must be genuinely hidden after completion, computed display: " + contDispOff);
+  // The budget-exhausted notice must not linger as stale, contradictory
+  // feedback after the session completed (Continue hidden, status complete):
+  // it is actionable only while a source still has pending work.
+  const incHiddenMp = await ctx.eval("document.getElementById('selmsg-incomplete').hidden");
+  if (!incHiddenMp) throw new Error("stale budget-exhausted notice after a completed session");
+});
+
+scenario("selmsg.retrieval_window_excludes_events_beyond_target", async (ctx) => {
+  // The per-source target is FINITE and captured once: the session target is
+  // the live cursor at creation (60). The stream then grows, so the server
+  // legitimately delivers seq 51..100 in the second page — the browser must
+  // merge ONLY the events within the pinned window (seq <= 60) and never
+  // chase the newly generated activity.
+  const msgId = SEL_MSG_A;
+  const snapEvents = [];
+  for (let s = 11; s <= 60; s++) snapEvents.push(selEv(s, "unrelated-" + s));
+  const snapshot = telView([telReplica("gossipgrid-0",
+    selPage(snapEvents, { first: 1, last: 60, count: 60 }, { has_more: true }),
+    { is_local: true, discovery_state: "local" })]);
+  const p1Events = [];
+  for (let s = 1; s <= 50; s++) p1Events.push(selEv(s, s === 5 || s === 33 ? msgId : "unrelated-" + s));
+  const page1 = telView([telReplica("gossipgrid-0",
+    selPage(p1Events, { first: 1, last: 100, count: 100 }, { has_more: true, next_seq: 50 }))]);
+  const p2Events = [];
+  for (let s = 51; s <= 100; s++) p2Events.push(selEv(s, s === 55 || s === 70 || s === 88 ? msgId : "unrelated-" + s));
+  const page2 = telView([telReplica("gossipgrid-0",
+    selPage(p2Events, { first: 1, last: 100, count: 100 }))]);
+
+  await ctx.ctl({ cluster: "error:500", telemetry: { mode: "script", views: [snapshot, page1, page2] } });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 50", 8000, "initial snapshot");
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 8000, "retrieval done");
+
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (!s.retrieveComplete) throw new Error("retrieval should complete at the target: " + JSON.stringify(s));
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqs = hist.map((h) => h.event.seq).sort((a, b) => a - b);
+  // Only seq 5, 33 (page 1) and 55 (page 2, within the window) are merged.
+  // seq 70 and 88 were delivered by the server but lie BEYOND the finite
+  // target captured at session creation — they must not be merged.
+  if (seqs.join(",") !== "5,33,55") throw new Error("window enforcement failed, merged seqs: " + JSON.stringify(seqs));
+  // The live cursor is untouched by the retrieval (still 60).
+  const cursors = await ctx.eval("JSON.stringify(window.GossipGridTelemetry.cursors())");
+  if (JSON.parse(cursors)["gossipgrid-0"].afterSeq !== 60) {
+    throw new Error("live cursor changed: " + cursors);
+  }
+});
+
+scenario("selmsg.gap_during_retrieval_is_reported_not_complete", async (ctx) => {
+  // A retrieval page reporting gap_before_cursor=true (the cursor predates
+  // the oldest RETAINED event — earlier history was lost) must never be
+  // accepted as a clean completion: the source's terminal status is "gap",
+  // the session is NOT complete, and the panel explains the loss.
+  const msgId = SEL_MSG_A;
+  // Retained range 21..50 (seq 1..20 expired before collection began).
+  const snapEvents = [];
+  for (let s = 21; s <= 50; s++) snapEvents.push(selEv(s, s === 25 ? msgId : "unrelated-" + s));
+  const snapshot = telView([telReplica("gossipgrid-0",
+    selPage(snapEvents, { first: 21, last: 50, count: 30 }),
+    { is_local: true, discovery_state: "local" })]);
+  const retEvents = [];
+  for (let s = 21; s <= 50; s++) retEvents.push(selEv(s, s === 25 ? msgId : "unrelated-" + s));
+  const gapPage = telView([telReplica("gossipgrid-0",
+    selPage(retEvents, { first: 21, last: 50, count: 30 }, { gap_before_cursor: true }))]);
+
+  await ctx.ctl({ cluster: "error:500", telemetry: { mode: "script", views: [snapshot, gapPage] } });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 30", 8000, "initial snapshot");
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 8000, "retrieval done");
+
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.retrieveComplete) throw new Error("a gap must NOT be accepted as complete: " + JSON.stringify(s));
+  if (s.retrieveSourceStatus["gossipgrid-0"] !== "gap") {
+    throw new Error("source status should be 'gap', got: " + JSON.stringify(s.retrieveSourceStatus));
+  }
+  // The retained matching event is merged (deduped against the seeded copy).
+  if (s.historyCount !== 1) throw new Error("expected 1 deduped event, got " + s.historyCount);
+  // The incomplete-history indicator explains the loss honestly.
+  const incHidden = await ctx.eval("document.getElementById('selmsg-incomplete').hidden");
+  if (incHidden) throw new Error("incomplete indicator should be visible for a gap");
+  const incText = await ctx.eval("document.getElementById('selmsg-incomplete').textContent");
+  if (incText.indexOf("reported a history gap") === -1) {
+    throw new Error("incomplete text should explain the gap: " + JSON.stringify(incText));
+  }
+});
+
+scenario("selmsg.stream_restart_during_retrieval_is_not_silently_continued", async (ctx) => {
+  // The source restarted its event stream since the session was created:
+  // the retrieval request pinned the PREDECESSOR stream identity, and the
+  // server reports stream_restarted=true. The session must terminate that
+  // source as "stream_restarted" — never silently switch to the replacement
+  // stream and never present the result as complete.
+  const msgId = SEL_MSG_A;
+  const snapEvents = [];
+  for (let s = 1; s <= 10; s++) snapEvents.push(selEv(s, s === 3 ? msgId : "unrelated-" + s));
+  const snapshot = telView([telReplica("gossipgrid-0",
+    selPage(snapEvents, { first: 1, last: 10, count: 10 }),
+    { is_local: true, discovery_state: "local" })]);
+  // The restart response: the replacement stream identity, no events.
+  const restartView = telView([telReplica("gossipgrid-0",
+    telPage(SEL_STREAM_REPLACEMENT, [], { stream_restarted: true }))]);
+
+  await ctx.ctl({ cluster: "error:500", telemetry: { mode: "script", views: [snapshot, restartView] } });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 8000, "initial snapshot");
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 8000, "retrieval done");
+
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.retrieveComplete) throw new Error("a stream restart must NOT be accepted as complete: " + JSON.stringify(s));
+  if (s.retrieveSourceStatus["gossipgrid-0"] !== "stream_restarted") {
+    throw new Error("source status should be 'stream_restarted', got: " + JSON.stringify(s.retrieveSourceStatus));
+  }
+  if (s.retrieveErrors.length < 1 || s.retrieveErrors[0].indexOf("gossipgrid-0") === -1) {
+    throw new Error("restart should be recorded as an explicit error: " + JSON.stringify(s.retrieveErrors));
+  }
+  // No events from the replacement stream were merged; the seeded history
+  // is exactly the snapshot's matching event.
+  if (s.historyCount !== 1) throw new Error("history changed unexpectedly: " + s.historyCount);
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  if (hist[0].event.stream_id !== SEL_STREAM) {
+    throw new Error("history should only hold the pinned predecessor stream's event: " + JSON.stringify(hist[0].event.stream_id));
+  }
+  const incText = await ctx.eval("document.getElementById('selmsg-incomplete').textContent");
+  if (incText.indexOf("restarted its event stream") === -1) {
+    throw new Error("incomplete text should explain the restart: " + JSON.stringify(incText));
+  }
+});
+
+scenario("selmsg.retrieval_source_outcomes_are_distinct", async (ctx) => {
+  // Every per-source outcome is tracked and reported DISTINCTLY — a session
+  // is never claimed complete when sources stopped for different reasons:
+  //   gossipgrid-0: retrieved normally      -> "complete"
+  //   gossipgrid-1: observation failed      -> "unavailable" (telemetry null)
+  //   gossipgrid-2: collection disabled     -> "disabled"
+  //   gossipgrid-3: absent from membership  -> "missing"
+  //   gossipgrid-4: initially unavailable (first observation failed, so it
+  //                has NO live cursor) — it IS part of the membership
+  //                observation, so it joins the session's fixed set as a
+  //                terminal, explicitly incomplete "unavailable" source;
+  //                its later-delivered events must still be IGNORED (the
+  //                session never retrieves from an unestablished stream).
+  const msgId = SEL_MSG_A;
+  const snapReplica = (id, local) => telReplica(id, selPage(
+    Array.from({ length: 10 }, (_, i) => selEv(i + 1, "unrelated-" + (i + 1))),
+    { first: 1, last: 10, count: 10 }),
+    local ? { is_local: true, discovery_state: "local" } : {});
+  const initial = telView([
+    snapReplica("gossipgrid-0", true),
+    snapReplica("gossipgrid-1", false),
+    snapReplica("gossipgrid-2", false),
+    snapReplica("gossipgrid-3", false),
+    telReplica("gossipgrid-4", null, { observation_outcome: "peer_rejected" }),
+  ]);
+  // Retrieval response: g0 completes; g1 failed observation; g2 disabled;
+  // g3 absent; g4 — terminal "unavailable" since session creation —
+  // delivers a matching event that must be ignored.
+  const g0Events = [];
+  for (let s = 1; s <= 10; s++) g0Events.push(selEv(s, s === 7 ? msgId : "unrelated-" + s));
+  const g4Events = [];
+  for (let s = 1; s <= 10; s++) g4Events.push(selEv(s, s === 5 ? msgId : "unrelated-" + s));
+  const retrieval = telView([
+    telReplica("gossipgrid-0", selPage(g0Events, { first: 1, last: 10, count: 10 }), { is_local: true, discovery_state: "local" }),
+    telReplica("gossipgrid-1", null, { observation_outcome: "peer_rejected" }),
+    telReplica("gossipgrid-2", selPage([], { first: 0, last: 0, count: 0 }, { enabled: false })),
+    telReplica("gossipgrid-4", selPage(g4Events, { first: 1, last: 10, count: 10 })),
+  ]);
+
+  await ctx.ctl({ cluster: "error:500", telemetry: { mode: "script", views: [initial, retrieval] } });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 8000, "retrieval done");
+
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  const status = s.retrieveSourceStatus;
+  const keys = Object.keys(status).sort();
+  // The fixed set is the UNION of established cursors (g0..g3) and the
+  // membership observation: g4 was initially unavailable (no cursor), but
+  // it IS a reported member row, so it is accounted — never omitted.
+  if (keys.join(",") !== "gossipgrid-0,gossipgrid-1,gossipgrid-2,gossipgrid-3,gossipgrid-4") {
+    throw new Error("session fixed set wrong (g4 must be accounted via the membership observation): " + JSON.stringify(keys));
+  }
+  if (status["gossipgrid-0"] !== "complete") throw new Error("g0 should be complete: " + JSON.stringify(status));
+  if (status["gossipgrid-1"] !== "unavailable") throw new Error("g1 should be unavailable: " + JSON.stringify(status));
+  if (status["gossipgrid-2"] !== "disabled") throw new Error("g2 should be disabled: " + JSON.stringify(status));
+  if (status["gossipgrid-3"] !== "missing") throw new Error("g3 should be missing: " + JSON.stringify(status));
+  if (status["gossipgrid-4"] !== "unavailable") throw new Error("g4 (initially unavailable, no cursor) should be accounted as unavailable: " + JSON.stringify(status));
+  if (s.retrieveComplete) throw new Error("session must NOT be complete with failed sources");
+  // Only g0's matching event (seq 7) is merged; g4's seq 5 match is ignored
+  // (terminal source since creation — its stream is never retrieved from).
+  if (s.historyCount !== 1) throw new Error("expected exactly 1 merged event, got " + s.historyCount);
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  if (hist[0].event.seq !== 7 || hist[0].identity !== "gossipgrid-0") {
+    throw new Error("wrong event merged: " + JSON.stringify(hist[0]));
+  }
+  // The incomplete indicator explains each distinct failure.
+  const incText = await ctx.eval("document.getElementById('selmsg-incomplete').textContent");
+  for (const needle of ["no longer part", "could not be observed", "disabled"]) {
+    if (incText.indexOf(needle) === -1) throw new Error("incomplete text missing " + JSON.stringify(needle) + ": " + incText);
+  }
+  if (s.retrieveErrors.length < 1 || s.retrieveErrors[0].indexOf("gossipgrid-1") === -1) {
+    throw new Error("unavailable source should be recorded as an error: " + JSON.stringify(s.retrieveErrors));
+  }
+});
+
+scenario("selmsg.initially_unavailable_replica_blocks_complete_conclusion", async (ctx) => {
+  // Final Acceptance Corrections regression (the architect's reproduction):
+  // an aggregation with ONE fully observed replica and ONE initially
+  // unavailable replica. The unavailable replica has NO live cursor, and
+  // the historical code omitted it from the retrieval session entirely —
+  // wrongly reporting retrieveComplete=true with source status
+  // {"gossipgrid-0":"complete"}. Corrected behavior: the unavailable
+  // replica joins the fixed source set from the membership observation
+  // (terminal, explicitly incomplete), the observable source completes, and
+  // the cluster-history conclusion can NEVER be "complete" while a member
+  // lacks sufficient stream information.
+  const msgId = SEL_MSG_A;
+  const g0Replica = () => telReplica("gossipgrid-0", selPage(
+    Array.from({ length: 10 }, (_, i) => selEv(i + 1, i + 1 === 7 ? msgId : "unrelated-" + (i + 1))),
+    { first: 1, last: 10, count: 10 }), { is_local: true, discovery_state: "local" });
+  const g1Unavailable = (reason) => telReplica("gossipgrid-1", null,
+    Object.assign({ observation_outcome: "unreachable" },
+      reason ? { diagnostic_reason: reason } : {}));
+  const initial = telView([g0Replica(), g1Unavailable("dial tcp 10.98.12.34:8443: connect: connection refused")]);
+  // Retrieval response: the observable replica serves its full retained
+  // range; the unavailable replica is STILL unobservable.
+  const retrieval = telView([g0Replica(), g1Unavailable()]);
+
+  await ctx.ctl({ cluster: "error:500", telemetry: { mode: "script", views: [initial, retrieval] } });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 8000, "retrieval done");
+
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  const status = s.retrieveSourceStatus;
+  // The observable source completes…
+  if (status["gossipgrid-0"] !== "complete") {
+    throw new Error("the observable source should complete: " + JSON.stringify(status));
+  }
+  // …but the initially unavailable replica is explicitly accounted…
+  if (status["gossipgrid-1"] !== "unavailable") {
+    throw new Error("the initially unavailable replica must be accounted: " + JSON.stringify(status));
+  }
+  // …and it prevents a complete cluster-history conclusion.
+  if (s.retrieveComplete) {
+    throw new Error("an unavailable replica must prevent a complete cluster-history conclusion: " + JSON.stringify(s));
+  }
+  // The creation-time membership observation is accounted as partial.
+  if (!s.retrieveMembership || s.retrieveMembership.observed !== true ||
+    s.retrieveMembership.unavailable !== 1 || s.retrieveMembership.partial !== true ||
+    s.retrieveMembership.missing !== 0 || s.retrieveMembership.omitted !== 0) {
+    throw new Error("membership accounting wrong: " + JSON.stringify(s.retrieveMembership));
+  }
+  // The unavailable replica was never QUERIED: the only retrieval request
+  // carried exactly one `after` cursor — the pinned established source.
+  // (Never retrieve from an unestablished stream as though its history
+  // were known.)
+  const c = await ctx.counters();
+  if (c.telLastAfter !== "gossipgrid-0:" + SEL_STREAM + ":0") {
+    throw new Error("retrieval request must not query the unestablished source: " + JSON.stringify(c.telLastAfter));
+  }
+  // The rendered incomplete indicator names the source and the membership
+  // coverage gap — never a silent "complete".
+  const incHidden = await ctx.eval("document.getElementById('selmsg-incomplete').hidden");
+  if (incHidden) throw new Error("the incomplete indicator must be visible");
+  const incText = await ctx.eval("document.getElementById('selmsg-incomplete').textContent");
+  if (incText.indexOf("gossipgrid-1") === -1) {
+    throw new Error("incomplete text must name the unavailable source: " + incText);
+  }
+  if (incText.indexOf("Membership coverage") === -1) {
+    throw new Error("incomplete text must report the membership coverage gap: " + incText);
+  }
+  // The history holds exactly the observable source's matching event
+  // (seeded from the snapshot; the retrieval redelivery dedups).
+  if (s.historyCount !== 1) throw new Error("expected 1 tracked event, got " + s.historyCount);
+  // Continue is not offered: no source has pending work — the session's
+  // incompleteness is structural (fixed membership; an unestablished
+  // stream is never retrieved from), not resumable.
+  const contHidden = await ctx.eval("document.getElementById('selmsg-continue').hidden");
+  if (!contHidden) throw new Error("Continue should be hidden: no source has pending work");
+});
+
+scenario("selmsg.selection_change_cancels_retrieval_and_stale_response", async (ctx) => {
+  // A delayed retrieval response must never modify a NEW selection:
+  // switching messages cancels the in-flight retrieval (generation token +
+  // abort), and the late response that still arrives is discarded. The
+  // cancellation also releases the shared request-ownership slot, proven by
+  // a live poll completing afterwards.
+  const msgA = SEL_MSG_A;
+  const msgB = SEL_MSG_B;
+  const events = [];
+  for (let s = 1; s <= 10; s++) {
+    events.push(selEv(s, s === 5 ? msgA : s === 6 ? msgB : "unrelated-" + s));
+  }
+  const fixture = telView([telReplica("gossipgrid-0",
+    selPage(events, { first: 1, last: 10, count: 10 }),
+    { is_local: true, discovery_state: "local" })]);
+  await ctx.ctl({
+    cluster: "error:500",
+    telemetry: { mode: "slow", ms: 1200, fixture: fixture },
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 8000, "initial telemetry");
+
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgA) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  // Start a (slow) retrieval, then switch selection while it is in flight.
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await sleep(250);
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgB) + ")");
+
+  // Wait past the response delay: the stale response must be discarded.
+  await sleep(1500);
+  const sel = await ctx.eval("window.GossipGridSelectedHistory.selected()");
+  if (sel !== msgB) throw new Error("selection should be msgB: " + sel);
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.retrieving) throw new Error("retrieval should be cancelled by the selection change");
+  if (s.retrievePagesDone !== 0) throw new Error("the new selection must not inherit the old session: " + JSON.stringify(s));
+  if (s.historyCount !== 1) throw new Error("msgB history should hold exactly its seeded event, got " + s.historyCount);
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  if (hist[0].event.message_id !== msgB) throw new Error("stale response modified the new selection: " + JSON.stringify(hist[0].event));
+
+  // Ownership was released by the cancellation: a live poll runs now.
+  await ctx.ctl({ resetCounters: true });
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await selWaitCounter(ctx, (c) => c.telRequests >= 1, 5000, "live poll after cancelled retrieval");
+});
+
+scenario("selmsg.live_and_history_requests_never_overlap", async (ctx) => {
+  // The shared request-ownership contract: while a live poll owns the
+  // request slot, a historical retrieval is SKIPPED (not queued, not
+  // overlapped), and vice versa. The stub's telemetry concurrency peak
+  // proves the two request kinds never run simultaneously.
+  const msgId = SEL_MSG_A;
+  const events = [];
+  for (let s = 1; s <= 10; s++) events.push(selEv(s, s === 3 ? msgId : "unrelated-" + s));
+  const fixture = telView([telReplica("gossipgrid-0",
+    selPage(events, { first: 1, last: 10, count: 10 }),
+    { is_local: true, discovery_state: "local" })]);
+  await ctx.ctl({
+    cluster: "error:500",
+    telemetry: { mode: "slow", ms: 800, fixture: fixture },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 8000, "initial telemetry");
+
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  // Start a slow live poll, then immediately request a retrieval while the
+  // poll owns the slot.
+  await ctx.ctl({ resetCounters: true });
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await sleep(250); // well within the 800ms live poll
+  let c = await ctx.counters();
+  if (c.telRequests !== 1) {
+    throw new Error("retrieval must be SKIPPED while the live poll owns the slot; telRequests=" + c.telRequests);
+  }
+  if (c.telMaxConcurrent !== 1) {
+    throw new Error("concurrent telemetry requests detected: peak=" + c.telMaxConcurrent);
+  }
+  // The retrieval was skipped, not queued: once the live poll finishes, the
+  // user can act again — a second Retrieve click now proceeds.
+  await ctx.waitFor("!window.GossipGridTelemetry.stats().requesting", 8000, "live poll done");
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("window.GossipGridSelectedHistory.stats().retrievePagesDone === 1", 8000, "retrieval proceeded");
+  c = await ctx.counters();
+  if (c.telRequests !== 2) throw new Error("expected exactly 2 telemetry requests, got " + c.telRequests);
+  if (c.telMaxConcurrent !== 1) {
+    throw new Error("live and history requests overlapped: peak concurrency=" + c.telMaxConcurrent);
+  }
+  // After the retrieval completes it releases the slot: a live poll runs.
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await selWaitCounter(ctx, (cc) => cc.telRequests >= 3, 8000, "live poll after retrieval");
+  c = await ctx.counters();
+  if (c.telMaxConcurrent !== 1) {
+    throw new Error("concurrency peak must stay 1 throughout: " + c.telMaxConcurrent);
+  }
+  // The retrieval redelivered the same events the live poll already
+  // captured: dedup keeps the selected history at exactly 1.
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.historyCount !== 1) throw new Error("dedup failed across live+retrieval: " + s.historyCount);
+});
+
+scenario("selmsg.live_events_update_selected_panel_and_authority", async (ctx) => {
+  // Incoming LIVE events update the actual rendered selected-message panel
+  // (not just the history() interface), and a changed authority
+  // classification refreshes the panel's authority column.
+  const msgId = SEL_MSG_A;
+  const v1Events = [];
+  for (let s = 1; s <= 10; s++) v1Events.push(selEv(s, s === 3 ? msgId : "unrelated-" + s));
+  const v1 = telView([telReplica("gossipgrid-0",
+    selPage(v1Events, { first: 1, last: 10, count: 10 }),
+    { is_local: true, discovery_state: "local" })]);
+  // A new matching event (seq 11) arrives via a later live poll.
+  const v2Events = v1Events.concat([selEv(11, msgId)]);
+  const v2 = telView([telReplica("gossipgrid-0",
+    selPage(v2Events, { first: 1, last: 11, count: 11 }),
+    { is_local: true, discovery_state: "local" })]);
+  // Authority context becomes established; the newest event carries the
+  // current cluster/epoch identities.
+  const v3Events = v2Events.concat([selEv(12, msgId, { cluster_id: "cluster-1", epoch_id: "epoch-1" })]);
+  const v3 = telView([telReplica("gossipgrid-0",
+    selPage(v3Events, { first: 1, last: 12, count: 12 }),
+    { is_local: true, discovery_state: "local" })],
+    { authority: { lifecycle_enabled: true, cluster_id: "cluster-1", epoch_id: "epoch-1" } });
+
+  await ctx.ctl({ cluster: "error:500", telemetry: { mode: "script", views: [v1, v2, v3] } });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 8000, "initial telemetry");
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  const rows = () => ctx.eval("document.querySelectorAll('#selmsg-history tr').length");
+  if (await rows() !== 1) throw new Error("expected 1 seeded panel row");
+
+  // Live event seq 11: the RENDERED panel must update (this is the exact
+  // defect: history() updated but the panel did not).
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor("document.querySelectorAll('#selmsg-history tr').length === 2", 8000, "panel row for live event");
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  if (hist.length !== 2) throw new Error("history mismatch: " + hist.length);
+
+  // Authority classification change: the panel's authority column refreshes
+  // and the current-context event is classified "current" in the DOM.
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor("document.querySelectorAll('#selmsg-history tr').length === 3", 8000, "panel row after authority change");
+  const hasCurrent = await ctx.eval(
+    "Array.prototype.some.call(document.querySelectorAll('#selmsg-history .tel-authority')," +
+    " function(td){ return td.textContent === 'current'; })");
+  if (!hasCurrent) throw new Error("authority column did not refresh to 'current' in the rendered panel");
+
+  // Re-selecting the same message preserves the panel (no history loss).
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  if (await rows() !== 3) throw new Error("re-select lost panel history: " + (await rows()));
+
+  // "Back to general" clears the automatic exact-message filter.
+  await ctx.eval("window.GossipGridTelemetry.filter(" + JSON.stringify(msgId) + ")");
+  await ctx.eval("document.getElementById('selmsg-deselect').click()");
+  const filterAfter = await ctx.eval("document.getElementById('tel-filter').value");
+  if (filterAfter !== "") throw new Error("filter retained after Back to general: " + JSON.stringify(filterAfter));
+  const generalRows = await ctx.eval("document.querySelectorAll('#tel-events tr').length");
+  if (generalRows !== 12) throw new Error("general view not restored unfiltered: " + generalRows + " rows");
+});
+
+scenario("selmsg.session_source_set_is_fixed_across_churn", async (ctx) => {
+  // The session's source set is FIXED at creation: membership churn during
+  // the session (a source disappears, a new source appears, an initially
+  // unavailable source becomes observable) can neither add nor remove
+  // session sources, and stale session maps never leak into a new selection.
+  // An initially unavailable member (no live cursor) IS accounted at
+  // creation from the membership observation — as a terminal, explicitly
+  // incomplete source that is never retrieved from.
+  const msgA = SEL_MSG_A;
+  const msgB = SEL_MSG_B;
+  const page10 = (id, matchAt, mid) => telReplica(id, selPage(
+    Array.from({ length: 10 }, (_, i) => selEv(i + 1, i + 1 === matchAt ? mid : "unrelated-" + (i + 1))),
+    { first: 1, last: 10, count: 10 }));
+  // Initial: g0 and g1 have cursors; g3's first observation FAILED (null
+  // telemetry) so it has no cursor — it joins the session via the
+  // membership observation as a terminal "unavailable" source.
+  const initial = telView([
+    telReplica("gossipgrid-0", selPage(
+      Array.from({ length: 10 }, (_, i) => selEv(i + 1, "unrelated-" + (i + 1))),
+      { first: 1, last: 10, count: 10 }), { is_local: true, discovery_state: "local" }),
+    page10("gossipgrid-1", 0, ""),
+    telReplica("gossipgrid-3", null, { observation_outcome: "peer_rejected" }),
+  ]);
+  // Retrieval response: g0 completes; g1 is GONE (missing); g3 — terminal
+  // "unavailable" since session creation — delivers a matching event that
+  // must be IGNORED (the session never retrieves from an unestablished
+  // stream, even once the source becomes observable).
+  const retrieval = telView([
+    telReplica("gossipgrid-0", selPage(
+      Array.from({ length: 10 }, (_, i) => selEv(i + 1, i + 1 === 7 ? msgA : "unrelated-" + (i + 1))),
+      { first: 1, last: 10, count: 10 }), { is_local: true, discovery_state: "local" }),
+    page10("gossipgrid-3", 5, msgA),
+  ]);
+  // Live churn after the session: g1 gone, a NEW source g4 appears.
+  const churn = telView([
+    telReplica("gossipgrid-0", selPage(
+      Array.from({ length: 10 }, (_, i) => selEv(i + 1, "unrelated-" + (i + 1))),
+      { first: 1, last: 10, count: 10 }), { is_local: true, discovery_state: "local" }),
+    page10("gossipgrid-4", 0, ""),
+  ]);
+  // Second session (msgB): g0 and g4 complete; g1 (still holding a stale
+  // live cursor) is absent from the response -> missing.
+  const retrieval2 = telView([
+    telReplica("gossipgrid-0", selPage(
+      Array.from({ length: 10 }, (_, i) => selEv(i + 1, i + 1 === 7 ? msgB : "unrelated-" + (i + 1))),
+      { first: 1, last: 10, count: 10 }), { is_local: true, discovery_state: "local" }),
+    page10("gossipgrid-4", 5, msgB),
+  ]);
+
+  await ctx.ctl({ cluster: "error:500", telemetry: { mode: "script", views: [initial, retrieval, churn, retrieval2] } });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgA) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 8000, "retrieval done");
+
+  let s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  let keys = Object.keys(s.retrieveSourceStatus).sort();
+  // The fixed set is {g0, g1, g3}: g3 had no cursor at creation but IS a
+  // membership row, so it is accounted as terminal "unavailable" — and it
+  // is NOT re-evaluated even though it responded in the retrieval.
+  if (keys.join(",") !== "gossipgrid-0,gossipgrid-1,gossipgrid-3") {
+    throw new Error("session source set not fixed: " + JSON.stringify(keys));
+  }
+  if (s.retrieveSourceStatus["gossipgrid-0"] !== "complete" || s.retrieveSourceStatus["gossipgrid-1"] !== "missing" ||
+    s.retrieveSourceStatus["gossipgrid-3"] !== "unavailable") {
+    throw new Error("wrong statuses: " + JSON.stringify(s.retrieveSourceStatus));
+  }
+  if (s.historyCount !== 1) throw new Error("g3's matching event must be ignored (terminal source), got " + s.historyCount);
+
+  // Live churn: the session's bookkeeping is untouched by the membership
+  // change (g1 gone from the response, g4 newly observed).
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor("window.GossipGridTelemetry.stats().cursorCount === 3", 8000, "churn merged");
+  s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  keys = Object.keys(s.retrieveSourceStatus).sort();
+  if (keys.join(",") !== "gossipgrid-0,gossipgrid-1,gossipgrid-3") {
+    throw new Error("membership churn altered the session source set: " + JSON.stringify(keys));
+  }
+
+  // Selecting a DIFFERENT message discards the stale session entirely.
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgB) + ")");
+  s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (Object.keys(s.retrieveSourceStatus).length !== 0) {
+    throw new Error("stale session leaked into the new selection: " + JSON.stringify(s.retrieveSourceStatus));
+  }
+
+  // The new session captures the CURRENT fixed set {g0, g1, g4} — g1 still
+  // holds a (stale) live cursor, g4 is newly observed.
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 8000, "retrieval 2 done");
+  s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  keys = Object.keys(s.retrieveSourceStatus).sort();
+  if (keys.join(",") !== "gossipgrid-0,gossipgrid-1,gossipgrid-4") {
+    throw new Error("new session source set wrong: " + JSON.stringify(keys));
+  }
+  if (s.historyCount !== 2) throw new Error("msgB should have merged 2 events (g0 seq7 + g4 seq5), got " + s.historyCount);
+});
+
+scenario("selmsg.retrieval_dedups_and_snapshots_are_independent", async (ctx) => {
+  // Deduplication: an event delivered by BOTH the live poll and the
+  // retrieval page is inserted exactly once. Snapshot independence: mutating
+  // a history() return value (including nested event detail fields) can
+  // never affect the internal bounded state.
+  const msgId = SEL_MSG_A;
+  const buildEvents = () => {
+    const events = [];
+    for (let s = 1; s <= 10; s++) {
+      if (s === 5 || s === 6) {
+        events.push(selEv(s, msgId, { counts: { x: 1, y: { z: 2 } } }));
+      } else {
+        events.push(selEv(s, "unrelated-" + s));
+      }
+    }
+    return events;
+  };
+  const v1 = telView([telReplica("gossipgrid-0",
+    selPage(buildEvents(), { first: 1, last: 10, count: 10 }),
+    { is_local: true, discovery_state: "local" })]);
+  // The retrieval page REDELIVERS the identical events (same stream:seq).
+  const v2 = telView([telReplica("gossipgrid-0",
+    selPage(buildEvents(), { first: 1, last: 10, count: 10 }))]);
+
+  await ctx.ctl({ cluster: "error:500", telemetry: { mode: "script", views: [v1, v2] } });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 8000, "initial telemetry");
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+  let s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.historyCount !== 2) throw new Error("expected 2 seeded events, got " + s.historyCount);
+
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 8000, "retrieval done");
+  s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.historyCount !== 2) throw new Error("redelivered events must be deduped, got " + s.historyCount);
+
+  // Mutate a snapshot — including nested detail fields — as a hostile
+  // caller would; the internal state must be untouched.
+  const h1 = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  h1[0].event.counts.x = 999;
+  h1[0].event.counts.y.z = 888;
+  h1[0].event.kind = "tampered";
+  h1.length = 0;
+  const h2 = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  if (h2.length !== 2) throw new Error("snapshot mutation leaked into internal state: length " + h2.length);
+  const bySeq = {};
+  h2.forEach((h) => { bySeq[h.event.seq] = h; });
+  if (bySeq[5].event.counts.x !== 1 || bySeq[5].event.counts.y.z !== 2) {
+    throw new Error("nested counts were mutated through the snapshot");
+  }
+  if (bySeq[5].event.kind === "tampered") throw new Error("event kind was mutated through the snapshot");
+  s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.historyCount !== 2) throw new Error("internal historyCount changed: " + s.historyCount);
+});
+
+scenario("selmsg.retrieve_without_sources_releases_ownership", async (ctx) => {
+  // Retrieval with NO established sources (telemetry disabled — no replica
+  // ever produced a page, so no live cursors exist) is an honest EMPTY
+  // outcome: it must not throw (the historical fetchPage-boolean defect),
+  // must report the empty session distinctly, and must release the shared
+  // request-ownership slot on every exit path.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({ cluster: "error:500", telemetry: disabledTelView(), resetCounters: true });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('selmsg-container').hidden", 5000, "selmsg visible");
+
+  // Capture any uncaught page error (a throw would surface here).
+  await ctx.eval(
+    "window.__selErrs = [];" +
+    " window.addEventListener('error', function(e){ window.__selErrs.push(String((e && e.message) || e)); });");
+
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await sleep(300);
+  let errs = await ctx.eval("JSON.stringify(window.__selErrs)");
+  if (errs !== "[]") throw new Error("retrieval with no sources threw: " + errs);
+
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.retrieving) throw new Error("retrieving flag stuck after the empty outcome");
+  if (s.retrievePagesDone !== 0 || s.retrieveComplete) throw new Error("empty session stats wrong: " + JSON.stringify(s));
+  if (Object.keys(s.retrieveSourceStatus).length !== 0) {
+    throw new Error("empty session should have no sources: " + JSON.stringify(s.retrieveSourceStatus));
+  }
+  // Continue is not offered: no source has pending work.
+  const contHidden = await ctx.eval("document.getElementById('selmsg-continue').hidden");
+  if (!contHidden) throw new Error("Continue should be hidden with no sources");
+  // The incomplete indicator states honestly that nothing was retrieved.
+  const incText = await ctx.eval("document.getElementById('selmsg-incomplete').textContent");
+  if (incText.indexOf("has not been retrieved") === -1) {
+    throw new Error("empty outcome should be reported honestly: " + JSON.stringify(incText));
+  }
+  // Ownership was released: a live poll runs afterwards.
+  await ctx.ctl({ resetCounters: true });
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await selWaitCounter(ctx, (c) => c.telRequests >= 1, 5000, "live poll after empty retrieval");
+  // A second Retrieve click is equally harmless.
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await sleep(200);
+  errs = await ctx.eval("JSON.stringify(window.__selErrs)");
+  if (errs !== "[]") throw new Error("repeat retrieval with no sources threw: " + errs);
+});
+
 scenario("ui.every_button_uses_the_unified_btn_class_system", async (ctx) => {
   await ctx.ctl({ cluster: healthy3() });
   await ctx.goto("/");
@@ -2047,7 +3309,7 @@ scenario("ui.every_button_uses_the_unified_btn_class_system", async (ctx) => {
   if (!/btn-primary/.test(byId["msg-submit"] || "")) {
     throw new Error("msg-submit must use btn-primary: " + JSON.stringify(byId["msg-submit"]));
   }
-  for (const id of ["cv-refresh", "cv-zoom-in", "cv-zoom-out", "cv-fit", "msg-refresh", "tel-refresh"]) {
+  for (const id of ["cv-refresh", "cv-zoom-in", "cv-zoom-out", "cv-fit", "msg-refresh", "tel-refresh", "selmsg-retrieve", "selmsg-continue", "selmsg-deselect"]) {
     if (!/btn-secondary/.test(byId[id] || "")) {
       throw new Error("button " + id + " must use btn-secondary: " + JSON.stringify(byId[id]));
     }

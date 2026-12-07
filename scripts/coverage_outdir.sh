@@ -15,6 +15,12 @@
 # is correct on both Linux (where /tmp is a real directory) and macOS (where
 # /tmp is a symlink to /private/tmp): an output under /tmp canonicalises to
 # /private/tmp, which is distinct from the repo's canonical path.
+#
+# Exception: the explicitly authorized, Git-ignored .qwen/work subtree of the
+# repository is permitted (project-local workspace configuration). The
+# exception applies only when .qwen/work canonicalises to its literal path
+# under the canonical repository root — a symlinked .qwen/work never opens
+# the exception, and ordinary repository directories remain prohibited.
 set -eu
 
 # The repository root, for the "outside the working tree" check. Defaults to
@@ -47,13 +53,37 @@ if [ $rc -ne 0 ] || [ -z "$out" ] || [ ! -d "$out" ]; then
   exit $rc
 fi
 
+# Authorized project-local workspace exception: coverage artifacts MAY be
+# written under the repository's .qwen/work subtree (the authorized,
+# Git-ignored workspace), but ONLY when that subtree is itself a real
+# directory with no symlink redirect: its canonical path must equal its
+# literal path under the canonical repository root. A symlinked .qwen/work
+# (pointing anywhere, inside or outside the repository) does NOT open the
+# exception. Ordinary repository directories are never allowed.
+authorized=""
+auth_candidate="$repo_resolved/.qwen/work"
+if [ -d "$auth_candidate" ]; then
+  auth_resolved="$(cd "$auth_candidate" 2>/dev/null && pwd -P)" || auth_resolved=""
+  if [ -n "$auth_resolved" ] && [ "$auth_resolved" = "$auth_candidate" ]; then
+    authorized="$auth_resolved"
+  fi
+fi
+
 # Refuse an output directory that resolves INSIDE the working tree (the
 # artifact-management requirement: coverage output must be outside the
-# repository, including when TMPDIR points into it).
+# repository, except within the authorized .qwen/work subtree above).
 out_resolved="$(cd "$out" && pwd -P)"
 case "$out_resolved" in
   "$repo_resolved"|"$repo_resolved"/*)
-    echo "ERROR: coverage output directory $out resolves inside the working tree ($repo_root); refusing" >&2
+    if [ -n "$authorized" ]; then
+      case "$out_resolved" in
+        "$authorized"/*)
+          printf '%s\n' "$out"
+          exit 0
+          ;;
+      esac
+    fi
+    echo "ERROR: coverage output directory $out resolves inside the working tree ($repo_root) outside the authorized .qwen/work subtree; refusing" >&2
     rm -rf "$out"
     exit 1
     ;;

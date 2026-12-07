@@ -162,8 +162,11 @@ export function telView(replicas, extra = {}) {
     // reports it.
     authority: { lifecycle_enabled: false },
     observed_count: replicas.filter((r) => outcome(r) === "observed").length,
+    // Mirrors the server's outcome->count classification exactly
+    // (internal/web/telemetry.go): unreachable counts as UNAVAILABLE —
+    // every non-observed, non-missing_discovery outcome does.
     unavailable_count: replicas.filter((r) =>
-      ["incomplete", "peer_rejected", "local_blocked", "invalid_response", "not_attempted"].includes(outcome(r))).length,
+      ["unreachable", "incomplete", "peer_rejected", "local_blocked", "invalid_response", "not_attempted"].includes(outcome(r))).length,
     missing_count: replicas.filter((r) => outcome(r) === "missing_discovery").length,
     partial_aggregation: replicas.some((r) => outcome(r) !== "observed"),
     replicas,

@@ -113,11 +113,46 @@
       </div>
       <p class="cv-caption">Events are collected by each replica and observed from peers over peer mTLS.
         The list is a bounded browser-side history (deduplicated by stream and sequence); filtering by
-        message ID narrows the view to one message’s events. Availability gaps and stream restarts are
-        reported explicitly, never hidden. Each event’s authority column distinguishes current-authority
+        message ID narrows the view to one message's events. Availability gaps and stream restarts are
+        reported explicitly, never hidden. Each event's authority column distinguishes current-authority
         activity from historical-authority activity, unknown authority, and lifecycle-disabled operation —
         historical events remain inspectable but are never presented as evidence of current-epoch
         propagation.</p>
+
+      <!-- Selected-Message History (Milestone 6B Stage 3A) -->
+      <div id="selmsg-container" class="selmsg-container" hidden>
+        <div class="selmsg-header">
+          <span id="selmsg-id" class="selmsg-id"></span>
+          <div class="selmsg-controls" id="selmsg-controls">
+            <button type="button" id="selmsg-retrieve" class="btn btn-secondary" title="Retrieve retained historical events for this message from all replicas">Retrieve history</button>
+            <button type="button" id="selmsg-continue" class="btn btn-secondary" hidden title="Continue retrieval (budget was exhausted)">Continue</button>
+            <button type="button" id="selmsg-deselect" class="btn btn-secondary" title="Return to general activity view">Back to general</button>
+          </div>
+        </div>
+        <div id="selmsg-progress" class="panel-meta" hidden></div>
+        <div id="selmsg-incomplete" class="cv-warning" hidden></div>
+        <div class="tel-event-container">
+          <table class="tel-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Replica</th>
+                <th>Kind</th>
+                <th>Outcome</th>
+                <th>Authority</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
+            <tbody id="selmsg-history"></tbody>
+          </table>
+          <div class="empty" id="selmsg-empty" hidden></div>
+        </div>
+        <p class="cv-caption">Selected-message history is bounded independently of the general telemetry
+          history. Events are preserved even when unrelated activity displaces them from the general view.
+          An empty result does NOT mean the message was never propagated — use Retrieve history to search
+          server-side retained events. Historical retrieval uses separate cursors and does not affect live
+          collection.</p>
+      </div>
     </div>
 
     <div class="layout">

@@ -101,6 +101,12 @@ type ctlState struct {
 	loginPosts      atomic.Int64
 	msgPosts        atomic.Int64
 	telRequests     atomic.Int64
+	// telInFlight/telMaxConcurrent track whether a live telemetry poll and a
+	// selected-message historical retrieval ever run SIMULTANEOUSLY: the
+	// browser's shared request-ownership contract requires their overlap to
+	// be impossible, and this is the only observable proof of it.
+	telInFlight      atomic.Int64
+	telMaxConcurrent atomic.Int64
 }
 
 func newCtlState() *ctlState {
@@ -134,6 +140,19 @@ func (s *ctlState) trackCVRequest(delay time.Duration) {
 		time.Sleep(delay)
 	}
 	s.cvInFlight.Add(-1)
+}
+
+// trackTelPeak records one in-flight telemetry request and updates the
+// concurrency peak. The matching decrement happens via defer in the
+// /api/telemetry handler (every exit path, including the netfail hijack).
+func (s *ctlState) trackTelPeak() {
+	cur := s.telInFlight.Add(1)
+	for {
+		peak := s.telMaxConcurrent.Load()
+		if cur <= peak || s.telMaxConcurrent.CompareAndSwap(peak, cur) {
+			break
+		}
+	}
 }
 
 func (s *ctlState) snapshotCV() (string, json.RawMessage, int, time.Duration) {
@@ -203,6 +222,8 @@ func (s *ctlState) resetCounters() {
 	s.loginPosts.Store(0)
 	s.msgPosts.Store(0)
 	s.telRequests.Store(0)
+	s.telInFlight.Store(0)
+	s.telMaxConcurrent.Store(0)
 	s.mu.Lock()
 	s.telAfterCount = 0
 	s.telLastAfter = ""
@@ -651,6 +672,8 @@ func newFrontendStubServer(t *testing.T) (*httptest.Server, *ctlState) {
 			})
 		case "/api/telemetry":
 			st.telRequests.Add(1)
+			st.trackTelPeak()
+			defer st.telInFlight.Add(-1)
 			if afterVals := r.URL.Query()["after"]; len(afterVals) > 0 {
 				st.recordTelAfter(afterVals)
 			}
@@ -745,13 +768,14 @@ func newFrontendStubServer(t *testing.T) (*httptest.Server, *ctlState) {
 		case "/__ctl/counters":
 			telAfterCount, telLastAfter := st.telCounters()
 			writeJSON(w, http.StatusOK, map[string]any{
-				"cvRequests":      st.cvRequests.Load(),
-				"cvMaxConcurrent": st.cvMaxConcurrent.Load(),
-				"loginPosts":      st.loginPosts.Load(),
-				"msgPosts":        st.msgPosts.Load(),
-				"telRequests":     st.telRequests.Load(),
-				"telAfterCount":   telAfterCount,
-				"telLastAfter":    telLastAfter,
+				"cvRequests":       st.cvRequests.Load(),
+				"cvMaxConcurrent":  st.cvMaxConcurrent.Load(),
+				"loginPosts":       st.loginPosts.Load(),
+				"msgPosts":         st.msgPosts.Load(),
+				"telRequests":      st.telRequests.Load(),
+				"telMaxConcurrent": st.telMaxConcurrent.Load(),
+				"telAfterCount":    telAfterCount,
+				"telLastAfter":     telLastAfter,
 			})
 		default:
 			http.NotFound(w, r)
@@ -961,7 +985,7 @@ func TestBrowserTestPolicy(t *testing.T) {
 // scenarios must never pass. Update this constant together with the harness
 // scenario list (the focused regression
 // TestBrowserScenarioResultValidation pins the validation semantics).
-const expectedBrowserScenarioCount = 50
+const expectedBrowserScenarioCount = 72
 
 // browserScenarioResult is one harness scenario result.
 type browserScenarioResult struct {

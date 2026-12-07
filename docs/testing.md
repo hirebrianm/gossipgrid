@@ -184,8 +184,13 @@ The Stage 2 telemetry foundation is covered at four layers:
 - **Headless-Chrome behavioral suite** — `internal/web/frontend_regression_test.go` plus
   `testdata/frontend/` executes the real `app.js` in real headless Chrome via the DevTools
   protocol against a stub server with switchable fixtures (Node ≥ 22 + Chrome required; the
-  test skips with an explicit reason otherwise). The suite grew from 24 to 33, to 41, and
-  now 50 scenarios: confirmed-message display after a 201 (pill badge, input cleared,
+  test skips with an explicit reason otherwise). The suite grew from 24 to 33, to 41, to 50
+  (Stage 2), to 60 with the initial Stage 3A pass, to 71 after the historical
+  retrieval correctness pass, and now to 72 with the final-acceptance corrections
+  (an initially unavailable replica must be accounted in bounded retrieval
+  accounting — it prevents a complete cluster-history conclusion and is never
+  queried as though its history were known). Scenarios include: confirmed-message display
+  after a 201 (pill badge, input cleared,
   telemetry filter focused on the new message ID), confirmed rows surviving server lists that
   lack them and ID-deduplicated merges, the pending submission guard, ambiguous
   network-failure handling (input preserved, warning banner, exactly one app-level POST —
@@ -355,7 +360,7 @@ The two CI systems map the `make qa` constituent checks onto their execution mod
 | `static-checks` | `fmt-check`, `vet`, `lint`, `security` (gosec), `security-deps` (govulncheck), `docs-lint`, `diagrams-check`, `helm-lint`, `deploy-checks` |
 | `go-tests` | `test` (browser suite explicitly skipped via `GOSSIPGRID_SKIP_BROWSER_TESTS=1`) |
 | `go-tests-race` | `test-race` (browser suite explicitly skipped) |
-| `browser-tests` | `test-browser` — the **required** frontend behavioral gate: Node.js (pinned `actions/setup-node`) and Chrome are provisioned/verified explicitly; `GOSSIPGRID_REQUIRE_BROWSER_TESTS=1` turns every prerequisite, launch, results, and scenario failure into a hard failure; `-count=1` forces a **fresh** execution (a cached result from an earlier run is never accepted as the gate); result-set completeness is validated — the results must contain exactly the 50 harness-defined scenarios with unique nonempty names, so a truncated results file holding only successful scenarios fails |
+| `browser-tests` | `test-browser` — the **required** frontend behavioral gate: Node.js (pinned `actions/setup-node`) and Chrome are provisioned/verified explicitly; `GOSSIPGRID_REQUIRE_BROWSER_TESTS=1` turns every prerequisite, launch, results, and scenario failure into a hard failure; `-count=1` forces a **fresh** execution (a cached result from an earlier run is never accepted as the gate); result-set completeness is validated — the results must contain exactly the 72 harness-defined scenarios with unique nonempty names, so a truncated results file holding only successful scenarios fails |
 | `tools` | `test-evidence`, `test-version-injection`, `test-deploy-pipefail`, `test-coverage-makexpansion` |
 | `build` (gated on all five) | `build` |
 
@@ -373,7 +378,7 @@ reason when Node.js ≥ 22 or Chrome is absent, so backend developers need neith
 same pipeline). Setting both required and skip is a contradiction and fails. The `make test-browser`
 invocation passes `-count=1`, so the required gate always executes a **fresh** run (a cached result
 is never accepted). Result-set **completeness** is validated in every mode: the harness results must
-contain exactly the 50 harness-defined scenarios with unique nonempty names, so a truncated results
+contain exactly the 72 harness-defined scenarios with unique nonempty names, so a truncated results
 file holding only successful scenarios fails (`TestBrowserScenarioResultValidation` pins the
 validation rules).
 
@@ -467,16 +472,31 @@ make test-browser
 # build: GOFIPS140 from FIPS_MODULE, CGO_ENABLED=1, sqlite_omit_load_extension)
 make security-deps
 
-# Statement coverage (module-wide; artifacts written to a temp dir outside the repo)
+# Statement coverage (module-wide; artifacts written to a per-run temp dir
+# outside the repo — the authorized .qwen/work workspace is also allowed)
 make coverage
 
-# Source-level HTML coverage report (artifacts written to a temp dir outside the repo)
+# Source-level HTML coverage report (same artifact policy as `make coverage`)
 make coverage-html
 ```
 
 `make coverage` and `make coverage-html` run the instrumented Go suite with `-race -covermode=atomic
 -coverpkg=./...` and write the profile (and HTML report) to a per-run temporary directory under
-`${TMPDIR:-/tmp}`, **outside** the repository working tree. They print the native coverage profile
+`${TMPDIR:-/tmp}`, **outside** the repository working tree. The single exception is the explicitly
+authorized, Git-ignored `.qwen/work` subtree (the project-local workspace): `scripts/coverage_outdir.sh`
+accepts a base resolving under `.qwen/work` only when that directory canonicalises to its literal path
+under the canonical repository root, so a symlinked `.qwen/work` never opens the exception and ordinary
+repository directories remain prohibited. The helper regression (`scripts/test_coverage_makexpansion.sh`,
+run by `make test-coverage-makexpansion` inside `make qa`) is deterministic under any TMPDIR
+configuration: bare `mktemp -d` is never used (macOS mktemp ignores an ambient TMPDIR without a
+template while GNU mktemp honours it), every synthetic repository and temporary base is an explicit
+subdirectory of ONE scratch directory created with an explicit mktemp template under the ambient
+temporary base — the authorized `.qwen/work` workspace in the project-local configuration — external-
+versus-internal behavior is tested against isolated synthetic repositories with sibling bases, every
+created coverage directory is captured, canonical-path verified, removed, and its removal verified,
+and the ambient TMPDIR is printed in the run banner so the configuration is recorded rather than
+assumed from the exit code. Verified 2026-12-06 under both the project-local TMPDIR and a genuinely
+external one (41/41 checks each). They print the native coverage profile
 path, the HTML report path (for `make coverage-html`), the overall statement coverage, and (for
 `make coverage`) a per-package table derived from the **same** profile via `scripts/coverage_summary.sh`.
 Both targets check directory creation success,

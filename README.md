@@ -342,7 +342,9 @@ the repository:
   not regenerate diagram assets, does not compile the persistent binary, does not build container
   images, and does not rewrite Go or Markdown sources. It does not run the Go suite a third time
   solely for coverage — `make coverage` and `make coverage-html` are the explicit, separate coverage
-  measurements (their artifacts are written to a temporary directory outside the repository).
+  measurements (their artifacts are written to a temporary directory outside the repository; the only
+  exception is the explicitly authorized, Git-ignored `.qwen/work` project-local workspace subtree,
+  enforced by canonical-path checks in `scripts/coverage_outdir.sh`).
 - `make architecture` — explicit diagram generation: renders each canonical `docs/diagrams/*.mmd`
   source to the committed SVG/PNG outputs under `docs/diagrams/generated/`.
 - `make diagrams-render` — explicit temporary rendering validation (level 2): renders all

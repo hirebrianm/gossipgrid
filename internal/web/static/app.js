@@ -302,6 +302,17 @@
     var idEl = document.createElement("div");
     idEl.className = "msg-id";
     idEl.textContent = m.id;
+    idEl.title = "Click to select this message for propagation history";
+    idEl.style.cursor = "pointer";
+    idEl.setAttribute("role", "button");
+    idEl.setAttribute("tabindex", "0");
+    idEl.setAttribute("aria-label", "Select message " + m.id + " for propagation history");
+    (function (msgId) {
+      idEl.addEventListener("click", function () { selMsgSelect(msgId); });
+      idEl.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selMsgSelect(msgId); }
+      });
+    })(m.id);
     var bodyEl = document.createElement("div");
     bodyEl.className = "msg-body";
     bodyEl.textContent = m.body == null ? "" : String(m.body);
@@ -418,6 +429,9 @@
           addRecentConfirmed(msg);
           // Convenience: focus the telemetry panel on this message's events.
           setTelemetryFilter(msg.id);
+          // Stage 3A: auto-select the submitted message for dedicated
+          // propagation history tracking.
+          selMsgSelect(msg.id);
           // Display the confirmed message IMMEDIATELY — even when the
           // initial message-list request never succeeded (there is simply
           // no server data to merge yet).
@@ -1371,6 +1385,28 @@
     catchupPending: false // bounded catch-up budget exhausted with more to collect
   };
 
+  // telActiveRequest is the SIMPLE SHARED REQUEST-OWNERSHIP slot coordinating
+  // the two kinds of GET /api/telemetry request the browser makes: "live"
+  // (a normal telemetry poll) and "history" (a selected-message historical
+  // retrieval). It is null when free. Live polling and historical retrieval
+  // NEVER run simultaneously — whichever requests the slot first holds it
+  // until it completes, is cancelled, or errors; the other kind is skipped
+  // (not queued, not retried automatically) while the slot is held by the
+  // other. Every completion, cancellation, and error path MUST release the
+  // slot exactly once (releaseTelRequestOwnership), so a stuck owner can
+  // never permanently block the other kind of request.
+  var telActiveRequest = null;
+
+  function acquireTelRequestOwnership(kind) {
+    if (telActiveRequest !== null && telActiveRequest !== kind) return false;
+    telActiveRequest = kind;
+    return true;
+  }
+
+  function releaseTelRequestOwnership(kind) {
+    if (telActiveRequest === kind) telActiveRequest = null;
+  }
+
   function telEventKey(ev) {
     return ev.stream_id + ":" + ev.seq;
   }
@@ -1496,6 +1532,9 @@
     for (var i = 0; i < pageEvents.length; i++) {
       var ev = pageEvents[i];
       if (!ev) continue;
+      // Capture into selected-message history BEFORE general-history
+      // eviction (Stage 3A: preserve matching events despite displacement).
+      selMsgCaptureEvent(identity, ev);
       // Stale-redelivery guard (see above).
       if (cursor.afterSeq > 0 && ev.seq <= cursor.afterSeq) continue;
       var key = telEventKey(ev);
@@ -1545,6 +1584,9 @@
   function telLoadTelemetry() {
     if (telState.requesting) return; // no overlapping requests
     if (document.hidden) return;     // never poll uncontrolled in a hidden tab
+    // Shared request ownership: never start a live poll while a historical
+    // retrieval owns the request slot (and vice versa — see telHistRetrieve).
+    if (!acquireTelRequestOwnership("live")) return;
     telState.requesting = true;
     var gen = ++telState.gen;
     telState.catchupPending = false;
@@ -1599,9 +1641,15 @@
     runRound(0).then(function (stillMore) {
       telState.catchupPending = !!stillMore;
     }).catch(function () { /* errors are recorded in fetchRound */ }).then(function () {
-      if (gen !== telState.gen) return; // a hide/abort superseded this poll
+      if (gen !== telState.gen) {
+        // Superseded by an explicit cancel (document hide): the canceller
+        // already released request ownership synchronously, and a newer
+        // poll may already own the slot — never release again here.
+        return;
+      }
       telState.requesting = false;
       telState.abortCtrl = null;
+      releaseTelRequestOwnership("live");
       telRender();
     });
   }
@@ -1902,6 +1950,15 @@
     telRenderSummary();
     telRenderWarning();
     telRenderEvents();
+    // Stage 3A correction: the selected-message panel must refresh whenever
+    // the general telemetry observation does — live events captured into
+    // the selected history during this poll (telMergePage →
+    // selMsgCaptureEvent) AND any change to the authority classification
+    // context (telState.data.authority) both affect what the panel must
+    // show. Without this, incoming live events update
+    // GossipGridSelectedHistory.history() but the visible panel would stay
+    // stale until the next explicit selection change or retrieval.
+    telRenderSelectedMessage();
   }
 
   function telInit() {
@@ -1914,11 +1971,22 @@
         telRenderEvents();
       });
     }
+    // Stage 3A: selected-message controls.
+    var retrieveBtn = document.getElementById("selmsg-retrieve");
+    // "Retrieve history" always starts a FRESH session (resume=false).
+    if (retrieveBtn) retrieveBtn.addEventListener("click", function () { telHistRetrieve(false); });
+    var continueBtn = document.getElementById("selmsg-continue");
+    // "Continue" RESUMES the existing session (resume=true) without
+    // resetting its targets or cursors.
+    if (continueBtn) continueBtn.addEventListener("click", function () { telHistRetrieve(true); });
+    var deselectBtn = document.getElementById("selmsg-deselect");
+    if (deselectBtn) deselectBtn.addEventListener("click", selMsgDeselect);
     // Document visibility: hiding the tab CANCELS in-flight telemetry work
     // (generation token + abort — the superseded poll loop bails out
     // without touching state) and no polling runs while hidden. Becoming
     // visible again collects immediately; the incremental cursors bound
     // the work to whatever accumulated since the last cursor.
+    // Stage 3A: also cancels in-flight historical retrieval.
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) {
         telState.gen++;
@@ -1927,6 +1995,15 @@
           telState.abortCtrl = null;
         }
         telState.requesting = false;
+        // Release the shared request-ownership slot explicitly: the
+        // superseded poll's own cleanup callback bails out on the stale
+        // generation token (see telLoadTelemetry) and must NOT release the
+        // slot a newer request could already have re-acquired.
+        releaseTelRequestOwnership("live");
+        // Cancel in-flight historical retrieval on hide (this also releases
+        // the "history" ownership slot when a retrieval was in flight).
+        selMsgCancelRetrieval();
+        telRenderSelectedMessage();
       } else {
         telLoadTelemetry();
       }
@@ -1935,6 +2012,756 @@
     // the cluster view polling lifecycle (see cvLoadClusterView) — there
     // is no second timer, so polling stays bounded and coordinated.
     telLoadTelemetry();
+  }
+
+  // --- Selected-Message History (Milestone 6B Stage 3A) ----------------------
+  //
+  // A separate, bounded event history for ONE explicitly selected immutable
+  // message ID. Selected-message events are preserved despite unrelated
+  // background activity displacing them from the general 200-event history.
+  // Historical retrieval reuses GET /api/telemetry with explicit zero
+  // cursors to recover retained server-side events that the browser's
+  // general history never collected (or already evicted).
+  //
+  // CORRECTED (Historical Retrieval Correctness pass, 2026-12-06): historical
+  // retrieval is now an explicit, bounded SESSION — created fresh by
+  // "Retrieve history" and RESUMED (never recreated) by "Continue" — with a
+  // fixed source set, pinned stream identities, finite per-source sequence
+  // targets captured once, and persistent per-source progress. Every
+  // termination reason (target reached, gap, stream restart, missing source,
+  // unavailable observation, disabled recorder, budget exhausted, request
+  // error) is tracked and reported distinctly; a session is never reported
+  // "complete" unless every source actually reached its target with no
+  // integrity flag AND the creation-time membership observation fully
+  // covered the membership (Final Acceptance Corrections, 2026-12-06).
+  // Live polling and historical retrieval share ONE
+  // request-ownership slot (telActiveRequest) so they can never run
+  // simultaneously. All three selected-history insertion sites (seeding,
+  // live capture, retrieval merge) share ONE bounded insertion+eviction
+  // helper (selMsgInsertEvent) instead of three duplicate implementations.
+  //
+  // Resource bounds:
+  //   - SELMSG_MAX_HISTORY (500): maximum retained selected-message events
+  //   - SELMSG_RETRIEVE_MAX_PAGES (5): bounded pages PER RETRIEVAL ACTION —
+  //     the budget resets on every Retrieve/Continue invocation, which is
+  //     what lets a continuation make further progress
+  //   - SELMSG_RETRIEVE_MAX_REQUESTS (8): bounded requests PER ACTION (same
+  //     per-action reset); cumulative counters still report session totals
+  //   - The session's source set is fixed at creation from the CURRENT live
+  //     cursor identities (itself bounded by TEL_MAX_IDENTITIES) UNIONED
+  //     with the rows of the actual membership observation, and never grows
+  //     afterwards — membership churn during or after a session cannot
+  //     enlarge it. Rows without an established cursor join the set as
+  //     terminal, explicitly incomplete sources (initially missing,
+  //     unavailable, disabled, or unknown), and the creation-time membership
+  //     summary counts (omitted/missing/unavailable/partial) bound the
+  //     session's coverage conclusion.
+  //   - Retrieval cursors are separate from live collection cursors
+  //   - No persistent browser storage
+
+  var SELMSG_MAX_HISTORY = 500;
+  var SELMSG_RETRIEVE_MAX_PAGES = 5;
+  var SELMSG_RETRIEVE_MAX_REQUESTS = 8;
+
+  var selMsgState = {
+    messageId: "",          // the selected immutable message ID ("" = none)
+    history: [],            // [{identity, ev}] — bounded, insertion-ordered
+    seen: {},               // "streamID:seq" -> true (dedup, separate from general)
+    browserEvicted: 0,      // events discarded by the bounded selected history
+    seeded: false,          // true once seeded from general history
+    // Historical retrieval state (separate from live collection cursors):
+    retrieving: false,      // true while a retrieval is in flight
+    retrieveGen: 0,         // generation token: aborted retrievals bail out
+    retrieveAbortCtrl: null,
+    // retrieveSession is the bounded retrieval SESSION (see telHistRetrieve):
+    // null when no session exists (before the first Retrieve, or after a
+    // selection change/deselect clears it). Created fresh by "Retrieve
+    // history"; RESUMED — never recreated — by "Continue". Replacing this
+    // reference (rather than accumulating into long-lived per-identity maps)
+    // is what bounds retrieval bookkeeping across membership churn: a stale
+    // session is discarded wholesale on selection change, and a fresh
+    // session never inherits entries from a previous one.
+    retrieveSession: null
+  };
+
+  // selMsgSelect selects a message ID for dedicated history tracking.
+  // Seeds from matching events already in the general history, then
+  // captures subsequent matching events. Clears any in-flight retrieval.
+  // Re-selecting the ALREADY-selected message is a no-op that PRESERVES
+  // the existing history, retrieval session, and progress exactly as-is —
+  // a deliberate re-click (e.g. re-clicking a message ID that is already
+  // selected) must not silently discard retrieved history.
+  function selMsgSelect(messageId) {
+    var id = String(messageId || "").trim();
+    if (!id) {
+      selMsgDeselect();
+      return;
+    }
+    if (id === selMsgState.messageId) {
+      telRenderSelectedMessage();
+      return;
+    }
+    // Cancel any in-flight retrieval for the previous selection.
+    selMsgCancelRetrieval();
+    // Clear previous state coherently.
+    selMsgState.messageId = id;
+    selMsgState.history = [];
+    selMsgState.seen = {};
+    selMsgState.browserEvicted = 0;
+    selMsgState.seeded = false;
+    selMsgState.retrieveSession = null;
+    // Seed from matching events already in the general history.
+    selMsgSeedFromGeneral();
+    selMsgState.seeded = true;
+    // Update the UI.
+    telRenderSelectedMessage();
+    telRenderEvents();
+  }
+
+  // selMsgDeselect clears the selected-message state and returns to
+  // general activity view.
+  function selMsgDeselect() {
+    selMsgCancelRetrieval();
+    var wasMessageId = selMsgState.messageId;
+    selMsgState.messageId = "";
+    selMsgState.history = [];
+    selMsgState.seen = {};
+    selMsgState.browserEvicted = 0;
+    selMsgState.seeded = false;
+    selMsgState.retrieveSession = null;
+    // "Back to general" must not retain the exact-message filter that was
+    // set automatically on selection/submission: restore the full general
+    // activity view. A filter the user set independently (a different
+    // substring, not this message's exact ID) is left untouched.
+    if (wasMessageId && telState.filter === wasMessageId.toLowerCase()) {
+      setTelemetryFilter("");
+    }
+    telRenderSelectedMessage();
+    telRenderEvents();
+  }
+
+  // selMsgInsertEvent is the SINGLE bounded insertion+eviction helper shared
+  // by all three selected-history insertion sites (seeding from the general
+  // history, live capture during a normal poll, and retrieval merge). It
+  // deduplicates by stream identity + sequence number and enforces the
+  // SELMSG_MAX_HISTORY cap with explicit discard accounting. This logic
+  // previously existed as three near-identical duplicate implementations;
+  // it now exists exactly once.
+  function selMsgInsertEvent(identity, ev) {
+    if (!ev) return false;
+    var key = telEventKey(ev);
+    if (selMsgState.seen[key]) return false;
+    selMsgState.seen[key] = true;
+    selMsgState.history.push({ identity: identity, ev: ev });
+    if (selMsgState.history.length > SELMSG_MAX_HISTORY) {
+      var dropped = selMsgState.history.shift();
+      if (dropped) {
+        delete selMsgState.seen[telEventKey(dropped.ev)];
+        selMsgState.browserEvicted++;
+      }
+    }
+    return true;
+  }
+
+  // selMsgSeedFromGeneral copies matching events from the general history
+  // into the selected-message history (dedup by stream:seq).
+  function selMsgSeedFromGeneral() {
+    if (!selMsgState.messageId) return;
+    for (var i = 0; i < telState.history.length; i++) {
+      var entry = telState.history[i];
+      var ev = entry.ev;
+      if (!ev) continue;
+      if (String(ev.message_id || "") !== selMsgState.messageId) continue;
+      selMsgInsertEvent(entry.identity, ev);
+    }
+  }
+
+  // selMsgCaptureEvent captures one event into the selected-message history.
+  // Called from telMergePage for every event before general-history eviction.
+  function selMsgCaptureEvent(identity, ev) {
+    if (!selMsgState.messageId || !ev) return;
+    if (String(ev.message_id || "") !== selMsgState.messageId) return;
+    selMsgInsertEvent(identity, ev);
+  }
+
+  // selMsgCancelRetrieval cancels any in-flight historical retrieval and
+  // releases the shared request-ownership slot when this subsystem held it.
+  function selMsgCancelRetrieval() {
+    selMsgState.retrieveGen++;
+    if (selMsgState.retrieveAbortCtrl) {
+      try { selMsgState.retrieveAbortCtrl.abort(); } catch (e) { /* no-op */ }
+      selMsgState.retrieveAbortCtrl = null;
+    }
+    selMsgState.retrieving = false;
+    releaseTelRequestOwnership("history");
+  }
+
+  // selMsgNewSession creates a FRESH bounded retrieval session: a fixed
+  // source set captured from the CURRENT live cursors AND the actual
+  // membership observation, each established source's stream identity PINNED
+  // (never silently substituted later, even if a page reports a different
+  // stream identity or stream_restarted), and a finite per-source target
+  // sequence captured once so retrieval does not indefinitely chase newly
+  // generated events. Per-source progress (afterSeq, terminal status)
+  // persists across Retrieve -> Continue calls within the same session.
+  //
+  // MEMBERSHIP IS ACCOUNTED, NOT JUST CURSORS (Final Acceptance Corrections,
+  // 2026-12-06): a replica the aggregation reported but that has NO live
+  // cursor (initially missing, unavailable, disabled, or unknown) is part of
+  // the bounded retrieval accounting — it enters the fixed source set with a
+  // terminal, explicitly incomplete status. The session NEVER retrieves from
+  // an unestablished stream as though its history were known, and a session
+  // is never "complete" while any member lacks sufficient stream information
+  // or the membership observation itself is partial.
+  function selMsgNewSession() {
+    var session = {
+      order: [],       // the FIXED source set, insertion-ordered (never grows)
+      sources: {},     // identity -> {streamId, targetSeq, afterSeq, done, status, gapReported}
+      // membership is the OBSERVATION-CONTEXT snapshot captured at creation.
+      // The aggregation summary counts bound what the fixed source set can
+      // cover: members omitted by the aggregation cap (identities not even
+      // enumerable) and members missing from discovery are accounted HERE,
+      // never silently ignored.
+      membership: {
+        observed: !!telState.data,
+        partial: !!(telState.data && telState.data.partial_aggregation === true),
+        unavailable: (telState.data && telState.data.unavailable_count) || 0,
+        missing: (telState.data && telState.data.missing_count) || 0,
+        omitted: (telState.data && telState.data.omitted_member_count) || 0
+      },
+      pagesDone: 0,        // cumulative across the session's whole life
+      requestsDone: 0,     // cumulative across the session's whole life
+      actionPages: 0,      // per-ACTION budget counters (reset each invocation)
+      actionRequests: 0,
+      budgetExhausted: false,
+      errors: [],      // bounded, honest REQUEST-level error reporting only
+      lastUpdate: 0
+    };
+    // (1) ESTABLISHED live cursors: retrievable sources with a pinned stream
+    //     identity and a finite target (the cursor watermark, captured once).
+    telState.identityOrder.forEach(function (id) {
+      var c = telState.cursors[id];
+      if (!c || session.sources[id]) return;
+      session.order.push(id);
+      if (!c.streamId) {
+        // No established stream identity: insufficient stream information.
+        // Terminal and explicitly incomplete — never retrieved from as
+        // though its history were known.
+        session.sources[id] = {
+          streamId: "", targetSeq: 0, afterSeq: 0,
+          done: true, status: "unestablished", gapReported: false
+        };
+        return;
+      }
+      session.sources[id] = {
+        streamId: c.streamId,
+        targetSeq: c.afterSeq || 0,
+        afterSeq: 0,
+        done: false,
+        // "pending" until this source reaches a terminal outcome. Terminal
+        // statuses: "complete" (reached target, no integrity flag), "gap"
+        // (reached target but a page reported gap_before_cursor),
+        // "incomplete" (stopped before the target with no further
+        // continuation offered), "stream_restarted" (the pinned stream
+        // identity no longer matches — never silently continued), "missing"
+        // (no longer in the membership/observation set at all),
+        // "unavailable" (observation failed or was not attempted),
+        // "disabled" (telemetry collection disabled on this source),
+        // "unestablished" (no established stream cursor/identity for this
+        // session — insufficient stream information to bound retrieval).
+        status: "pending",
+        gapReported: false
+      };
+    });
+    // (2) The ACTUAL membership observation alongside the cursors: every
+    //     replica row the aggregation reported joins the fixed set, even
+    //     when it has no live cursor. Such a source has no established
+    //     stream information for this session, so it is terminal and
+    //     EXPLICITLY INCOMPLETE from creation — the session never pretends
+    //     its history is known.
+    var reps = (telState.data && telState.data.replicas) || [];
+    for (var i = 0; i < reps.length; i++) {
+      var rv = reps[i];
+      if (!rv) continue;
+      var id2 = rv.identity || "unknown";
+      if (session.sources[id2]) continue; // already covered by a cursor
+      session.order.push(id2);
+      var page = rv.telemetry;
+      var status;
+      if (!page) {
+        // Observation failed or was never possible. "missing_discovery"
+        // (no discovery information at all) is reported distinctly from
+        // the other unavailable outcomes.
+        status = (rv.observation_outcome === "missing_discovery") ? "missing" : "unavailable";
+      } else if (page.enabled === false) {
+        // Telemetry collection is disabled on this source: no retained
+        // history exists to retrieve.
+        status = "disabled";
+      } else {
+        // Observed page but NO established live cursor (e.g. the cursor was
+        // evicted under the identity cap): there is no pinned stream
+        // identity/target for this session — insufficient stream
+        // information, so retrieval from the beginning is not attempted.
+        status = "unestablished";
+      }
+      session.sources[id2] = {
+        streamId: "", targetSeq: 0, afterSeq: 0,
+        done: true, status: status, gapReported: false
+      };
+    }
+    return session;
+  }
+
+  // selMsgSessionMembershipGaps lists the membership-coverage gaps recorded
+  // in the session's creation-time observation. An EMPTY list means the
+  // aggregation covered the full membership; ANY gap (or no observation at
+  // all) means the session's fixed source set cannot account for every
+  // member, so the session can NEVER be reported complete — omitted members
+  // are accounted explicitly instead of silently narrowing the conclusion.
+  function selMsgSessionMembershipGaps(session) {
+    if (!session) return [];
+    var m = session.membership;
+    if (!m || !m.observed) {
+      return ["no membership observation was available when the session was created"];
+    }
+    var gaps = [];
+    if (m.omitted > 0) {
+      gaps.push(m.omitted + " member row(s) were omitted by the aggregation cap (identities not enumerable)");
+    }
+    if (m.missing > 0) gaps.push(m.missing + " member(s) are missing from discovery");
+    if (m.unavailable > 0) gaps.push(m.unavailable + " member(s) could not be observed");
+    if (m.partial && gaps.length === 0) gaps.push("the membership aggregation is partial");
+    return gaps;
+  }
+
+  // selMsgSessionComplete determines whether a session's retrieval is
+  // COMPLETE: every source in the fixed set reached its finite target AND
+  // carries the clean "complete" status (no gap, stream restart, missing
+  // source, unavailable observation, disabled recorder, or early stop), AND
+  // the creation-time membership observation fully covered the membership
+  // (no omitted, missing-from-discovery, or unavailable members — omitted
+  // membership is accounted, never silently narrowing the conclusion). A
+  // source that stopped early for ANY reason, or a partial membership
+  // observation, makes the session incomplete — it is never silently
+  // reported as "all targets reached".
+  function selMsgSessionComplete(session) {
+    if (!session || session.order.length === 0) return false;
+    if (selMsgSessionMembershipGaps(session).length > 0) return false;
+    for (var i = 0; i < session.order.length; i++) {
+      var src = session.sources[session.order[i]];
+      if (!src || !src.done || src.status !== "complete") return false;
+    }
+    return true;
+  }
+
+  // selMsgSessionHasPending reports whether a session still has at least one
+  // source that has not reached ANY terminal state — the condition under
+  // which "Continue" can genuinely resume work (rather than being a no-op).
+  function selMsgSessionHasPending(session) {
+    if (!session) return false;
+    for (var i = 0; i < session.order.length; i++) {
+      var src = session.sources[session.order[i]];
+      if (src && !src.done) return true;
+    }
+    return false;
+  }
+
+  // telHistRetrieve starts (resume=false, "Retrieve history") or RESUMES
+  // (resume=true, "Continue") a bounded historical retrieval session for the
+  // selected message. It uses each source's PINNED stream identity and an
+  // explicit cursor to retrieve retained history from the beginning of that
+  // stream up to a FINITE per-source target captured once at session
+  // creation. Historical retrieval cursors are SEPARATE from live collection
+  // cursors (live cursors are never read or written here beyond the initial
+  // session snapshot).
+  function telHistRetrieve(resume) {
+    if (!selMsgState.messageId) return;
+    if (selMsgState.retrieving) return; // no overlapping retrieval requests
+    if (document.hidden) return;        // never retrieve in a hidden tab
+    // Shared request ownership: never start while a live poll owns the slot
+    // (and vice versa — see telLoadTelemetry). A skipped request is honest
+    // and simple: it is never queued or retried automatically, and the
+    // controls stay enabled so the user can act again once the slot frees.
+    if (!acquireTelRequestOwnership("history")) return;
+
+    var session = selMsgState.retrieveSession;
+    if (!resume || !session) {
+      // "Retrieve history" always starts a FRESH session; "Continue" with no
+      // session to resume (not normally reachable — Continue is only shown
+      // once a session exists) also starts a fresh one rather than throwing.
+      session = selMsgNewSession();
+      selMsgState.retrieveSession = session;
+    }
+    // Per-ACTION budget reset: every Retrieve/Continue invocation gets a
+    // fresh page/request budget (that is what lets "Continue" make further
+    // progress after an exhausted action). The cumulative counters
+    // (pagesDone/requestsDone) remain session-wide for honest reporting.
+    session.actionPages = 0;
+    session.actionRequests = 0;
+    if (session.order.length === 0) {
+      // No established sources at all: nothing to retrieve. This is an
+      // honest EMPTY outcome — release ownership and report it explicitly
+      // instead of throwing (the previous implementation returned a bare
+      // boolean from a fetchPage() whose caller invoked .then() on it).
+      releaseTelRequestOwnership("history");
+      telRenderSelectedMessage();
+      return;
+    }
+
+    selMsgState.retrieving = true;
+    var gen = ++selMsgState.retrieveGen;
+    session.lastUpdate = Date.now();
+
+    function fetchPage() {
+      if (gen !== selMsgState.retrieveGen) return Promise.resolve(false);
+      // Determine which sources still need work THIS round. The source set
+      // is the session's FIXED set — never rebuilt from telState.identityOrder
+      // again, so membership churn during the session cannot add or remove
+      // sources mid-retrieval.
+      var pending = [];
+      for (var i = 0; i < session.order.length; i++) {
+        var src = session.sources[session.order[i]];
+        if (src && !src.done) pending.push(session.order[i]);
+      }
+      if (pending.length === 0) return Promise.resolve(false); // every source terminal
+      if (session.actionRequests >= SELMSG_RETRIEVE_MAX_REQUESTS ||
+        session.actionPages >= SELMSG_RETRIEVE_MAX_PAGES) {
+        // Only flagged when there IS genuinely pending work the budget
+        // stopped — never when everything already reached a terminal state.
+        // This is the PER-ACTION budget (reset on each Retrieve/Continue
+        // invocation), so an exhausted action leaves pending work that a
+        // later Continue can genuinely resume.
+        session.budgetExhausted = true;
+        return Promise.resolve(false);
+      }
+      // Build the retrieval query: ONLY the still-pending sources, each with
+      // its PINNED stream identity and CURRENT afterSeq cursor.
+      var qs = "limit=" + TEL_PAGE_LIMIT;
+      for (var j = 0; j < pending.length && j < TEL_MAX_IDENTITIES; j++) {
+        var rid = pending[j];
+        var rcur = session.sources[rid];
+        qs += "&after=" + encodeURIComponent(rid) + ":" + encodeURIComponent(rcur.streamId) + ":" + rcur.afterSeq;
+      }
+      var abortCtrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+      selMsgState.retrieveAbortCtrl = abortCtrl;
+      var opts = abortCtrl ? { signal: abortCtrl.signal } : {};
+      session.requestsDone++;
+      session.actionRequests++;
+      return apiFetch("/api/telemetry?" + qs, opts).then(function (res) {
+        if (gen !== selMsgState.retrieveGen) return false;
+        if (res.status === 401) return false;
+        if (!res.ok) {
+          if (session.errors.length < 10) {
+            session.errors.push("Retrieval request failed (HTTP " + res.status + ").");
+          }
+          return false;
+        }
+        return res.json().then(function (data) {
+          if (gen !== selMsgState.retrieveGen) return false;
+          if (!data) return false;
+          session.pagesDone++;
+          session.actionPages++;
+          session.lastUpdate = Date.now();
+          selMsgProcessRetrievedPage(data, session);
+          return fetchPage();
+        });
+      }).catch(function (e) {
+        if (gen !== selMsgState.retrieveGen) return false;
+        if (e && e.name === "AbortError") return false;
+        if (session.errors.length < 10) {
+          session.errors.push("Retrieval network error: " + ((e && e.message) || "unknown"));
+        }
+        return false;
+      });
+    }
+
+    // Every path — completion, cancellation, error, and the empty-source
+    // case handled above — releases request ownership exactly once.
+    fetchPage().then(function () {
+      if (gen !== selMsgState.retrieveGen) return;
+      selMsgState.retrieving = false;
+      selMsgState.retrieveAbortCtrl = null;
+      session.lastUpdate = Date.now();
+      releaseTelRequestOwnership("history");
+      telRenderSelectedMessage();
+      telRenderEvents();
+    });
+  }
+
+  // selMsgProcessRetrievedPage applies ONE retrieval response to the
+  // session. It merges ONLY events belonging to the selected message, ONLY
+  // from sources in the session's FIXED set, and ONLY within each source's
+  // pinned retrieval window (seq strictly greater than the previous cursor,
+  // at most that source's finite target) — never an arbitrary response-wide
+  // identity, and never events beyond the target (which would chase new
+  // activity instead of filling the bounded historical window). EVERY source
+  // in the fixed set is accounted for explicitly on every response: absent,
+  // failed-observation, disabled, gap-reporting, and stream-restarted
+  // sources each receive a distinct terminal status. This function NEVER
+  // silently switches a source to a replacement stream identity, and NEVER
+  // touches general history or live cursors.
+  function selMsgProcessRetrievedPage(data, session) {
+    var reps = data.replicas || [];
+    var byIdentity = {};
+    for (var k = 0; k < reps.length; k++) {
+      var rv = reps[k];
+      if (!rv) continue;
+      byIdentity[rv.identity || "unknown"] = rv;
+    }
+    for (var i = 0; i < session.order.length; i++) {
+      var id = session.order[i];
+      var src = session.sources[id];
+      if (!src || src.done) continue;
+      var rv2 = byIdentity[id];
+      if (!rv2) {
+        // No longer part of the current membership/observation set at all:
+        // terminal, unsuccessful, and explicitly reported (never silently
+        // dropped as if it had been retrieved).
+        src.done = true;
+        src.status = "missing";
+        continue;
+      }
+      var page = rv2.telemetry;
+      if (!page) {
+        // Observed-but-failed (or not attempted): terminal, unsuccessful.
+        src.done = true;
+        src.status = "unavailable";
+        if (session.errors.length < 10) {
+          session.errors.push("Source " + id + " could not be observed (" +
+            (rv2.diagnostic_reason || rv2.observation_outcome || "no telemetry page") + ").");
+        }
+        continue;
+      }
+      if (page.stream_restarted) {
+        // The PINNED stream identity does not match the source's current
+        // stream: it restarted since this session was created. NEVER
+        // silently switch to the replacement stream — the history of the
+        // pinned predecessor stream is not retrievable through this session.
+        // Terminal, unsuccessful, and explicitly reported.
+        src.done = true;
+        src.status = "stream_restarted";
+        if (session.errors.length < 10) {
+          session.errors.push("Source " + id + " restarted its event stream; history from the pinned predecessor stream is not retrievable in this session.");
+        }
+        continue;
+      }
+      if (page.enabled === false) {
+        // Telemetry collection is disabled on this source: there is no
+        // retained history to retrieve. Terminal, but DISTINCT from
+        // "complete" — never silently counted as a successful retrieval.
+        src.done = true;
+        src.status = "disabled";
+        continue;
+      }
+      // A gap is NOT terminal by itself: events after the gap (if any) are
+      // still worth retrieving up to the target. Record it as persistent
+      // evidence for this source and keep going, but the source can never
+      // reach the clean "complete" status afterwards.
+      if (page.gap_before_cursor) src.gapReported = true;
+
+      // Merge ONLY events belonging to the selected message AND only within
+      // this source's pinned retrieval window.
+      var evts = page.events || [];
+      for (var m = 0; m < evts.length; m++) {
+        var ev = evts[m];
+        if (!ev) continue;
+        if (String(ev.message_id || "") !== selMsgState.messageId) continue;
+        if (!(ev.seq > src.afterSeq)) continue; // at or behind the cursor: already accounted for
+        if (ev.seq > src.targetSeq) continue;    // beyond the finite target: not this session's window
+        selMsgInsertEvent(id, ev);
+      }
+      // Advance this source's persistent cursor (separate from live).
+      var maxSeq = src.afterSeq;
+      for (var n = 0; n < evts.length; n++) {
+        if (evts[n] && evts[n].seq > maxSeq) maxSeq = evts[n].seq;
+      }
+      if (page.has_more && page.next_seq > 0) maxSeq = Math.max(maxSeq, page.next_seq);
+      src.afterSeq = maxSeq;
+
+      // Terminal-progress determination.
+      if (src.afterSeq >= src.targetSeq) {
+        src.done = true;
+        src.status = src.gapReported ? "gap" : "complete";
+      } else if (!(page.has_more && page.next_seq > 0)) {
+        // No forward continuation offered and the target is not reached:
+        // the source stopped early (its retained history ended, or the
+        // target was never actually retained). An honest incomplete stop —
+        // never presented as "complete".
+        src.done = true;
+        src.status = src.gapReported ? "gap" : "incomplete";
+      }
+      // Otherwise (has_more + next_seq, target not yet reached): leave this
+      // source pending for the next bounded page.
+    }
+  }
+
+  // selMsgSourceStatusSnapshot is a bounded, testable/diagnostic view of a
+  // session's per-source terminal status (identity -> status string).
+  function selMsgSourceStatusSnapshot(session) {
+    var out = {};
+    if (!session) return out;
+    for (var i = 0; i < session.order.length; i++) {
+      var id = session.order[i];
+      var src = session.sources[id];
+      out[id] = src ? src.status : "missing";
+    }
+    return out;
+  }
+
+  // selMsgSessionIssueSummary renders the honest, per-source explanation of
+  // why a session is NOT complete — used by the incomplete-history
+  // indicator. It never claims a clean completion when any source stopped
+  // early, hit a gap, restarted, went missing/unavailable/disabled, or was
+  // cut off by the budget.
+  function selMsgSessionIssueSummary(session) {
+    var issues = [];
+    if (!session) return issues;
+    var STATUS_TEXT = {
+      "gap": "reported a history gap — some retained events were lost before retrieval could reach them",
+      "incomplete": "stopped before its target with no further continuation offered — history is incomplete",
+      "stream_restarted": "restarted its event stream — history from the pinned predecessor stream is not retrievable in this session",
+      "missing": "is not observable in this session (no longer part of the observed membership, or has no discovery information)",
+      "unavailable": "could not be observed (unavailable, rejected, or not attempted)",
+      "disabled": "has telemetry collection disabled — no retained history exists to retrieve",
+      "unestablished": "has no established stream cursor in this browser session — its retained history is not retrievable from the beginning, so it is never retrieved from as though known"
+    };
+    for (var i = 0; i < session.order.length; i++) {
+      var id = session.order[i];
+      var src = session.sources[id];
+      if (!src || src.status === "complete") continue;
+      if (src.status === "pending") continue; // still in progress, not a final issue yet
+      issues.push(id + ": " + (STATUS_TEXT[src.status] || "did not reach its target"));
+    }
+    return issues;
+  }
+
+  // telRenderSelectedMessage renders the selected-message panel state.
+  function telRenderSelectedMessage() {
+    var container = document.getElementById("selmsg-container");
+    var idEl = document.getElementById("selmsg-id");
+    var historyEl = document.getElementById("selmsg-history");
+    var emptyEl = document.getElementById("selmsg-empty");
+    var controlsEl = document.getElementById("selmsg-controls");
+    var progressEl = document.getElementById("selmsg-progress");
+    var incompleteEl = document.getElementById("selmsg-incomplete");
+
+    if (!container) return;
+
+    if (!selMsgState.messageId) {
+      container.hidden = true;
+      return;
+    }
+    container.hidden = false;
+    if (idEl) idEl.textContent = "Selected message: " + selMsgState.messageId;
+
+    // Render the selected-message event history.
+    if (historyEl) {
+      historyEl.innerHTML = "";
+      var rows = selMsgState.history.slice();
+      rows.sort(function (a, b) {
+        var ta = (a.ev && a.ev.timestamp) || "";
+        var tb = (b.ev && b.ev.timestamp) || "";
+        if (ta < tb) return 1;
+        if (ta > tb) return -1;
+        return 0;
+      });
+      var renderMax = 100;
+      var shown = 0;
+      for (var i = 0; i < rows.length && shown < renderMax; i++) {
+        var ev = rows[i].ev;
+        var tr = document.createElement("tr");
+        function selCell(text, cls) {
+          var td = document.createElement("td");
+          td.textContent = text;
+          if (cls) td.className = cls;
+          tr.appendChild(td);
+          return td;
+        }
+        selCell(formatTime(ev.timestamp), "tel-time");
+        selCell(telTruncate(rows[i].identity, 20), "tel-replica");
+        selCell(String(ev.kind == null ? "unknown" : ev.kind), "tel-kind");
+        selCell(String(ev.outcome == null ? "unknown" : ev.outcome), "tel-outcome");
+        var authState = telClassifyAuthority(ev, telState.data && telState.data.authority);
+        var authTd = selCell(TEL_AUTH_LABELS[authState], "tel-authority " + TEL_AUTH_CLASSES[authState]);
+        authTd.title = TEL_AUTH_TITLES[authState];
+        selCell(telDetail(ev), "tel-detail");
+        historyEl.appendChild(tr);
+        shown++;
+      }
+    }
+    if (emptyEl) {
+      emptyEl.hidden = selMsgState.history.length > 0;
+      emptyEl.textContent = selMsgState.history.length === 0
+        ? "No events collected for this message yet. This does NOT mean the message was never propagated — events may still be in server-side retained history. Use Retrieve history to search."
+        : "";
+    }
+
+    var session = selMsgState.retrieveSession;
+    var complete = selMsgSessionComplete(session);
+
+    // Progress indicator.
+    if (progressEl) {
+      var parts = [];
+      if (selMsgState.retrieving) {
+        parts.push("Retrieving… page " + (session ? session.actionPages : 0) + "/" + SELMSG_RETRIEVE_MAX_PAGES);
+      } else if (complete) {
+        parts.push("Retrieval complete — every source reached its target with no reported gaps, stream changes, missing/unavailable/disabled sources, or early stops, and the membership observation fully covered the membership.");
+      } else if (session && session.pagesDone > 0) {
+        parts.push("Retrieved " + session.pagesDone + " page(s), " + session.requestsDone + " request(s).");
+      }
+      parts.push(selMsgState.history.length + " event(s) tracked");
+      if (selMsgState.browserEvicted > 0) {
+        parts.push(selMsgState.browserEvicted + " discarded by bounded history");
+      }
+      progressEl.textContent = parts.join(" · ");
+      progressEl.hidden = false;
+    }
+    if (incompleteEl) {
+      var incomplete = [];
+      // The budget notice is actionable ONLY while a source still has pending
+      // work: once every source reached a terminal state, "Use Continue to
+      // resume" would contradict the hidden Continue control and the
+      // "retrieval complete" status (caught by rendered-screenshot inspection).
+      if (session && session.budgetExhausted && selMsgSessionHasPending(session)) {
+        incomplete.push("Retrieval budget exhausted — more retained history may exist. Use Continue to resume this same session (its targets and cursors are not reset).");
+      }
+      incomplete = incomplete.concat(selMsgSessionIssueSummary(session));
+      // Membership coverage is accounted distinctly: omitted/unavailable/
+      // missing members bound what the fixed source set can ever conclude,
+      // so a partial observation is reported — never silently ignored.
+      var memGaps = selMsgSessionMembershipGaps(session);
+      if (memGaps.length > 0) {
+        incomplete.push("Membership coverage: " + memGaps.join("; ") +
+          " — the session's fixed source set cannot account for every member, so the cluster history is NOT complete.");
+      }
+      if (session && session.errors.length > 0) {
+        incomplete.push("Errors: " + session.errors.join(" "));
+      }
+      if (!complete && !selMsgState.retrieving && (!session || session.pagesDone === 0) && selMsgState.messageId) {
+        incomplete.push("History has not been retrieved from server. Observed events are NOT complete history.");
+      }
+      incompleteEl.textContent = incomplete.join(" ");
+      incompleteEl.hidden = incomplete.length === 0;
+    }
+
+    // Show/hide controls.
+    if (controlsEl) {
+      controlsEl.hidden = false;
+      var retrieveBtn = document.getElementById("selmsg-retrieve");
+      var continueBtn = document.getElementById("selmsg-continue");
+      var deselectBtn = document.getElementById("selmsg-deselect");
+      if (retrieveBtn) retrieveBtn.disabled = selMsgState.retrieving;
+      if (continueBtn) {
+        // "Continue" resumes the EXISTING session (never resets it): shown
+        // whenever a session exists, retrieval is not in flight, and at
+        // least one source still has pending work — this covers both an
+        // exhausted budget and a session interrupted (e.g. by document
+        // hide) before every source reached a terminal state.
+        continueBtn.hidden = !(session && !selMsgState.retrieving && selMsgSessionHasPending(session));
+        continueBtn.disabled = selMsgState.retrieving;
+      }
+      if (deselectBtn) deselectBtn.disabled = selMsgState.retrieving;
+    }
   }
 
   // --- Bounded public interfaces (Stage 3 preparation) ---------------------
@@ -2009,6 +2836,74 @@
         max: MSG_RECENT_CONFIRMED_MAX,
         ttlMs: msgRecentConfirmedTTL()
       };
+    }
+  };
+
+  // window.GossipGridSelectedHistory exposes the selected-message history
+  // interface (Stage 3A) prepared for the future propagation animation.
+  // It returns INDEPENDENT snapshot copies — callers can never mutate
+  // browser state through it.
+  window.GossipGridSelectedHistory = {
+    apiVersion: 1,
+    // selected returns the currently selected message ID ("" = none).
+    selected: function () {
+      return selMsgState.messageId;
+    },
+    // history returns TRUE independent snapshot copies of the selected-
+    // message event history, including nested event detail fields.
+    history: function () {
+      return selMsgState.history.map(function (r) {
+        return { identity: r.identity, event: telDeepCopy(r.ev) };
+      });
+    },
+    // stats returns bounded accounting for the selected-message state,
+    // derived from the current retrieval SESSION (null when no session
+    // exists). retrieveComplete is computed, never a stored flag: it is true
+    // only when EVERY source in the fixed set reached its target with the
+    // clean "complete" status.
+    stats: function () {
+      var s = selMsgState.retrieveSession;
+      return {
+        messageId: selMsgState.messageId,
+        historyCount: selMsgState.history.length,
+        maxHistory: SELMSG_MAX_HISTORY,
+        browserEvicted: selMsgState.browserEvicted,
+        seeded: selMsgState.seeded,
+        retrieving: selMsgState.retrieving,
+        retrievePagesDone: s ? s.pagesDone : 0,
+        retrieveRequestsDone: s ? s.requestsDone : 0,
+        retrieveBudgetExhausted: s ? s.budgetExhausted : false,
+        retrieveComplete: selMsgSessionComplete(s),
+        retrieveErrors: s ? s.errors.slice() : [],
+        retrieveSourceStatus: selMsgSourceStatusSnapshot(s),
+        // Membership accounting captured at session creation (a snapshot
+        // copy): omitted/missing/unavailable members bound the fixed source
+        // set's coverage, so they are reported, never silently ignored.
+        retrieveMembership: s ? {
+          observed: s.membership.observed,
+          partial: s.membership.partial,
+          unavailable: s.membership.unavailable,
+          missing: s.membership.missing,
+          omitted: s.membership.omitted
+        } : null,
+        hasPendingSources: selMsgSessionHasPending(s),
+        maxPages: SELMSG_RETRIEVE_MAX_PAGES,
+        maxRequests: SELMSG_RETRIEVE_MAX_REQUESTS
+      };
+    },
+    // select programmatically selects a message (for testing/animation).
+    // Re-selecting the already-selected message preserves its history.
+    select: function (messageId) { selMsgSelect(messageId); },
+    // deselect clears the selection.
+    deselect: function () { selMsgDeselect(); },
+    // retrieve starts a FRESH bounded historical retrieval session.
+    retrieve: function () { telHistRetrieve(false); },
+    // continueRetrieve RESUMES the existing session (never resets it).
+    continueRetrieve: function () { telHistRetrieve(true); },
+    // authorityClass classifies one event using the same rules as the
+    // general telemetry panel.
+    authorityClass: function (event) {
+      return telClassifyAuthority(event, telState.data && telState.data.authority);
     }
   };
 

@@ -174,9 +174,10 @@ test-race: ## Run all Go tests (unit and integration) with race detection
 # REQUIRED: GOSSIPGRID_REQUIRE_BROWSER_TESTS=1 turns every prerequisite check
 # into a failure (missing/unsupported Node.js >= 22, missing Chrome/Chromium,
 # harness launch failure, missing/malformed/incomplete results — the result
-# set must contain exactly the 50 harness-defined scenarios with unique
-# nonempty names, so a truncated all-passing file never passes — and failed
-# scenarios). -count=1 forces a FRESH execution: a cached "ok" result from an
+# set must contain exactly the harness-defined scenario count
+# (expectedBrowserScenarioCount in internal/web/frontend_regression_test.go,
+# kept in sync with the harness scenario list) with unique nonempty names,
+# so a truncated all-passing file never passes — and failed scenarios). -count=1 forces a FRESH execution: a cached "ok" result from an
 # earlier run must not stand in for the required gate. This is the target CI
 # uses as the browser gate (GitHub browser-tests job); plain `make test` /
 # `make qa` keep the optional skip behavior so backend developers do not need
@@ -494,7 +495,12 @@ qa: fmt-check vet lint security docs-lint diagrams-check helm-lint deploy-checks
 # Artifacts are written OUTSIDE the repository working tree: a per-run
 # directory under ${TMPDIR:-/tmp}, created by the shared helper
 # scripts/coverage_outdir.sh which REFUSES a base that resolves inside the
-# working tree (an artifact-management requirement). Neither target modifies
+# working tree (an artifact-management requirement). The single exception is
+# the explicitly authorized, Git-ignored .qwen/work subtree (the
+# project-local workspace): it is accepted only when .qwen/work canonicalises
+# to its literal path under the canonical repository root, so a symlinked
+# .qwen/work never opens the exception and ordinary repository directories
+# remain prohibited. Neither target modifies
 # tracked sources, creates persistent binaries, or is part of qa (qa must stay
 # artifact-free and must not run the Go suite a third time solely for
 # coverage). The profile and HTML report paths are printed on stdout for the
@@ -503,7 +509,7 @@ qa: fmt-check vet lint security docs-lint diagrams-check helm-lint deploy-checks
 # never masked by a successful awk or summary step).
 
 .PHONY: coverage
-coverage: ## Measure Go statement coverage (unit+integration) into a temp dir outside the repo; prints profile + per-package table
+coverage: ## Measure Go statement coverage (unit+integration) into a per-run temp dir outside the repo (the authorized .qwen/work workspace is also allowed); prints profile + per-package table
 	$(call check_tool,go,install Go)
 	@out=$$(bash scripts/coverage_outdir.sh) ; \
 	rc=$$?; \
@@ -525,7 +531,7 @@ coverage: ## Measure Go statement coverage (unit+integration) into a temp dir ou
 	if [ $$rc -ne 0 ]; then echo "ERROR: per-package coverage summary failed (rc=$$rc)"; rm -rf "$$out"; exit $$rc; fi
 
 .PHONY: coverage-html
-coverage-html: ## Generate a source-level HTML coverage report into a temp dir outside the repo; prints HTML report + profile paths
+coverage-html: ## Generate a source-level HTML coverage report into a per-run temp dir outside the repo (the authorized .qwen/work workspace is also allowed); prints HTML report + profile paths
 	$(call check_tool,go,install Go)
 	@out=$$(bash scripts/coverage_outdir.sh) ; \
 	rc=$$?; \

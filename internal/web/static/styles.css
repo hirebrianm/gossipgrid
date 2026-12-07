@@ -163,6 +163,13 @@ form .form-row { margin-bottom: 12px; }
   line-height: 1.4;
   cursor: pointer;
 }
+/* The .btn display rule above would override the UA style for the hidden
+   attribute (author styles beat UA styles), leaving programmatically hidden
+   buttons — e.g. "Continue" while no source has pending work — visibly
+   rendered. Restore genuine hiding (same pattern as .cv-warning[hidden]). */
+.btn[hidden] {
+  display: none;
+}
 .btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -605,6 +612,48 @@ form .form-row { margin-bottom: 12px; }
 /* Pointer panning must not be hijacked by browser touch scrolling. */
 #cv-topology {
   touch-action: none;
+}
+
+/* Selected-Message History (Milestone 6B Stage 3A) */
+.selmsg-container {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 2px solid var(--border);
+}
+.selmsg-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.selmsg-id {
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-all;
+}
+.selmsg-controls {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.msg-id {
+  cursor: pointer;
+  color: var(--text);
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+}
+.msg-id:hover {
+  color: #2563eb;
+}
+.msg-id:focus {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+  border-radius: 2px;
 }
 
 /* Dark mode */
