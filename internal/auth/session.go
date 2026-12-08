@@ -67,7 +67,9 @@ type sessionPayload struct {
 	// EXP is the absolute expiry (Unix seconds). Never slid.
 	EXP int64 `json:"exp"`
 	// IDE is the idle expiry (Unix seconds). Slid on each authenticated
-	// request (the server reissues a cookie with IDE = now + SessionIdleTTL).
+	// request (the server reissues a cookie with IDE = the LATER of this
+	// value and now + SessionIdleTTL, capped at EXP — renewal never shortens
+	// an established idle deadline).
 	IDE int64 `json:"ide"`
 	// GEN is the credential generation the session was issued under. A replica
 	// verifies that GEN matches its currently loaded generation (or the
@@ -197,6 +199,53 @@ func ValidateSession(key []byte, generation int64, cookieValue string, now time.
 	return &p, nil
 }
 
+// RenewSession reissues a signed session cookie for an ALREADY VALIDATED
+// payload, sliding the idle expiry to the LATER of the incoming idle deadline
+// (p.IDE) and now + SessionIdleTTL, capped at EXP. Every other field is
+// preserved exactly:
+//
+//   - SID (the session identifier) — so the session-bound CSRF token
+//     (HMAC-SHA256(signing key, SID)) remains valid across the renewal and
+//     the CSRF binding is untouched;
+//   - IAT (the issuance time) — the session's age stays honest;
+//   - EXP (the absolute expiry) — sliding activity can NEVER extend the
+//     absolute session lifetime;
+//   - GEN (the credential generation) — rotation invalidation is untouched.
+//
+// Renewal never SHORTENS an established idle deadline: taking the later of
+// the incoming IDE and now + SessionIdleTTL means a replica whose clock runs
+// behind (or an earlier renewal from another replica) cannot move the idle
+// expiry backwards. The result is also capped at EXP, so the slid idle window
+// can never reach beyond the original absolute deadline.
+//
+// When no renewal is necessary — the computed idle expiry equals the incoming
+// p.IDE, so the reissued cookie would be byte-identical — RenewSession returns
+// an EMPTY cookie value and a nil error. The caller must treat the empty value
+// as "no Set-Cookie to write" (the browser keeps its current cookie, which is
+// already correct).
+//
+// Renewal is stateless (the reissued cookie carries the same signed session
+// material, so any replica with the shared signing key verifies it). The
+// caller must renew ONLY fully authenticated sessions — for state-changing
+// requests, only after the CSRF check passed. Expired, invalid, revoked, or
+// CSRF-rejected sessions must never be passed here.
+func RenewSession(key []byte, p *sessionPayload, now time.Time) (string, error) {
+	idle := now.Add(SessionIdleTTL).Unix()
+	if idle < p.IDE {
+		idle = p.IDE // never shorten an established idle deadline (clock skew)
+	}
+	if idle > p.EXP {
+		idle = p.EXP // never slide past the absolute deadline
+	}
+	if idle == p.IDE {
+		// No renewal necessary: the reissued cookie would be byte-identical.
+		return "", nil
+	}
+	renewed := *p
+	renewed.IDE = idle
+	return signPayload(key, &renewed)
+}
+
 // hmacSHA256 computes HMAC-SHA256(key, msg). It is a thin wrapper so the
 // session code has one signature-computation path.
 func hmacSHA256(key, msg []byte) []byte {
@@ -264,6 +313,38 @@ func SetSessionCookie(w http.ResponseWriter, cookieValue, csrfToken string, secu
 		Expires:  now.Add(SessionTTL),
 		MaxAge:   int(SessionTTL.Seconds()),
 		HttpOnly: false,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// SetRenewedSessionCookie writes ONLY the renewed session cookie (the CSRF
+// cookie is deliberately NOT reissued: renewal preserves the session
+// identifier, so the session-bound CSRF token is unchanged).
+//
+// The browser-side expiry is the session's ORIGINAL absolute deadline, never
+// a fresh now+SessionTTL: absoluteExpiry is the session's EXP (issued-at +
+// SessionTTL, from the validated payload). Max-Age is the remaining whole
+// seconds until that deadline (clamped at 0), so the cookie can never
+// outlive the absolute session lifetime even if the server and browser
+// clocks drift. The security attributes (HttpOnly, Secure, SameSite=Strict,
+// Path=/) match the original session cookie exactly.
+func SetRenewedSessionCookie(w http.ResponseWriter, cookieValue string, secure bool, now, absoluteExpiry time.Time) {
+	maxAge := int(absoluteExpiry.Sub(now).Seconds())
+	if maxAge < 0 {
+		maxAge = 0
+	}
+	// #nosec G124: the renewed session cookie sets HttpOnly, SameSite=Strict,
+	// and Secure (true in production); gosec's taint analysis cannot see the
+	// per-field attributes inside the struct literal (same limitation as
+	// SetSessionCookie).
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName,
+		Value:    cookieValue,
+		Path:     "/",
+		Expires:  absoluteExpiry,
+		MaxAge:   maxAge,
+		HttpOnly: true,
 		Secure:   secure,
 		SameSite: http.SameSiteStrictMode,
 	})

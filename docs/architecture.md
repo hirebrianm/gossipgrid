@@ -240,7 +240,12 @@ by the `gossipgrid credential` CLI.
   verify independently** (not a per-process server-side store, and not a self-contained JWT) with
   `GOSSIPGRID_AUTH_SESSION_TTL` (Go default 2h; Helm chart default 24h) and `GOSSIPGRID_AUTH_SESSION_IDLE_TTL`
   (default 30m), and
-  `HttpOnly`, `Secure`, `SameSite=Strict` flags; it never carries the password or verifier. Sessions are
+  `HttpOnly`, `Secure`, `SameSite=Strict` flags; it never carries the password or verifier. The idle expiry
+  **slides**: every successfully authenticated request (including the UI's automatic polling) reissues the
+  cookie with a new idle deadline — the later of the incoming idle deadline and `now + idle TTL`, so renewal
+  never shortens an established deadline and no byte-identical cookie is reissued — preserving the session
+  ID, issuance time, generation, and CSRF binding,
+  and capped at the original absolute expiry, which activity can never extend. Sessions are
   bound to the credential **generation**, so a rotation invalidates previously issued sessions (no overlap
   window). CSRF protection uses a double-submit cookie token (`gossipgrid_csrf` cookie + `X-CSRF-Token`
   header) that is **session-bound** — `HMAC-SHA256(signing key, session SID)` — so a token cannot be reused

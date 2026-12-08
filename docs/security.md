@@ -558,12 +558,79 @@ replication, no Redis, no central session database, and no sticky sessions.
   that have loaded the new generation — this is how rotation invalidates prior sessions, with no store to
   clear. The signing-key rotation (a new key at the same generation) is a distinct concept: it changes
   the verification mechanism, not the revocation policy.
-- **Session lifetime.** Short (default **2 hours** absolute, with a **30-minute** idle timeout — both
-  configurable via `GOSSIPGRID_AUTH_SESSION_TTL` and `GOSSIPGRID_AUTH_SESSION_IDLE_TTL`). Short-lived
-  expiry limits the value of a stolen cookie. There is no overlap window that extends an old-generation
-  session's validity.
+- **Session lifetime (absolute expiry + sliding idle expiry).** A session carries two bounds: a short
+  **absolute** lifetime (Go default **2 hours**; the Helm chart default is **24 hours**) that is
+  **never extended by activity**, and a **30-minute idle** timeout that **slides** — both configurable via
+  `GOSSIPGRID_AUTH_SESSION_TTL` and `GOSSIPGRID_AUTH_SESSION_IDLE_TTL`. Short-lived expiry limits the
+  value of a stolen cookie. There is no overlap window that extends an old-generation session's validity.
+- **Sliding idle expiry.** Every **successfully authenticated request** reissues the session cookie with the
+  idle expiry set to the **later of the incoming idle deadline and `now + idle TTL`**, capped at the original
+  absolute deadline: renewal slides the idle window forward but can never **shorten** an established deadline
+  (for example on a replica whose clock runs behind), and can never reach beyond the absolute deadline. When no
+  renewal is necessary — the reissued cookie would be byte-identical — no `Set-Cookie` is written at all. The
+  reissued cookie preserves
+  the session identifier, the issuance time, the absolute expiry, and the credential generation exactly — so
+  the session-bound CSRF token (derived from the session identifier) stays valid across a renewal, and the
+  renewed cookie's browser-side expiry remains the ORIGINAL absolute deadline: continuous activity can never
+  extend the absolute session lifetime. Renewal is stateless: any replica sharing the signing key verifies
+  the reissued cookie, and the CSRF cookie is not reissued (its token is unchanged).
+- **What "activity" means.** The idle timer measures **authenticated requests served by the application, not
+  human interaction**. The dashboard polls the diagnostics, cluster-view, and telemetry APIs automatically
+  while it is open, and every poll is a successfully authenticated request that slides the idle expiry. An
+  open dashboard therefore keeps its session alive even if nobody touches the keyboard — this is the
+  deliberate, documented policy. Conversely, once the dashboard is closed (or the browser tab suspended) the
+  polling stops and the session expires one idle interval after the last served request. Scripted or
+  automated clients that keep calling authenticated endpoints likewise keep their sessions alive; only
+  genuine inactivity — no authenticated request for a full idle interval — expires a session. The
+  distinction matters for threat modelling: an unattended but open, authenticated dashboard remains signed
+  in until the absolute expiry, and a stolen cookie used by automated polling is slid exactly like a
+  legitimate user's.
+- **What is never renewed.** Expired sessions (idle or absolute), invalid sessions (tampered, wrong signing
+  key, or wrong credential generation — including sessions rotated out by a credential rotation),
+  sessionless requests, and CSRF-rejected state-changing requests never receive a reissued cookie. The CSRF
+  check runs **before** the renewal, so a rejected request cannot slide the session.
+- **Stateless-session limitations (inherent to the design).** With no server-side session store there is
+  nothing to revoke: logout deletes the browser's cookies and nothing else. The following limitations are
+  real, observable behaviors — not merely theoretical — and are accepted and documented rather than
+  engineered away:
+  1. **Out-of-order renewal responses can shorten the browser's effective idle deadline.** Requests in
+     flight at the same moment each renew independently, and the browser applies `Set-Cookie` headers in
+     response-**arrival** order, not issuance order. When responses arrive out of order, the cookie the
+     browser ends up holding can carry an **earlier** idle deadline than one already issued — an active user
+     can therefore be idle-expired sooner than their most recent request suggests (a 401 / login redirect).
+     This is an availability wrinkle, not a security weakening: the absolute deadline, generation-based
+     invalidation, and the CSRF binding are unaffected, and the impact is bounded by the idle TTL. Renewal
+     itself never shortens an established deadline (see above), but a stateless server cannot know which
+     cookie the browser holds, so arrival ordering cannot be fully controlled without shared state.
+     Store-free mitigations shrink — but do not eliminate — the window (the dashboard's polling intervals
+     bound how often renewals can collide; a shorter idle TTL bounds the worst case).
+  2. **A delayed renewal response after logout can restore a valid session cookie.** A request that was
+     already in flight when logout was processed still carries a valid signature, so its response can re-set
+     the session cookie **after** logout cleared it, restoring a working session in the browser. Distinguish
+     the two mechanisms carefully: this is **browser cookie replacement**, not **server-side session
+     revocation** — the server never invalidated anything (there is no server-side session state to
+     invalidate), and the restored cookie authenticates the same session until its (slid) idle expiry or the
+     original absolute expiry, whichever comes first. The user must log out again. Store-free mitigations
+     shrink the window (the UI can cancel in-flight requests when logout is submitted; a shorter idle TTL
+     bounds the worst case), but eliminating it completely requires server-side revocation state (a
+     denylist or a session store), which this design deliberately does not have.
+  3. **Renewed-cookie `Max-Age` is relative to receipt, not issuance.** A renewed cookie carries
+     `Expires` = the original absolute deadline and `Max-Age` = the remaining whole seconds **at signing
+     time**. Per RFC 6265 `Max-Age` takes precedence over `Expires` and counts from when the browser
+     **receives** the cookie, so a response delayed in delivery can leave a browser-side cookie that
+     outlives the signed absolute deadline by the delivery delay. This is a browser-side artifact only: the
+     **signed absolute deadline is authoritative** and is re-enforced server-side on every request, so a
+     cookie that outlives it in the browser is rejected as expired (401) — no access beyond the deadline is
+     ever granted. The browser-side expiry must therefore not be read as a guarantee that the cookie
+     disappears exactly at the absolute deadline; the signed `EXP` is the guarantee.
+- **Session-expired experience.** When a session expires, a browser navigation is redirected to
+  `/login?reason=expired` and the login page displays a static "session has expired" notice (the reason is a
+  fixed query parameter and the notice is static text — no session material, cookie, or key is ever
+  included). API clients receive a `401` whose JSON error is the short, non-sensitive message
+  `session expired`.
 - **Cookie flags.** `HttpOnly`, `Secure` (HTTPS-only, never sent over plaintext HTTP), `SameSite=Strict`.
-  The session cookie is never accessible to JavaScript.
+  The session cookie is never accessible to JavaScript. Renewed (slid) session cookies carry exactly these
+  attributes.
 - **CSRF protection (session-bound).** The CSRF token is **cryptographically bound to the
   authenticated session**: it is `HMAC-SHA256(signing key, SID)`, where `SID` is the session identifier
   embedded in the session cookie. The token is set as a (non-HttpOnly) cookie and is also required in a

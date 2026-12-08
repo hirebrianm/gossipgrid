@@ -34,6 +34,29 @@
     el.textContent = "";
   }
 
+  // redirectToLogin sends the browser to the login page. A 401 body carries a
+  // short, non-sensitive condition message ("session expired", "session
+  // invalid", "no session"); when it identifies an EXPIRED session, the
+  // redirect carries ?reason=expired so the login page can explain WHY the
+  // user was sent here (the URL never carries any session material). The body
+  // is read from a CLONE so the caller still sees the original response; if
+  // the body cannot be read or parsed, the redirect falls back to the plain
+  // login page.
+  function redirectToLogin(res) {
+    var fallback = function () { window.location.href = "/login"; };
+    if (!res || typeof res.clone !== "function") { fallback(); return; }
+    res.clone().text().then(function (text) {
+      var reason = "";
+      try {
+        var parsed = JSON.parse(text);
+        if (parsed && parsed.error === "session expired") {
+          reason = "?reason=expired";
+        }
+      } catch (e) { /* not JSON: plain redirect */ }
+      window.location.href = "/login" + reason;
+    }).catch(fallback);
+  }
+
   // apiFetch wraps fetch with CSRF header injection for state-changing methods
   // and a 401 redirect. It returns the Response (the caller inspects status).
   function apiFetch(path, opts) {
@@ -51,9 +74,10 @@
     return fetch(path, opts).then(function (res) {
       if (res.status === 401) {
         // Unauthenticated: redirect to the login page (only for browser
-        // navigation, not for the login POST itself).
+        // navigation, not for the login POST itself). An expired session
+        // carries ?reason=expired so the login page explains the expiration.
         if (path !== "/login") {
-          window.location.href = "/login";
+          redirectToLogin(res);
         }
       }
       return res;
@@ -366,7 +390,7 @@
       },
       body: JSON.stringify({ body: body })
     }).then(function (res) {
-      if (res.status === 401) { window.location.href = "/login"; return; }
+      if (res.status === 401) { redirectToLogin(res); return; }
       if (res.status === 403) {
         // Definitive rejection: the message was NOT stored. Keep the input.
         showBanner("error", "CSRF token missing or invalid. Refresh the page and try again.");
@@ -569,6 +593,14 @@
   function initLogin() {
     var form = document.getElementById("login-form");
     if (!form) return;
+    // A redirect to the login page may carry ?reason=expired: the session
+    // cookie's idle (sliding) or absolute expiry elapsed while the user was
+    // away. Explain it instead of showing a bare form. The server sets this
+    // reason on the redirect; it carries no session material, and the notice
+    // never blocks the form (a submission clears it and proceeds normally).
+    if (window.location.search.indexOf("reason=expired") >= 0) {
+      showLoginError("Your session has expired. Please sign in again.");
+    }
     var submitting = false;
     form.addEventListener("submit", function (e) {
       e.preventDefault();

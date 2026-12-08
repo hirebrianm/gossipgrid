@@ -366,7 +366,7 @@ plaintext password is never stored in this file.
 | `GOSSIPGRID_AUTH_RELOAD_INTERVAL` | Poll interval for credential reload | `2s` |
 | `GOSSIPGRID_AUTH_MAX_STALE` | Bounded stale-credential window before 503 | `5m` |
 | `GOSSIPGRID_AUTH_SESSION_TTL` | Absolute session lifetime (Go default is `2h`; Helm chart overrides to `24h`) | `24h` |
-| `GOSSIPGRID_AUTH_SESSION_IDLE_TTL` | Session idle timeout (must be ≤ session TTL) | `30m` |
+| `GOSSIPGRID_AUTH_SESSION_IDLE_TTL` | Sliding session idle timeout, reissued on each successfully authenticated request (must be ≤ session TTL; sliding never extends the absolute TTL) | `30m` |
 | `GOSSIPGRID_AUTH_COOKIE_SECURE` | Whether the session cookie is `Secure` | `true` |
 
 Authentication is **enabled by default** (`GOSSIPGRID_AUTH_ENABLED=true`): the browser/API endpoints require a

@@ -67,6 +67,14 @@ type ctlState struct {
 	loginMode      string // 401 | 503 | ok | netfail | slow
 	loginDelay     time.Duration
 	loginCode      int
+	// diagMode switches the /api/diagnostics fixture between the normal 200
+	// and the 401 bodies the production API returns for distinct
+	// authentication conditions: "expired" (a CONFIRMED session expiry —
+	// ConditionSessionExpired), "invalid" (tampered / wrong key /
+	// wrong generation), and "missing" (no session cookie). It lets the
+	// browser suite prove the frontend distinguishes confirmed expiration
+	// from missing/invalid cookies. Empty or "ok" = the normal 200.
+	diagMode string // "" | ok | expired | invalid | missing
 
 	msgPostMode  string // ok | error | unavailable | netfail | slow | badack | unreadable
 	msgPostCode  int
@@ -165,6 +173,12 @@ func (s *ctlState) snapshotLogin() (string, time.Duration, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.loginMode, s.loginDelay, s.loginCode
+}
+
+func (s *ctlState) snapshotDiag() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.diagMode
 }
 
 func (s *ctlState) snapshotMsgPost() (string, time.Duration, int, string, json.RawMessage) {
@@ -333,6 +347,21 @@ func (s *ctlState) applyLogin(v string) error {
 		s.loginMode, s.loginDelay, s.loginCode = "slow", time.Duration(ms)*time.Millisecond, code
 	default:
 		return fmt.Errorf("unknown login value %q", v)
+	}
+	return nil
+}
+
+// applyDiag accepts "ok" (the normal 200 fixture), "expired", "invalid", or
+// "missing" — the /api/diagnostics 401 bodies the production API returns for
+// a CONFIRMED session expiry, an invalid cookie, and a missing cookie.
+func (s *ctlState) applyDiag(v string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch v {
+	case "ok", "expired", "invalid", "missing":
+		s.diagMode = v
+	default:
+		return fmt.Errorf("unknown diag value %q", v)
 	}
 	return nil
 }
@@ -661,6 +690,22 @@ func newFrontendStubServer(t *testing.T) (*httptest.Server, *ctlState) {
 				_, _ = w.Write(fixture)
 			}
 		case "/api/diagnostics":
+			// Switchable authentication-condition fixtures: the 401 bodies
+			// mirror the production API exactly (writeJSONError with the
+			// auth Result message), so the browser exercises the real
+			// redirectToLogin classification: "session expired" (confirmed
+			// expiration) vs "session invalid" / "no session".
+			switch st.snapshotDiag() {
+			case "expired":
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "session expired"})
+				return
+			case "invalid":
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "session invalid"})
+				return
+			case "missing":
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no session"})
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"node_id": "gossipgrid-0", "version": "v0.1.0-test", "ready": true,
 				"fips_module": "none", "fips_enabled": false,
@@ -722,6 +767,7 @@ func newFrontendStubServer(t *testing.T) (*httptest.Server, *ctlState) {
 			var patch struct {
 				Cluster       json.RawMessage `json:"cluster"`
 				Login         string          `json:"login"`
+				Diag          string          `json:"diag"`
 				MsgPost       json.RawMessage `json:"msgPost"`
 				Messages      json.RawMessage `json:"messages"`
 				Telemetry     json.RawMessage `json:"telemetry"`
@@ -739,6 +785,12 @@ func newFrontendStubServer(t *testing.T) (*httptest.Server, *ctlState) {
 			}
 			if patch.Login != "" {
 				if err := st.applyLogin(patch.Login); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+			}
+			if patch.Diag != "" {
+				if err := st.applyDiag(patch.Diag); err != nil {
 					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 					return
 				}
@@ -985,7 +1037,7 @@ func TestBrowserTestPolicy(t *testing.T) {
 // scenarios must never pass. Update this constant together with the harness
 // scenario list (the focused regression
 // TestBrowserScenarioResultValidation pins the validation semantics).
-const expectedBrowserScenarioCount = 105
+const expectedBrowserScenarioCount = 108
 
 // browserScenarioResult is one harness scenario result.
 type browserScenarioResult struct {

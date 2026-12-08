@@ -222,6 +222,80 @@ scenario("login.success_redirects_to_dashboard", async (ctx) => {
   await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard cluster view");
 });
 
+scenario("login.session_expired_reason_shows_notice_and_form_still_works", async (ctx) => {
+  // The server redirects an expired session to /login?reason=expired; the
+  // login page must EXPLAIN the expiration through the accessible alert
+  // (role=alert), and the notice must never block authentication: a
+  // submission clears it and proceeds normally.
+  await ctx.goto("/login?reason=expired");
+  await ctx.waitFor(
+    "document.getElementById('login-error').classList.contains('show') && document.getElementById('login-error').textContent.indexOf('session has expired') >= 0",
+    8000, "session-expired notice");
+  if (!(await ctx.isVisible("#login-error"))) throw new Error("session-expired notice not visible");
+  const role = await ctx.eval("document.getElementById('login-error').getAttribute('role')");
+  if (role !== "alert") throw new Error("session-expired notice missing role=alert (got " + role + ")");
+  await ctx.ctl({ login: "ok", cluster: healthy3() });
+  await ctx.submitLogin("correct-password");
+  await ctx.waitFor("location.pathname === '/'", 8000, "redirect to dashboard after expired-session notice");
+});
+
+scenario("dashboard.expired_session_401_during_polling_redirects_with_notice", async (ctx) => {
+  // The REAL frontend expiration path: a CONFIRMED-EXPIRATION 401 (the exact
+  // JSON body the production API returns for ConditionSessionExpired —
+  // {"error":"session expired"}) arriving during dashboard API activity must
+  // make the real app.js (apiFetch → redirectToLogin) navigate to
+  // /login?reason=expired, and the login page must display the expiration
+  // notice. This is NOT a direct navigation to the reason URL (the scenario
+  // above): the redirect is performed by the running app during polling.
+  await ctx.ctl({ cluster: healthy3(), diag: "ok" });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard loads");
+  try {
+    // The session expires while the dashboard is open: the next diagnostics
+    // poll (10s interval) receives the confirmed-expiration 401.
+    await ctx.ctl({ diag: "expired" });
+    await ctx.waitFor(
+      "location.pathname === '/login' && location.search.indexOf('reason=expired') >= 0",
+      20000, "redirect to /login?reason=expired after 401 during polling");
+    await ctx.waitFor(
+      "document.getElementById('login-error').classList.contains('show') && document.getElementById('login-error').textContent.indexOf('session has expired') >= 0",
+      8000, "expiration notice after polling 401");
+    if (!(await ctx.isVisible("#login-error"))) throw new Error("expiration notice not visible after polling 401");
+    const role = await ctx.eval("document.getElementById('login-error').getAttribute('role')");
+    if (role !== "alert") throw new Error("expiration notice missing role=alert (got " + role + ")");
+  } finally {
+    await ctx.ctl({ diag: "ok" });
+  }
+});
+
+scenario("dashboard.non_expired_401_redirects_without_expired_notice", async (ctx) => {
+  // Control: 401s that are NOT a confirmed expiration — a missing cookie
+  // ("no session") and an invalid cookie ("session invalid"), with the exact
+  // bodies the production API returns for those conditions — must redirect to
+  // the PLAIN login page WITHOUT ?reason=expired and WITHOUT the expiration
+  // notice. The frontend must not confuse missing or invalid cookies with a
+  // confirmed session expiration.
+  await ctx.ctl({ cluster: healthy3() });
+  try {
+    for (const mode of ["missing", "invalid"]) {
+      await ctx.ctl({ diag: mode });
+      await ctx.goto("/");
+      await ctx.waitFor("location.pathname === '/login'", 20000, "redirect to /login for " + mode + " 401");
+      const search = await ctx.eval("location.search");
+      if (search.indexOf("reason=expired") >= 0) {
+        throw new Error(mode + " 401 redirected with ?reason=expired: " + search);
+      }
+      await sleep(300); // give a stray notice time to render — it must not appear
+      const shown = await ctx.eval(
+        "(function(){ var el = document.getElementById('login-error');" +
+        " return el ? el.className.indexOf('show') >= 0 && (el.textContent || '').indexOf('session has expired') >= 0 : false; })()");
+      if (shown) throw new Error(mode + " 401 displayed the session-expired notice");
+    }
+  } finally {
+    await ctx.ctl({ diag: "ok" });
+  }
+});
+
 // == Cluster view: rendering and layout ======================================
 
 scenario("cv.healthy_three_replicas_render_with_dismissed_overlay", async (ctx) => {

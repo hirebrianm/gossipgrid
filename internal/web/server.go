@@ -319,6 +319,13 @@ func (h *Handler) loginPage(w http.ResponseWriter, r *http.Request) {
 	if h.authOn {
 		res := h.cfg.AuthProvider.Authenticate(r, h.cfg.Now())
 		if res.Allowed {
+			// This is a successfully authenticated request too: slide the
+			// idle expiration (the same post-authentication rule as
+			// requireAuthCSRF — a GET requires no CSRF check) before the
+			// redirect to the dashboard.
+			if res.RenewedCookie != "" {
+				auth.SetRenewedSessionCookie(w, res.RenewedCookie, h.cfg.CookieSecure, h.cfg.Now(), res.CookieExpires)
+			}
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
@@ -615,6 +622,31 @@ func (h *Handler) requireAuthCSRF(next http.Handler) http.Handler {
 			h.writeCSRFError(w, r)
 			return
 		}
+		// Slide the idle expiration on the successfully authenticated
+		// request (including the UI's automatic polling). This runs only
+		// AFTER authentication AND (for state-changing requests) the CSRF
+		// check passed, so expired, invalid, rotated-out, or CSRF-rejected
+		// sessions are never renewed. The renewed cookie preserves the
+		// session ID, issuance time, absolute expiry, and credential
+		// generation (so the session-bound CSRF token is unchanged and is
+		// NOT reissued), and its browser-side expiry is the ORIGINAL
+		// absolute deadline — activity can never extend it.
+		//
+		// Stateless-session limitations (documented in docs/security.md):
+		// concurrent in-flight requests each renew independently and the
+		// browser applies Set-Cookie headers in response-ARRIVAL order, so
+		// out-of-order responses can leave the browser holding a cookie with
+		// an earlier idle deadline (an active user can be idle-expired
+		// sooner than the latest renewal suggests — bounded, availability
+		// only); and a request that was already in flight when the user logs
+		// out can still cause its response to re-set the session cookie
+		// afterwards — that is browser cookie REPLACEMENT, not server-side
+		// revocation (with no store there is nothing to revoke), and the
+		// restored cookie survives until its (slid) idle expiry or the
+		// original absolute expiry, whichever comes first.
+		if res.RenewedCookie != "" {
+			auth.SetRenewedSessionCookie(w, res.RenewedCookie, h.cfg.CookieSecure, h.cfg.Now(), res.CookieExpires)
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -632,9 +664,11 @@ func (h *Handler) authSigningKey() []byte {
 }
 
 // writeAuthError writes the response for a non-allowed auth result. It
-// distinguishes the conditions (401 unauthenticated, 503 credential
-// unavailable) and chooses a redirect (browser) or a JSON error (API) based on
-// the request's Accept header.
+// distinguishes the conditions (401 unauthenticated, 401 session expired,
+// 503 credential unavailable) and chooses a redirect (browser) or a JSON
+// error (API) based on the request's Accept header. An expired session
+// redirects the browser to /login?reason=expired so the login page can
+// explain the expiration.
 func (h *Handler) writeAuthError(w http.ResponseWriter, r *http.Request, res auth.Result) {
 	// Browser navigation (Accept: text/html) → redirect to /login.
 	if isBrowserRequest(r) {
@@ -643,6 +677,13 @@ func (h *Handler) writeAuthError(w http.ResponseWriter, r *http.Request, res aut
 			// A 503 is not a redirect (the credential is stuck; the user
 			// should not be sent to a login form that will also 503).
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		case auth.ConditionSessionExpired:
+			// The session's idle or absolute expiry elapsed: redirect with
+			// an explicit reason so the login page can explain WHY the
+			// user was sent here (the message is a static notice; no
+			// session material is ever included in the URL).
+			http.Redirect(w, r, "/login?reason=expired", http.StatusSeeOther)
 			return
 		default:
 			http.Redirect(w, r, "/login", http.StatusSeeOther)

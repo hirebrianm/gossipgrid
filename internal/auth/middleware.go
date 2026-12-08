@@ -16,14 +16,23 @@ import (
 // It distinguishes the conditions that map to different HTTP status codes:
 //
 //   - Allowed: the request is authenticated and (for state-changing methods)
-//     the CSRF check passed. The handler proceeds.
-//   - Unauthenticated (401): no session cookie, a tampered/expired cookie, or a
+//     the CSRF check passed. The handler proceeds. A successfully
+//     authenticated result also carries the renewed session cookie
+//     (RenewedCookie) for the sliding idle expiration — see the field
+//     documentation.
+//   - Unauthenticated (401): no session cookie, a tampered cookie, or a
 //     wrong password on a login attempt. The browser is redirected to /login.
+//   - SessionExpired (401): a well-formed, correctly signed session whose
+//     idle or absolute expiry elapsed. Like Unauthenticated it maps to 401,
+//     but the web layer uses it to redirect the browser to
+//     /login?reason=expired so the login page can explain the expiration.
+//     An expired session is NEVER renewed.
 //   - CredentialUnavailable (503): the credential is absent, failed to load, or
 //     is stale past the bound. The endpoint is unavailable; /healthz and
 //     /readyz remain 200.
 //   - CSRFRejected (403): a state-changing request lacked a valid
-//     X-CSRF-Token header matching the CSRF cookie.
+//     X-CSRF-Token header matching the CSRF cookie. A CSRF-rejected request
+//     is never renewed.
 //
 // The Condition field is the authoritative signal; the HTTP code is derived by
 // the middleware. The message is a short, non-sensitive diagnostic (never the
@@ -35,6 +44,27 @@ type Result struct {
 	Condition Condition
 	// Message is a short, non-sensitive diagnostic for logging.
 	Message string
+	// RenewedCookie is the reissued session cookie value for a successfully
+	// authenticated request: the SAME session (SID, IAT, EXP, GEN preserved)
+	// with the idle expiry slid to the LATER of the incoming idle deadline and
+	// now + SessionIdleTTL (capped at the absolute expiry — renewal never
+	// shortens an established deadline). It is empty when the request was not
+	// authenticated, when renewal failed, or when no renewal was necessary
+	// (the incoming cookie's idle deadline already covers now + SessionIdleTTL,
+	// so a reissue would be byte-identical). In all empty cases the request
+	// still proceeds; the browser keeps its previous cookie.
+	//
+	// The caller must write it as a Set-Cookie header ONLY after the request
+	// is fully authenticated — for state-changing requests, only after the
+	// CSRF check passed — so expired, invalid, revoked, or CSRF-rejected
+	// sessions are never renewed. It is stateless: any replica with the
+	// shared signing key verifies the reissued cookie.
+	RenewedCookie string
+	// CookieExpires is the session's ORIGINAL absolute deadline (its EXP),
+	// the browser-side expiry to use for RenewedCookie so the renewal never
+	// extends the absolute session lifetime. Zero when RenewedCookie is
+	// empty.
+	CookieExpires time.Time
 }
 
 // Condition classifies a non-allowed authentication result.
@@ -46,6 +76,13 @@ const (
 	ConditionOK Condition = ""
 	// ConditionUnauthenticated maps to HTTP 401.
 	ConditionUnauthenticated Condition = "unauthenticated"
+	// ConditionSessionExpired maps to HTTP 401 like
+	// ConditionUnauthenticated, but identifies a well-formed, correctly
+	// signed session whose idle or absolute expiry elapsed. The web layer
+	// uses it to redirect the browser to /login?reason=expired (the login
+	// page explains the expiration). It is a non-sensitive condition code —
+	// no cookie, key, or credential material is ever included.
+	ConditionSessionExpired Condition = "session_expired"
 	// ConditionCredentialUnavailable maps to HTTP 503.
 	// #nosec G101: this is an authentication-condition code, not a credential.
 	ConditionCredentialUnavailable Condition = "credential_unavailable"
@@ -114,7 +151,11 @@ func (p *DefaultProvider) WithClock(now func() time.Time) *DefaultProvider {
 
 // Authenticate implements the Provider interface. It reads the reloader's
 // current snapshot and verifies the session cookie against the current
-// credential's signing key and generation. It returns the Result.
+// credential's signing key and generation. It returns the Result. A
+// successfully authenticated Result also carries the renewed session cookie
+// (sliding idle expiration; see Result.RenewedCookie), computed from the
+// SAME credential snapshot that validated the request. Expired, invalid, or
+// wrong-generation sessions produce no renewal.
 //
 // There is no overlap window: a session issued under a previous generation is
 // rejected once the replica has loaded the new generation (the cookie's GEN no
@@ -152,15 +193,37 @@ func (p *DefaultProvider) Authenticate(r *http.Request, now time.Time) Result {
 	}
 
 	// Verify the cookie against the current key + generation only. SigningKeyHex
-	// returns the raw key bytes (decoded from the hex-encoded field).
-	payload, verr := ValidateSession(current.SigningKeyHex(), current.Generation, cookie.Value, now)
+	// returns the raw key bytes (decoded from the hex-encoded field). The
+	// SAME snapshot (key + generation) is used for validation and for the
+	// renewal below, so a concurrent credential reload cannot make the
+	// renewed cookie diverge from the snapshot that validated the request.
+	key := current.SigningKeyHex()
+	payload, verr := ValidateSession(key, current.Generation, cookie.Value, now)
 	if verr == nil && payload != nil {
-		return Result{Allowed: true, Condition: ConditionOK}
+		res := Result{Allowed: true, Condition: ConditionOK}
+		// Slide the idle expiration: reissue the cookie with the same
+		// session (SID, IAT, EXP, GEN preserved) and IDE = the LATER of the
+		// incoming idle deadline and now + SessionIdleTTL, capped at the
+		// absolute expiry. Renewal never shortens an established idle
+		// deadline (e.g. a replica whose clock runs behind) and NEVER
+		// extends the absolute expiry. When no renewal is necessary the
+		// reissued cookie would be byte-identical, so RenewSession returns
+		// an empty value and no Set-Cookie is written. A renewal failure
+		// never blocks an authenticated request — it only omits the
+		// Set-Cookie (the browser keeps its previous cookie, which remains
+		// valid until its own idle/absolute expiry).
+		if renewed, rerr := RenewSession(key, payload, now); rerr == nil && renewed != "" {
+			res.RenewedCookie = renewed
+			res.CookieExpires = time.Unix(payload.EXP, 0)
+		}
+		return res
 	}
-	// Distinguish expired from invalid for diagnostics.
+	// Distinguish expired from invalid for diagnostics and for the login
+	// redirect reason (the web layer maps SessionExpired to
+	// /login?reason=expired). Neither condition is ever renewed.
 	if errors.Is(verr, ErrSessionExpired) {
 		return Result{
-			Condition: ConditionUnauthenticated,
+			Condition: ConditionSessionExpired,
 			Message:   "session expired",
 		}
 	}
