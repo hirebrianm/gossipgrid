@@ -282,7 +282,7 @@ DIAGRAM_BASES  := system-architecture gossip-replication lifecycle-recovery \
                   concept-epoch-fencing concept-operator-genesis concept-bootstrap-admission \
                   concept-bootstrap-privilege-isolation concept-transactional-install \
                   concept-revocation-linearization concept-ephemeral-recovery concept-gitops-rollback \
-                  concept-telemetry
+                  concept-telemetry concept-propagation-animation
 
 .PHONY: docs-lint
 docs-lint: ## Lint repository Markdown documents (fails on violations; does not modify files)
@@ -376,7 +376,8 @@ DIAGRAM_DOC_MAP := \
   concept-revocation-linearization:docs/concepts/concurrency-and-linearization.md \
   concept-ephemeral-recovery:docs/concepts/ephemeral-state-and-recovery.md \
   concept-gitops-rollback:docs/concepts/ephemeral-state-and-recovery.md \
-  concept-telemetry:docs/cluster-visualization.md
+  concept-telemetry:docs/cluster-visualization.md \
+  concept-propagation-animation:docs/cluster-visualization.md
 
 .PHONY: diagrams-check
 diagrams-check: ## LEVEL 1: Verify embedded Mermaid blocks in docs match .mmd sources, no malformed note patterns, adjacent artifact links resolve, and self-test fixtures pass

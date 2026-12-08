@@ -930,6 +930,189 @@ form .form-row { margin-bottom: 12px; }
   border-radius: 2px;
 }
 
+/* Propagation playback (Milestone 6B Stage 3C) */
+.prop-panel {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 2px solid var(--border);
+}
+.prop-panel[hidden] {
+  display: none;
+}
+.prop-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.prop-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0;
+}
+/* The mode badge pairs the FOLLOW/REPLAY text with a distinct tint: the text
+   carries the distinction, the color reinforces it (never the only cue). */
+.prop-mode-badge {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: rgba(37, 99, 235, 0.08);
+  color: var(--accent-dark);
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  white-space: nowrap;
+}
+.prop-mode-badge.replay {
+  background: rgba(217, 119, 6, 0.08);
+  color: #92400e;
+  border-color: rgba(217, 119, 6, 0.4);
+}
+.prop-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.prop-modes,
+.prop-transport {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.prop-speed-label {
+  font-size: 12px;
+  color: var(--muted);
+  margin-left: 4px;
+}
+.prop-speed-select {
+  font-size: 12px;
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+}
+.prop-progress {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+/* The current-event description is the authoritative plain-language account
+   of what is being presented; min-height avoids layout shift between events. */
+.prop-current {
+  font-size: 13px;
+  font-weight: 500;
+  margin: 0 0 8px;
+  min-height: 1.5em;
+  overflow-wrap: anywhere;
+}
+.prop-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.prop-legend-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+/* Legend swatches mirror the SVG mark vocabulary. Color is ALWAYS paired
+   with the text label on the mark and with a distinct shape/dash pattern
+   here (accessibility: color is never the only distinction). */
+.prop-swatch {
+  width: 12px;
+  height: 12px;
+  display: inline-block;
+  flex: none;
+}
+.prop-swatch-stored {
+  border-radius: 50%;
+  background: #0891b2;
+}
+.prop-swatch-attempt {
+  border-radius: 2px;
+  background: #2563eb;
+}
+.prop-swatch-acknowledged {
+  border-radius: 50%;
+  border: 2px solid #0d9488;
+  background: transparent;
+}
+.prop-swatch-failed {
+  background: #dc2626;
+  transform: rotate(45deg);
+  border-radius: 2px;
+}
+.prop-swatch-inserted {
+  border-radius: 50%;
+  background: #4f46e5;
+  box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.35);
+}
+.prop-swatch-duplicate {
+  border-radius: 50%;
+  border: 2px dashed #64748b;
+  background: transparent;
+}
+.prop-swatch-conflict {
+  width: 0;
+  height: 0;
+  border-left: 7px solid transparent;
+  border-right: 7px solid transparent;
+  border-bottom: 12px solid #9a3412;
+  background: transparent;
+}
+.prop-swatch-expired {
+  border: 2px dashed #57534e;
+  border-radius: 2px;
+  background: transparent;
+}
+/* The propagation layers are decoration, never hit targets: marks and dots
+   must not intercept node clicks, keyboard focus, or pan gestures. */
+#cv-propagation,
+#cv-prop-dots {
+  pointer-events: none;
+}
+/* Mark labels get a canvas-colored halo (paint-order: stroke) so they read
+   over the diagram background and over edges in both appearances, exactly
+   like the node state labels. */
+.cv-prop-label {
+  font-size: 10px;
+  font-weight: 600;
+  paint-order: stroke fill;
+  stroke: var(--bg);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+/* Accumulated marks are bounded history: earlier marks recede visually so
+   the CURRENTLY presented event stands out instead of competing with the
+   whole accumulated layer (targeted legibility refinement — the palette,
+   shapes, dash patterns, and the shared-edge fan are unchanged). */
+.cv-prop-mark {
+  opacity: 0.5;
+}
+.cv-prop-mark.cv-prop-current {
+  opacity: 1;
+}
+.cv-prop-ring {
+  opacity: 0.85;
+}
+/* Under prefers-reduced-motion the JS never creates a moving dot (the same
+   observations are presented step by step with marks and descriptions). The
+   rule is a belt-and-braces guarantee that no CSS-driven motion of the dot
+   layer can appear either. */
+@media (prefers-reduced-motion: reduce) {
+  .cv-prop-dot {
+    display: none;
+  }
+}
+
 /* Dark mode */
 @media (prefers-color-scheme: dark) {
   :root {
@@ -974,4 +1157,30 @@ form .form-row { margin-bottom: 12px; }
   .tel-issue-failure .tel-issue-tag { color: #fcd34d; border-color: #78350f; }
   .tel-issues.tel-issues-failure > summary { color: #fcd34d; }
   .tel-help > summary { color: #93c5fd; }
+  /* Stage 3C propagation palette: the light-tuned mark colors keep the
+     canonical values (the documented palette the behavioral suite pins), but
+     the two dimmest — duplicate slate and expired stone — fall below readable
+     contrast on the dark canvas. CSS rules override the SVG presentation
+     attributes, so only these two reps are lightened; the ring rules are
+     scoped to .cv-prop-ring so the rings keep their fill="none" (a filled
+     ring would cover the node), and shapes/dashes stay the distinction. */
+  .cv-prop-duplicate line { stroke: #94a3b8; }
+  .cv-prop-duplicate polygon { fill: #94a3b8; }
+  .cv-prop-duplicate .cv-prop-ring { stroke: #94a3b8; }
+  .cv-prop-duplicate text { fill: #94a3b8; }
+  .cv-prop-expired line { stroke: #a8a29e; }
+  .cv-prop-expired polygon { fill: #a8a29e; }
+  .cv-prop-expired text { fill: #a8a29e; }
+  .prop-swatch-duplicate { border-color: #94a3b8; }
+  .prop-swatch-expired { border-color: #a8a29e; }
+  .prop-mode-badge {
+    background: rgba(37, 99, 235, 0.18);
+    color: #93c5fd;
+    border-color: rgba(37, 99, 235, 0.45);
+  }
+  .prop-mode-badge.replay {
+    background: rgba(217, 119, 6, 0.15);
+    color: #fcd34d;
+    border-color: rgba(217, 119, 6, 0.5);
+  }
 }

@@ -47,10 +47,15 @@
         <div class="cluster-topology-container" id="cv-topology-container">
           <!-- Layer order is significant: observation edges and the observer
                marker are drawn UNDER the nodes so nodes stay visually
-               dominant. -->
+               dominant. Stage 3C propagation marks and animation dots sit
+               ABOVE the observation edges (visually distinct from them) but
+               BELOW the observer marker and nodes (node state, readiness, and
+               observer indicators are never obscured by the animation). -->
           <svg id="cv-topology" role="img" aria-label="Cluster topology diagram"
                viewBox="0 0 800 400" preserveAspectRatio="xMidYMid meet">
             <g id="cv-edges"></g>
+            <g id="cv-propagation"></g>
+            <g id="cv-prop-dots"></g>
             <g id="cv-observer-marks"></g>
             <g id="cv-nodes"></g>
           </svg>
@@ -78,6 +83,66 @@
         <span class="cv-legend-item"><span class="cv-dot rejected"></span> Rejected / invalid</span>
         <span class="cv-legend-item"><span class="cv-dot unknown-state"></span> Observed, state unknown</span>
         <span class="cv-legend-item"><span class="cv-dot not-observed"></span> Not observed / missing</span>
+      </div>
+      <!-- Propagation playback (Milestone 6B Stage 3C). Prepared automatically
+           when a message is selected (including after a successful submission);
+           hidden otherwise. Playback drives the #cv-propagation / #cv-prop-dots
+           SVG layers from ACTUAL selected-message telemetry events. -->
+      <div class="prop-panel" id="prop-panel" hidden aria-label="Message propagation playback">
+        <div class="prop-header">
+          <h3 class="prop-title" id="prop-title">Propagation playback</h3>
+          <span class="prop-mode-badge" id="prop-mode-badge"></span>
+        </div>
+        <div class="prop-controls">
+          <div class="prop-modes" role="group" aria-label="Playback mode">
+            <button type="button" class="btn btn-secondary" id="prop-mode-follow" aria-pressed="true"
+                    title="Present newly collected observations of the selected message as they are captured">Follow</button>
+            <button type="button" class="btn btn-secondary" id="prop-mode-replay" aria-pressed="false"
+                    title="Replay the retained selected-message history as a bounded snapshot">Replay</button>
+          </div>
+          <div class="prop-transport" role="group" aria-label="Playback transport controls">
+            <button type="button" class="btn btn-secondary" id="prop-play" aria-pressed="true">Pause</button>
+            <button type="button" class="btn btn-secondary" id="prop-restart"
+                    title="Restart the replay from the beginning of the same bounded snapshot">Restart</button>
+            <label class="prop-speed-label" for="prop-speed">Speed</label>
+            <select id="prop-speed" class="prop-speed-select"
+                    title="Changes presentation pacing only — never collection, recording, or observed timestamps">
+              <option value="0.25">0.25× study</option>
+              <option value="0.5">0.5×</option>
+              <option value="1" selected>1×</option>
+              <option value="2">2×</option>
+              <option value="4">4×</option>
+            </select>
+          </div>
+        </div>
+        <div class="prop-progress" id="prop-progress"></div>
+        <p class="prop-current" id="prop-current" aria-live="polite"></p>
+        <div class="prop-legend" role="group" aria-label="Propagation animation legend">
+          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-stored"></span> stored — origin replica stored the message</span>
+          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-attempt"></span> attempt — outbound delivery attempt, not a confirmed delivery</span>
+          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-acknowledged"></span> ack — validated peer response, not a new insertion</span>
+          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-failed"></span> failed — sender-observed failure, no successful acknowledgment</span>
+          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-inserted"></span> inserted — receiver confirmed a NEW stored copy</span>
+          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-duplicate"></span> duplicate — already present, no new storage</span>
+          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-conflict"></span> conflict — rejected, conflicting content</span>
+          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-expired"></span> expired — rejected, retention expired</span>
+        </div>
+        <p class="cv-caption">Follow mode is observation-driven playback of newly collected telemetry:
+          observations arrive through the existing bounded polling, so presentation lags reality by up to
+          the polling interval plus collection delay — it is not a real-time packet trace. Replay presents
+          a bounded snapshot of the retained selected-message history; retrieved older history becomes
+          available to subsequent replays without changing an active replay. Presentation order is a
+          deterministic bounded merge: ascending sequence within each stream, chronological timestamps
+          choosing among independent streams; cross-replica timestamps inform order only and establish
+          no causality or latency. A late-below-watermark sequence that arrives after the fact is
+          presented with its late arrival stated — follow cannot retroactively reorder what was already
+          presented. Speed changes presentation only.
+          Marks show recorded events: an attempt is never a confirmed delivery; a failed delivery is a
+          sender-observed failure without successful acknowledgment — the receiver's actual outcome may
+          remain unknown; an acknowledgment or a duplicate is never a new insertion; and historical
+          playback never implies current storage presence or current replica readiness. Events whose
+          identities cannot be resolved to rendered replicas stay visible in the history without a
+          path.</p>
       </div>
     </div>
 

@@ -1,0 +1,18 @@
+flowchart LR
+    subgraph OBS["Actual observed telemetry (existing bounded collection, unchanged)"]
+        SE["message_local / stored<br/>origin replica stored the message"]
+        GD["gossip_delivery attempted, acknowledged, failed<br/>recorded by the SENDING replica<br/>peer = intended destination"]
+        GI["gossip_inbound inserted, duplicate, conflict, expired<br/>recorded by the RECEIVING replica<br/>peer = authenticated immediate sender"]
+        AE["anti-entropy events<br/>collected and accounted, NOT animated"]
+    end
+    SE --> HIST["Selected-message history (Stage 3A)<br/>bounded 500 events under explicit selection<br/>explicit retrieval adds older retained events<br/>empty or partial history never implies never propagated"]
+    GD --> HIST
+    GI --> HIST
+    HIST -->|"follow: newly collected observations<br/>lag up to one polling interval plus collection delay"| ORDER["Deterministic presentation order<br/>numeric chronological comparison of parsed RFC3339 timestamps<br/>bounded merge of per-stream sequence-ordered groups<br/>never capture or arrival order;<br/>cross-replica timestamps establish no causality"]
+    HIST -->|"replay: bounded 200-event snapshot,<br/>skipped older events accounted"| ORDER
+    ORDER --> RESOLVE["Stage 3B identity resolution<br/>exact membership identity or established alias only<br/>unresolved, ambiguous, empty, inherited:<br/>no path, no invented node, fully accounted"]
+    TOPO["Cluster topology (Stage 1)<br/>identity-only coordinates;<br/>positionOf() returns null for non-members"] --> RESOLVE
+    RESOLVE --> RENDER["Mark layer (bounded 24 marks)<br/>8 representations, color never the only distinction<br/>shared undirected edges fan into quadratic arcs,<br/>labels staggered along the fan, endpoints on node centers<br/>marks store identities and reconcile on membership change<br/>current mark emphasized, accumulated marks recede"]
+    RENDER --> DOT["Moving dot travels the same arc as the final mark<br/>geometry re-resolved against current topology every frame;<br/>cancelled on every session-ending path;<br/>reduced motion presents without a dot"]
+    RENDER --> PLAY["Playback controls and honest state<br/>Follow, Replay, Play, Restart, speed 0.25x to 4x<br/>2400 ms dwell and 900 ms dot divided by speed, pacing only<br/>progress line, REPLAY badge, pause reasons<br/>authority re-derived from current context on every render"]
+    AE -->|"accounted, never animated"| PLAY

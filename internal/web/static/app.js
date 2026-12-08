@@ -778,7 +778,10 @@
   //      (ClusterView.identity_aliases, built by the aggregator from the
   //      canonical member identity plus the configured certificate identity
   //      suffix — the very identity peertls.ExpectedPeerDNSIdentity
-  //      constructs for the mTLS transport).
+  //      constructs for the mTLS transport). An alias entry whose OWNER is
+  //      absent from the reported membership is rejected outright (Stage 3C
+  //      defensive consumer boundary): it would claim a member this snapshot
+  //      does not report, so it can never resolve.
   //
   // NOTHING is inferred from a prefix or a suffix. A unique dot-boundary
   // prefix of a recorded string is NOT evidence of identity equivalence: when
@@ -850,6 +853,14 @@
       if (!entry) continue;
       var owner = cvCanonicalKey(entry.identity);
       if (!owner) continue;
+      // Defensive consumer boundary (Stage 3C): an explicit alias whose
+      // owner is ABSENT from the reported membership is rejected — the
+      // mapping would claim a member this snapshot does not report, and
+      // resolving through it could point at an identity with no rendered
+      // node. The server's own derivation cannot produce this; the check
+      // closes the consumer-boundary limitation for any future or
+      // hand-crafted response.
+      if (!cvOwn(members, owner)) continue;
       var list = entry.aliases || [];
       for (var k = 0; k < list.length; k++) {
         var alias = cvCanonicalKey(list[k]);
@@ -1013,7 +1024,13 @@
     nodesG.innerHTML = "";
     if (edgesG) edgesG.innerHTML = "";
     if (marksG) marksG.innerHTML = "";
-    if (!cvState.data) return;
+    if (!cvState.data) {
+      // Stage 3C: with no topology data every mark identity fails to
+      // resolve — reconcile the propagation layer to empty rather than
+      // leaving a stale drawing behind.
+      propRenderMarks();
+      return;
+    }
 
     var NS = "http://www.w3.org/2000/svg";
     var model = cvTopologyModel();
@@ -1153,6 +1170,12 @@
     }
 
     cvApplyViewTransform();
+    // Stage 3C: reconcile the propagation mark layer against the CURRENT
+    // topology after every render. Marks store identities, not coordinates,
+    // so membership changes, stream restarts, and authority changes re-resolve
+    // them here — marks whose identities no longer map to rendered members are
+    // skipped, never misdrawn against obsolete coordinates.
+    propRenderMarks();
   }
 
   function cvApplyViewTransform() {
@@ -1469,12 +1492,23 @@
       });
     }
     document.addEventListener("visibilitychange", function () {
-      if (document.hidden) { schedule(); } else { resume(); }
+      if (document.hidden) {
+        // Stage 3C: hiding the tab cancels obsolete propagation animations
+        // (playback pauses with an honest visible reason; it never silently
+        // auto-resumes — Play resumes explicitly).
+        propSuspend("document hidden");
+        schedule();
+      } else {
+        resume();
+      }
     });
     var container = document.getElementById("cv-topology-container");
     if (container && typeof IntersectionObserver !== "undefined") {
       var obs = new IntersectionObserver(function (entries) {
         cvState.inView = entries[0].isIntersecting;
+        // Stage 3C: leaving the viewport cancels obsolete animations the
+        // same way hiding the tab does.
+        if (!cvState.inView) propSuspend("topology left the view");
         if (cvState.inView) { resume(); } else { schedule(); }
       });
       obs.observe(container);
@@ -1888,7 +1922,16 @@
         return res.json().then(function (data) {
           if (gen !== telState.gen) return false;
           if (!data) return false;
+          var prevAuth = telState.data && telState.data.authority;
           telState.data = data;
+          // Stage 3C: authority reconciliation — when the established
+          // authority context changes, the presentation classifications of
+          // existing playback marks and of the current-event description
+          // are RE-DERIVED against the new context: while paused, and even
+          // when no new matching event arrives. Recorded events are never
+          // rewritten; a historical insertion never becomes current
+          // storage evidence.
+          if (!propAuthorityEqual(prevAuth, data.authority)) propReconcileAuthority();
           var hasMore = false;
           var reps = data.replicas || [];
           for (var i = 0; i < reps.length; i++) {
@@ -2646,6 +2689,12 @@
     // Seed from matching events already in the general history.
     selMsgSeedFromGeneral();
     selMsgState.seeded = true;
+    // Stage 3C: the propagation visualization AUTO-PREPARES for the new
+    // selection (including after a successful submission): a fresh follow
+    // session presents newly collected observations; retained history is
+    // available through replay. Any playback state from the previous
+    // selection is cancelled and cleared here.
+    propPrepare();
     // Update the UI.
     telRenderSelectedMessage();
     telRenderEvents();
@@ -2662,6 +2711,12 @@
     selMsgState.browserEvicted = 0;
     selMsgState.seeded = false;
     selMsgState.retrieveSession = null;
+    // Stage 3C: deselect cancels every animation/timer and clears all
+    // playback state — leaving the selected message must never leave
+    // obsolete marks, dots, or timers behind.
+    propSessionReset();
+    propState.active = false;
+    propRender();
     // "Back to general" must not retain the exact-message filter that was
     // set automatically on selection/submission: restore the full general
     // activity view. A filter the user set independently (a different
@@ -2714,7 +2769,10 @@
   function selMsgCaptureEvent(identity, ev) {
     if (!selMsgState.messageId || !ev) return;
     if (String(ev.message_id || "") !== selMsgState.messageId) return;
-    selMsgInsertEvent(identity, ev);
+    // Stage 3C: only NEWLY captured (inserted) events feed the follow
+    // presentation queue — duplicates against the selected history are not
+    // new observations, and seeding/retrieval do not enqueue here.
+    if (selMsgInsertEvent(identity, ev)) propOnLiveEvent(identity, ev);
   }
 
   // selMsgCancelRetrieval cancels any in-flight historical retrieval and
@@ -3331,6 +3389,1478 @@
     }
   }
 
+  // --- Propagation playback (Milestone 6B Stage 3C) --------------------------
+  //
+  // An event-driven animation layer that presents the ACTUAL recorded
+  // propagation history of ONE selected message across the existing topology.
+  // Every animated element traces to one retained telemetry event from the
+  // selected-message history (selMsgState.history) — nothing is fabricated,
+  // inferred, or paired: an attempt never implies a delivery, an
+  // acknowledgment or duplicate never implies a new insertion, and
+  // independent send/receive events are never presented as a correlated
+  // exchange.
+  //
+  // PRODUCER SEMANTICS (inspected before implementing, internal/telemetry,
+  // internal/gossip, internal/peertls, internal/server):
+  //   - message_local/stored is recorded ONLY after the local replica's
+  //     public API successfully stored the message — it highlights the
+  //     recording replica as the origin.
+  //   - gossip_delivery events are recorded BY THE SENDING replica:
+  //     "attempted" marks the real send boundary (after lifecycle admission,
+  //     immediately before the transport call; a locally blocked request
+  //     records nothing), "acknowledged" a successful validated remote
+  //     acknowledgment, "failed" a failed delivery with the engine's bounded
+  //     reason code. Peer is the intended authenticated destination.
+  //   - gossip_inbound events are recorded BY THE RECEIVING replica:
+  //     "inserted" only after storage confirms a new row, "duplicate" when
+  //     the record was already present (never a new insertion), "conflict"
+  //     (same ID, conflicting content) and "expired" (retention rejected).
+  //     Peer is the AUTHENTICATED IMMEDIATE SENDER from the mTLS client
+  //     certificate — never the message's origin field.
+  //   - Events of other kinds that match the selected message (anti-entropy,
+  //     bootstrap, lifecycle, initial sync) are presented as RECORDED
+  //     OBSERVATIONS in the current-event description; no propagation path
+  //     is drawn for them (per-replica convergence and lifecycle animations
+  //     are later-stage scope, deliberately not implemented here).
+  //
+  // IDENTITY AND AUTHORITY: endpoints are resolved ONLY through the
+  // established visualization identity resolver (resolveIdentity) and the
+  // rendered-node coordinate interface (GossipGridTopology.positionOf). An
+  // animated transfer requires BOTH endpoints to be valid rendered members;
+  // ambiguous, unresolved, or departed identities never produce a path or an
+  // invented node — the event stays visible in its description and in the
+  // selected-message history. Every presented event carries its authority
+  // classification (current / historical / unknown / lifecycle-disabled) via
+  // the existing telClassifyAuthority rules; unknown-authority events are
+  // recorded observations, never verified current-epoch activity. Playback
+  // never implies current storage presence or current replica readiness.
+  //
+  // TIMING HONESTY: live-follow is observation-driven playback, not a
+  // real-time packet trace — observations arrive through the EXISTING
+  // bounded polling (the cluster view polls every 15s and piggybacks the
+  // telemetry refresh), so presentation lags reality by up to the polling
+  // interval plus collection delay. Presentation order is a deterministic
+  // bounded merge of per-stream sequence-ordered groups (propOrderMerge):
+  // ascending sequence WITHIN each stream is always preserved (even under a
+  // recorder clock regression), and chronological timestamps — parsed
+  // numerically, so variable RFC3339 fractional precision compares
+  // correctly — choose among eligible events from INDEPENDENT streams, with
+  // stable tie-breakers (source identity, then sequence, then stream key).
+  // Cross-replica timestamps inform order only and establish no causality
+  // or latency. Follow mode cannot retroactively reorder observations it
+  // already presented: a late or below-watermark sequence that arrives
+  // afterwards is presented honestly — its description states the late
+  // arrival — never silently dropped and never silently reordered. Playback
+  // speed changes presentation only — never collection, recording, or
+  // observed timestamps.
+  //
+  // RESOURCE BOUNDS (all explicit): replay snapshot PROP_MAX_SNAPSHOT,
+  // follow queue PROP_MAX_QUEUE, rendered marks PROP_MAX_MARKS, dedup keys
+  // PROP_MAX_DEDUP. Events skipped by a bound are counted and reported,
+  // never silently dropped. Obsolete animations and timers are cancelled on
+  // selection change, deselection, document hide, and when the topology
+  // leaves the viewport; marks are re-resolved against the CURRENT topology
+  // on every render, so membership changes, stream restarts, and authority
+  // changes never animate against obsolete coordinates or identities.
+  //
+  // REDUCED MOTION: prefers-reduced-motion: reduce presents the same
+  // observations with the same descriptions and final-state marks, but never
+  // a moving dot — a meaningful non-motion presentation.
+
+  var PROP_MAX_SNAPSHOT = 200;  // bounded replay snapshot (most-recent window)
+  var PROP_MAX_QUEUE = 50;      // bounded follow presentation queue
+  var PROP_MAX_MARKS = 24;      // bounded accumulated rendered marks
+  var PROP_MAX_DEDUP = 256;     // bounded presented-key dedup state
+  var PROP_BASE_STEP_MS = 2400; // default dwell per presented event
+  var PROP_BASE_ANIM_MS = 900;  // default moving-dot animation duration
+
+  // Animation colors — a DISTINCT vocabulary from the lifecycle/observation
+  // palette (CV_COLORS) and from the dashed slate observation edges. Every
+  // color is paired with a text label and a distinct shape/dash pattern in
+  // the legend (accessibility: color is never the only distinction).
+  var PROP_COLORS = {
+    stored: "#0891b2",       // cyan — origin stored
+    attempt: "#2563eb",      // blue — outbound delivery attempt
+    acknowledged: "#0d9488", // teal — validated acknowledgment
+    failed: "#dc2626",       // red — failed delivery attempt
+    inserted: "#4f46e5",     // indigo — confirmed insertion
+    duplicate: "#64748b",    // slate — already present (hollow, labeled)
+    conflict: "#9a3412",     // dark orange — conflict rejection
+    expired: "#57534e",      // stone — retention expiration
+    observation: "#94a3b8"   // gray — recorded observation (no path)
+  };
+  var PROP_DASHES = {
+    attempt: "6 4", acknowledged: "", failed: "2 4", inserted: "",
+    duplicate: "5 4", conflict: "6 3", expired: "3 5"
+  };
+  var PROP_LABELS = {
+    attempt: "attempt", acknowledged: "✓ ack", failed: "✕ failed",
+    inserted: "inserted", duplicate: "duplicate", conflict: "conflict",
+    expired: "expired", stored: "stored"
+  };
+  // Representations that draw a ring on a node (receiver or origin).
+  var PROP_RING_REPS = { stored: true, inserted: true, duplicate: true };
+  // Marks that share an undirected replica pair fan out into quadratic arcs:
+  // each mark's control point is offset perpendicular to the node axis by a
+  // slot in presentation order. Several recorded events on one edge — e.g.
+  // an outbound attempt, its acknowledged receipt, and the receiver's
+  // insertion — then stay individually legible instead of collapsing onto a
+  // single line with stacked labels. Endpoints remain on the node centers,
+  // so direction and ring anchoring are never approximated by the fan.
+  var PROP_BOW_PX = 24;
+  // Per-slot stagger of a bowed mark's LABEL position along its arc (in
+  // curve parameter t): same-edge labels separate along the path as well
+  // as across lanes, which is what keeps wide labels (attempt/inserted,
+  // ack/duplicate) from overlapping in dense fixtures.
+  var PROP_LABEL_T_STEP = 0.15;
+  // The complete set of animated representations (everything else is a
+  // recorded observation with no mark).
+  var PROP_REPS = {
+    stored: true, attempt: true, acknowledged: true, failed: true,
+    inserted: true, duplicate: true, conflict: true, expired: true
+  };
+
+  var propState = {
+    active: false,        // the panel is prepared (a message is selected)
+    mode: "follow",       // "follow" | "replay"
+    playing: false,
+    speed: 1,
+    snapshot: [],         // bounded replay snapshot: ordered [{identity, ev, key}]
+    snapshotSkipped: 0,   // tracked events outside the bounded snapshot
+    cursor: 0,            // next snapshot index to present (replay)
+    queue: [],            // bounded follow queue: pending [{identity, ev, key}]
+    queueSkipped: 0,      // events dropped by the bounded follow queue
+    marks: [],            // bounded rendered-mark records (re-resolved per render)
+    marksEvicted: 0,      // marks evicted under the rendered-marks bound
+    presentedKeys: [],    // bounded FIFO of presented "stream:seq" keys (dedup)
+    presentedCount: 0,
+    currentText: "",      // the current event description
+    currentEntry: null,   // the last presented entry (description re-derivation seam)
+    timer: null,          // dwell timer handle
+    raf: null,            // requestAnimationFrame handle (moving dot)
+    pauseReason: "",
+    reducedMotion: false,
+    gen: 0                // generation token: cancelled work bails out
+  };
+
+  // Documented test seams (the same GossipGridTestHooks pattern as
+  // msgRecentConfirmedTTL): the behavioral suite shortens the dwell and dot
+  // animation for deterministic timing instead of fragile wall-clock sleeps.
+  // They affect ONLY presentation pacing — never collection, recording, or
+  // observed timestamps.
+  function propStepMs() {
+    var hooks = window.GossipGridTestHooks;
+    if (hooks && typeof hooks.propStepMs === "number" && hooks.propStepMs > 0) return hooks.propStepMs;
+    return PROP_BASE_STEP_MS;
+  }
+  function propAnimMs() {
+    var hooks = window.GossipGridTestHooks;
+    if (hooks && typeof hooks.propAnimMs === "number" && hooks.propAnimMs > 0) return hooks.propAnimMs;
+    return PROP_BASE_ANIM_MS;
+  }
+  function propDwellMs() {
+    return Math.max(1, propStepMs() / (propState.speed > 0 ? propState.speed : 1));
+  }
+  function propAnimDurMs() {
+    return Math.max(1, propAnimMs() / (propState.speed > 0 ? propState.speed : 1));
+  }
+
+  // propRepresent maps one recorded event to its animation representation.
+  // Only the documented kind/outcome combinations the assignment enumerates
+  // are animated; anything else is a recorded observation (null).
+  function propRepresent(ev) {
+    var kind = String((ev && ev.kind) == null ? "" : ev.kind);
+    var outcome = String((ev && ev.outcome) == null ? "" : ev.outcome);
+    if (kind === "message_local" && outcome === "stored") return "stored";
+    if (kind === "gossip_delivery") {
+      if (outcome === "attempted") return "attempt";
+      if (outcome === "acknowledged") return "acknowledged";
+      if (outcome === "failed") return "failed";
+    }
+    if (kind === "gossip_inbound") {
+      if (outcome === "inserted") return "inserted";
+      if (outcome === "duplicate") return "duplicate";
+      if (outcome === "conflict") return "conflict";
+      if (outcome === "expired") return "expired";
+    }
+    return null;
+  }
+
+  // propAnalyze resolves one entry's endpoints against the CURRENT topology
+  // at presentation time. Both endpoints of an animated transfer must be
+  // valid rendered members; anything else (unresolved, ambiguous, departed,
+  // inherited-key lookalikes) yields valid=false and NO path.
+  function propAnalyze(entry) {
+    var ev = (entry && entry.ev) || {};
+    var rep = propRepresent(ev);
+    var rec = resolveIdentity(entry.identity);
+    var recPos = null;
+    if (rec.status === "exact" || rec.status === "dns_alias") {
+      recPos = window.GossipGridTopology.positionOf(rec.canonical);
+    }
+    var peerRaw = String(ev.peer == null ? "" : ev.peer);
+    var peer = null;
+    var peerPos = null;
+    if (peerRaw !== "") {
+      peer = resolveIdentity(peerRaw);
+      if (peer.status === "exact" || peer.status === "dns_alias") {
+        peerPos = window.GossipGridTopology.positionOf(peer.canonical);
+      }
+    }
+    var needs = [];
+    var valid = false;
+    if (rep === "stored") {
+      needs = ["rec"];
+      valid = !!recPos;
+    } else if (rep === "attempt" || rep === "acknowledged" || rep === "failed" ||
+      rep === "inserted" || rep === "duplicate" || rep === "conflict" || rep === "expired") {
+      needs = ["rec", "peer"];
+      valid = !!(recPos && peerPos);
+    }
+    return {
+      rep: rep, rec: rec, recPos: recPos, peerRaw: peerRaw,
+      peer: peer, peerPos: peerPos, needs: needs, valid: valid,
+      hasPath: valid && rep !== null && rep !== "stored"
+    };
+  }
+
+  // propDescribe renders the current-event description: what was recorded,
+  // who originated/received/attempted, what it does and does NOT establish,
+  // and the authority classification — in words, alongside the color/shape.
+  function propDescribe(entry) {
+    var ev = entry.ev || {};
+    var a = entry.a;
+    var when = formatTime(ev.timestamp) || "unknown time";
+    var recId = String(entry.identity || "");
+    var recText = recId === "" ? "unknown replica" : recId;
+    if (a.rec && a.rec.status !== "exact") recText += " (" + a.rec.status + ")";
+    var peerText = a.peerRaw === "" ? "" :
+      a.peerRaw + ((a.peer && a.peer.status !== "exact") ? " (" + a.peer.status + ")" : "");
+    var endpointNote = "";
+    if (a.needs.length > 0 && !a.valid) {
+      var missing = [];
+      if (a.needs.indexOf("rec") >= 0 && !a.recPos) {
+        missing.push("the recording replica \"" + (recId || "unknown") + "\"");
+      }
+      if (a.needs.indexOf("peer") >= 0 && (!a.peer || !a.peerPos)) {
+        missing.push("the peer \"" + (a.peerRaw || "unknown") + "\"");
+      }
+      if (missing.length > 0) {
+        endpointNote = " No animation is drawn: " + missing.join(" and ") +
+          (missing.length > 1 ? " are" : " is") + " not a rendered replica — the recorded identity " +
+          "stays visible in the event history only.";
+      }
+    }
+    var body;
+    switch (a.rep) {
+      case "stored":
+        body = recText + " stored the original message (recorded only after successful storage).";
+        break;
+      case "attempt":
+        body = recText + " → " + (peerText || "?") + ": outbound delivery attempt" +
+          (ev.attempt ? " #" + ev.attempt : "") + " — the real send boundary was reached; an " +
+          "attempt is NOT a confirmed delivery.";
+        break;
+      case "acknowledged":
+        body = recText + " → " + (peerText || "?") + ": the peer returned a VALIDATED " +
+          "acknowledgment — the response echoed the submitted message (ID, body, origin, " +
+          "timestamp) under the validated epoch context. An acknowledgment is NOT a new " +
+          "insertion on the receiver: the message may already have been present.";
+        break;
+      case "failed":
+        // Producer contract (internal/gossip/gossip.go + peertls.Client.SendMessage):
+        // the failed outcome is recorded when the SEND call returns an error —
+        // which can happen AFTER the receiver already inserted the message (a
+        // lost or invalid response is indistinguishable from non-delivery at the
+        // sender). The claim is therefore limited to what the sender observed.
+        body = recText + " → " + (peerText || "?") + ": delivery FAILED" +
+          (ev.reason ? " (" + ev.reason + ")" : "") + " — a sender-observed failure: the send " +
+          "was NOT successfully acknowledged. A transport error can occur AFTER the receiver " +
+          "already inserted the message, so the receiver's actual outcome may remain unknown. " +
+          "The reason is the engine's bounded classification.";
+        break;
+      case "inserted":
+        body = peerText + " → " + recText + ": the authenticated immediate sender delivered the " +
+          "message and " + recText + " confirmed a NEW insertion.";
+        break;
+      case "duplicate":
+        body = peerText + " → " + recText + ": the message was ALREADY PRESENT — duplicate " +
+          "reception; no new insertion.";
+        break;
+      case "conflict":
+        body = peerText + " → " + recText + ": the message ID exists with conflicting content — " +
+          "a conflict rejection; NOT inserted.";
+        break;
+      case "expired":
+        body = peerText + " → " + recText + ": the message expired under retention — NOT inserted.";
+        break;
+      default:
+        body = recText + ": recorded observation for this message (" +
+          String(ev.kind == null ? "unknown" : ev.kind) + "/" +
+          String(ev.outcome == null ? "unknown" : ev.outcome) + ") — no propagation path is drawn " +
+          "for this event category.";
+    }
+    if (entry.late) {
+      body += " Late arrival: this recorded sequence is BELOW the highest sequence already " +
+        "presented for its stream — follow mode presents newly collected observations as " +
+        "they arrive and cannot retroactively reorder what was already presented.";
+    }
+    var auth = telClassifyAuthority(ev, telState.data && telState.data.authority);
+    var authNote = {
+      "current": " Authority: current.",
+      "historical": " Authority: historical — recorded under an earlier context; not verified " +
+        "current-epoch activity.",
+      "unknown": " Authority: unknown — recorded observation only.",
+      "lifecycle-disabled": " Authority: lifecycle protection disabled."
+    }[auth] || "";
+    return when + " · " + body + endpointNote + authNote;
+  }
+
+  // propTimeValue parses one event's RFC3339 timestamp into epoch
+  // milliseconds so chronological comparison is NUMERIC, not lexicographic:
+  // "12:00:00Z" and "12:00:00.001Z" differ in length, and a string compare
+  // would order the fractional form BEFORE the whole-second form (the
+  // reproduced presentation-order defect). Fractional seconds of any
+  // precision and an optional numeric UTC offset are handled. A missing or
+  // unparseable timestamp sorts LAST (+Infinity) — an honest "unknown time"
+  // placement that can never masquerade as a known-early event.
+  function propTimeValue(ev) {
+    var ts = String((ev && ev.timestamp) || "");
+    var m = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz]|[+-]\d{2}:?\d{2}))?$/.exec(ts);
+    if (!m) return Number.POSITIVE_INFINITY;
+    var ms = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+    if (!isFinite(ms)) return Number.POSITIVE_INFINITY;
+    // Reject rolled-over invalid calendar dates (e.g. 2026-02-30): a
+    // timestamp that does not survive its own parse is not a known time.
+    var d = new Date(ms);
+    if (d.getUTCFullYear() !== +m[1] || d.getUTCMonth() !== +m[2] - 1 ||
+      d.getUTCDate() !== +m[3] || d.getUTCHours() !== +m[4] ||
+      d.getUTCMinutes() !== +m[5] || d.getUTCSeconds() !== +m[6]) {
+      return Number.POSITIVE_INFINITY;
+    }
+    if (m[7]) ms += Math.round(parseFloat("0." + m[7]) * 1000);
+    if (m[8] && m[8] !== "Z" && m[8] !== "z") {
+      var sign = m[8].charAt(0) === "-" ? -1 : 1;
+      var hh = +m[8].substring(1, 3);
+      var mm = +m[8].substring(4).replace(":", "");
+      ms -= sign * (hh * 3600000 + mm * 60000);
+    }
+    return ms;
+  }
+
+  // propStreamKey identifies one recording stream: the canonical source
+  // identity plus the stream id. Per-stream sequence order is only defined
+  // WITHIN one stream; two replicas are independent streams even when their
+  // sequence numbers coincide.
+  function propStreamKey(entry) {
+    var sid = String((entry && entry.ev && entry.ev.stream_id) == null ? "" : entry.ev.stream_id);
+    return cvCanonicalKey(entry && entry.identity) + "|" + sid;
+  }
+
+  // propOrderCompare is the deterministic TIE-BREAK comparator for the
+  // bounded merge: parsed chronological timestamp, then source identity,
+  // then sequence, then stream key. It is a lexicographic key over parsed
+  // values, so it is transitive — and it is NEVER used alone to order a
+  // multi-stream presentation: timestamp-first ordering by itself breaks
+  // per-stream sequence order when a recorder clock regresses (the second
+  // reproduced defect). propOrderMerge enforces per-stream sequence order
+  // first and uses this comparator only to choose among eligible stream
+  // heads and to break exact ties.
+  function propOrderCompare(x, y) {
+    var tx = propTimeValue(x && x.ev);
+    var ty = propTimeValue(y && y.ev);
+    if (tx < ty) return -1;
+    if (tx > ty) return 1;
+    var ix = cvCanonicalKey(x && x.identity);
+    var iy = cvCanonicalKey(y && y.identity);
+    if (ix < iy) return -1;
+    if (ix > iy) return 1;
+    var sx = (x && x.ev && x.ev.seq) || 0;
+    var sy = (y && y.ev && y.ev.seq) || 0;
+    if (sx < sy) return -1;
+    if (sx > sy) return 1;
+    var kx = propStreamKey(x);
+    var ky = propStreamKey(y);
+    if (kx < ky) return -1;
+    if (kx > ky) return 1;
+    return 0;
+  }
+
+  // propOrderMerge produces the deterministic presentation order for a set
+  // of entries: a bounded merge of per-stream sequence-ordered groups. Each
+  // stream's entries are ordered by ASCENDING sequence (recorder-clock
+  // order within a stream is never reinterpreted); among the eligible stream
+  // heads the chronologically earliest timestamp wins, with propOrderCompare
+  // as the stable tie-breaker. The result never depends on insertion or
+  // arrival order, per-stream sequence order is always preserved, and the
+  // merge is a simple linear scan over at most (stream count) heads — no
+  // comparator is evaluated out of context, so none can be non-transitive.
+  function propOrderMerge(entries) {
+    var groups = {};
+    var keys = [];
+    (entries || []).forEach(function (entry) {
+      var k = propStreamKey(entry);
+      if (!groups[k]) {
+        groups[k] = [];
+        keys.push(k);
+      }
+      groups[k].push(entry);
+    });
+    var heads = keys.map(function (k) {
+      var list = groups[k];
+      list.sort(function (a, b) {
+        var sa = (a.ev && a.ev.seq) || 0;
+        var sb = (b.ev && b.ev.seq) || 0;
+        if (sa < sb) return -1;
+        if (sa > sb) return 1;
+        return propOrderCompare(a, b);
+      });
+      return { list: list, i: 0 };
+    });
+    var out = [];
+    for (;;) {
+      var best = null;
+      for (var h = 0; h < heads.length; h++) {
+        var hd = heads[h];
+        if (hd.i >= hd.list.length) continue;
+        if (best === null || propOrderCompare(hd.list[hd.i], best.list[best.i]) < 0) {
+          best = hd;
+        }
+      }
+      if (best === null) break;
+      out.push(best.list[best.i++]);
+    }
+    return out;
+  }
+
+  // propBuildSnapshot takes a BOUNDED snapshot of the current selected-message
+  // history in deterministic presentation order (propOrderMerge: per-stream
+  // sequence order preserved, chronological merge across independent streams).
+  // The snapshot is the most-recent window in that presentation order
+  // (consistent with the bounded-history semantics everywhere else); tracked
+  // events older than the cap are explicitly accounted as skipped, never
+  // silently dropped. An ACTIVE replay is never modified by later retrieval
+  // or collection: the snapshot is fixed at replay start.
+  function propBuildSnapshot() {
+    var rows = propOrderMerge(selMsgState.history);
+    var skipped = 0;
+    if (rows.length > PROP_MAX_SNAPSHOT) {
+      skipped = rows.length - PROP_MAX_SNAPSHOT;
+      rows = rows.slice(rows.length - PROP_MAX_SNAPSHOT);
+    }
+    propState.snapshot = rows;
+    propState.snapshotSkipped = skipped;
+    propState.cursor = 0;
+  }
+
+  // --- mark rendering ---------------------------------------------------------
+
+  // propMarkGeometry resolves one mark's endpoints against the CURRENT
+  // topology at render time. It returns null when any endpoint this
+  // representation requires is not a rendered member — a stale or departed
+  // identity is reconciled away (the mark is never drawn at an obsolete or
+  // invented position).
+  function propMarkGeometry(mark) {
+    if (!mark.rep || !PROP_REPS[mark.rep]) return null;
+    var rec = resolveIdentity(mark.recIdentity);
+    var recPos = null;
+    if (rec.status === "exact" || rec.status === "dns_alias") {
+      recPos = window.GossipGridTopology.positionOf(rec.canonical);
+    }
+    if (mark.rep === "stored") {
+      return recPos ? { x1: recPos.x, y1: recPos.y, x2: recPos.x, y2: recPos.y, hasPath: false } : null;
+    }
+    var peer = null;
+    var peerPos = null;
+    if (mark.peerIdentity !== "") {
+      peer = resolveIdentity(mark.peerIdentity);
+      if (peer.status === "exact" || peer.status === "dns_alias") {
+        peerPos = window.GossipGridTopology.positionOf(peer.canonical);
+      }
+    }
+    if (!recPos || !peerPos) return null;
+    var outbound = mark.rep === "attempt" || mark.rep === "acknowledged" || mark.rep === "failed";
+    var from = outbound ? recPos : peerPos;
+    var to = outbound ? peerPos : recPos;
+    return { x1: from.x, y1: from.y, x2: to.x, y2: to.y, hasPath: true };
+  }
+
+  // propEdgeLanes assigns each mark a quadratic control-point offset for its
+  // undirected edge lane. A mark alone on its edge gets a zero offset (the
+  // path renders straight, unchanged); marks sharing an edge fan out
+  // symmetrically in presentation order. The lane axis is derived from
+  // canonical identities and their positions, so marks recorded in opposite
+  // directions on the same replica pair share one fan space instead of
+  // cancelling each other's offset.
+  function propEdgeLanes(marks) {
+    var counts = {};
+    var infos = marks.map(function (mark) {
+      var info = { key: "", bx: 0, by: 0, slot: 0, count: 1, px: 0, py: 0 };
+      if (!mark || !mark.rep || !PROP_REPS[mark.rep] || mark.peerIdentity === "") return info;
+      var a = resolveIdentity(mark.recIdentity);
+      var b = resolveIdentity(mark.peerIdentity);
+      if (a.status !== "exact" && a.status !== "dns_alias") return info;
+      if (b.status !== "exact" && b.status !== "dns_alias") return info;
+      var lo = a.canonical <= b.canonical ? a.canonical : b.canonical;
+      var hi = a.canonical <= b.canonical ? b.canonical : a.canonical;
+      info.key = lo + "|" + hi;
+      var pa = window.GossipGridTopology.positionOf(lo);
+      var pb = window.GossipGridTopology.positionOf(hi);
+      var dx = pb.x - pa.x;
+      var dy = pb.y - pa.y;
+      var len = Math.sqrt(dx * dx + dy * dy) || 1;
+      info.px = -dy / len;
+      info.py = dx / len;
+      counts[info.key] = (counts[info.key] || 0) + 1;
+      return info;
+    });
+    var seen = {};
+    infos.forEach(function (info) {
+      if (!info.key || counts[info.key] < 2) return;
+      var idx = seen[info.key] || 0;
+      seen[info.key] = idx + 1;
+      info.slot = idx;
+      info.count = counts[info.key];
+      var bow = (idx - (counts[info.key] - 1) / 2) * PROP_BOW_PX;
+      info.bx = info.px * bow;
+      info.by = info.py * bow;
+    });
+    return infos;
+  }
+
+  // propArrowPoints returns the polygon points of a small arrowhead at the
+  // target end, pulled back to the node edge (null when the line is too
+  // short for a legible head). Direction is thus visible in the FINAL mark,
+  // not only during the moving-dot animation. For a bowed (shared-edge) mark
+  // the optional tangent overrides the straight direction: the head must
+  // follow the curve's arrival direction, not the chord between the nodes.
+  function propArrowPoints(geo, tangent) {
+    var dx = geo.x2 - geo.x1;
+    var dy = geo.y2 - geo.y1;
+    if (tangent) {
+      dx = tangent.x;
+      dy = tangent.y;
+    }
+    var len = Math.sqrt(dx * dx + dy * dy);
+    if (len < CV_NODE_RADIUS * 2 + 10) return null;
+    var ux = dx / len;
+    var uy = dy / len;
+    var tipX = geo.x2 - ux * (CV_NODE_RADIUS + 3);
+    var tipY = geo.y2 - uy * (CV_NODE_RADIUS + 3);
+    var size = 8;
+    var half = 4.5;
+    return tipX.toFixed(1) + "," + tipY.toFixed(1) + " " +
+      (tipX - ux * size - uy * half).toFixed(1) + "," + (tipY - uy * size + ux * half).toFixed(1) + " " +
+      (tipX - ux * size + uy * half).toFixed(1) + "," + (tipY - uy * size - ux * half).toFixed(1);
+  }
+
+  function propMarkTitle(mark, auth) {
+    var parts = [];
+    parts.push("recorded event — stream " +
+      (mark.stream ? mark.stream.substring(0, 8) + "…" : "unknown") + " seq " + mark.seq);
+    parts.push("representation: " + mark.rep);
+    parts.push("recorded by " + (mark.recIdentity || "unknown"));
+    if (mark.peerIdentity) parts.push("peer (as recorded) " + mark.peerIdentity);
+    parts.push("authority: " + auth + " — recorded under epoch \"" + (mark.epoch || "none") + "\"");
+    if (mark.reason) parts.push("reason: " + mark.reason);
+    return parts.join(" · ");
+  }
+
+  // propRenderMarks redraws the WHOLE mark layer from the bounded marks
+  // array against the current topology coordinates. Because marks store
+  // identities (never stale coordinates), a topology refresh, membership
+  // change, or stream restart reconciles them automatically: marks whose
+  // identities no longer resolve to rendered members are skipped, and marks
+  // whose members still exist follow their stable positions.
+  function propRenderMarks() {
+    var g = document.getElementById("cv-propagation");
+    if (!g) return;
+    g.innerHTML = "";
+    if (!propState.active || propState.marks.length === 0) return;
+    var NS = "http://www.w3.org/2000/svg";
+    var lanes = propEdgeLanes(propState.marks);
+    propState.marks.forEach(function (mark, markIdx) {
+      var geo = propMarkGeometry(mark);
+      if (!geo) return; // stale identity: reconciled away, never misdrawn
+      // The authority classification is DERIVED at render time from the
+      // mark's immutable recorded context and the CURRENT authority — an
+      // authority change reconciles existing marks even while paused and
+      // without a new matching event.
+      var auth = propMarkAuth(mark);
+      // The most recently presented mark is the CURRENTLY presented event:
+      // it renders at full emphasis while accumulated earlier marks recede
+      // (targeted legibility refinement — palette, shapes, dashes, and the
+      // shared-edge fan are unchanged).
+      var isCurrent = markIdx === propState.marks.length - 1;
+      var lane = lanes[markIdx];
+      var bowed = geo.hasPath && (lane.bx !== 0 || lane.by !== 0);
+      var cx = 0;
+      var cy = 0;
+      if (bowed) {
+        cx = (geo.x1 + geo.x2) / 2 + lane.bx;
+        cy = (geo.y1 + geo.y2) / 2 + lane.by;
+      }
+      var color = PROP_COLORS[mark.rep] || PROP_COLORS.observation;
+      var wrap = document.createElementNS(NS, "g");
+      wrap.setAttribute("class", "cv-prop-mark cv-prop-" + mark.rep +
+        (isCurrent ? " cv-prop-current" : ""));
+      wrap.setAttribute("data-prop-rep", mark.rep);
+      wrap.setAttribute("data-from", mark.recIdentity);
+      wrap.setAttribute("data-to", mark.peerIdentity);
+      wrap.setAttribute("data-stream", mark.stream);
+      wrap.setAttribute("data-seq", String(mark.seq));
+      wrap.setAttribute("data-auth", auth);
+      var titleEl = document.createElementNS(NS, "title");
+      titleEl.textContent = propMarkTitle(mark, auth);
+      wrap.appendChild(titleEl);
+      if (geo.hasPath) {
+        var strokeEl;
+        if (bowed) {
+          // Shared-edge fan: a quadratic arc whose control point sits in the
+          // mark's lane, so every recorded event on the edge keeps its own
+          // visible path while the endpoints stay on the node centers.
+          strokeEl = document.createElementNS(NS, "path");
+          strokeEl.setAttribute("fill", "none"); // paths fill by default; the fan is stroke-only
+          strokeEl.setAttribute("d",
+            "M " + geo.x1.toFixed(1) + " " + geo.y1.toFixed(1) +
+            " Q " + cx.toFixed(1) + " " + cy.toFixed(1) +
+            " " + geo.x2.toFixed(1) + " " + geo.y2.toFixed(1));
+        } else {
+          strokeEl = document.createElementNS(NS, "line");
+          strokeEl.setAttribute("x1", String(geo.x1));
+          strokeEl.setAttribute("y1", String(geo.y1));
+          strokeEl.setAttribute("x2", String(geo.x2));
+          strokeEl.setAttribute("y2", String(geo.y2));
+        }
+        strokeEl.setAttribute("stroke", color);
+        strokeEl.setAttribute("stroke-width", "2");
+        var dash = PROP_DASHES[mark.rep];
+        if (dash) strokeEl.setAttribute("stroke-dasharray", dash);
+        wrap.appendChild(strokeEl);
+        var head = propArrowPoints(geo, bowed ? { x: geo.x2 - cx, y: geo.y2 - cy } : null);
+        if (head) {
+          var poly = document.createElementNS(NS, "polygon");
+          poly.setAttribute("points", head);
+          poly.setAttribute("fill", color);
+          wrap.appendChild(poly);
+        }
+        // Label on its own arc, offset perpendicular so it stays legible.
+        // Bowed marks label on the outside of their own arc AND stagger
+        // their position ALONG the arc by lane slot, so same-edge marks
+        // (e.g. attempt vs inserted, ack vs duplicate) separate in both
+        // dimensions instead of stacking labels on neighboring midpoints.
+        var mx;
+        var my;
+        var lx;
+        var ly;
+        if (bowed) {
+          var lt = 0.5;
+          if (lane.count > 1) {
+            lt = 0.5 + (lane.slot - (lane.count - 1) / 2) * PROP_LABEL_T_STEP;
+            lt = Math.max(0.2, Math.min(0.8, lt));
+          }
+          var qt = 1 - lt;
+          mx = qt * qt * geo.x1 + 2 * qt * lt * cx + lt * lt * geo.x2;
+          my = qt * qt * geo.y1 + 2 * qt * lt * cy + lt * lt * geo.y2;
+          var bl = Math.sqrt(lane.bx * lane.bx + lane.by * lane.by) || 1;
+          lx = mx + (lane.bx / bl) * 13;
+          ly = my + (lane.by / bl) * 13;
+        } else {
+          mx = (geo.x1 + geo.x2) / 2;
+          my = (geo.y1 + geo.y2) / 2;
+          var dx = geo.x2 - geo.x1;
+          var dy = geo.y2 - geo.y1;
+          var len = Math.sqrt(dx * dx + dy * dy) || 1;
+          lx = mx + (-dy / len) * 13;
+          ly = my + (dx / len) * 13;
+        }
+        var label = document.createElementNS(NS, "text");
+        label.setAttribute("class", "cv-prop-label");
+        label.setAttribute("x", lx.toFixed(1));
+        label.setAttribute("y", ly.toFixed(1));
+        label.setAttribute("text-anchor", "middle");
+        label.setAttribute("fill", color);
+        var labelText = PROP_LABELS[mark.rep] || mark.rep;
+        if (mark.rep === "attempt" && mark.attempt > 1) labelText += " #" + mark.attempt;
+        label.textContent = labelText;
+        wrap.appendChild(label);
+      }
+      if (PROP_RING_REPS[mark.rep]) {
+        var ring = document.createElementNS(NS, "circle");
+        ring.setAttribute("class", "cv-prop-ring");
+        ring.setAttribute("cx", String(geo.x2));
+        ring.setAttribute("cy", String(geo.y2));
+        ring.setAttribute("r", String(CV_NODE_RADIUS + 12));
+        ring.setAttribute("fill", "none");
+        ring.setAttribute("stroke", color);
+        if (mark.rep === "inserted") {
+          ring.setAttribute("stroke-width", "3");
+        } else if (mark.rep === "duplicate") {
+          // Hollow (dashed) ring: reception of an ALREADY-PRESENT message is
+          // visibly distinct from a confirmed insertion.
+          ring.setAttribute("stroke-width", "2");
+          ring.setAttribute("stroke-dasharray", "4 3");
+        } else {
+          ring.setAttribute("stroke-width", "2.5");
+        }
+        wrap.appendChild(ring);
+        if (mark.rep === "stored") {
+          var ringLabel = document.createElementNS(NS, "text");
+          ringLabel.setAttribute("class", "cv-prop-label");
+          ringLabel.setAttribute("x", String(geo.x2));
+          ringLabel.setAttribute("y", String(geo.y2 - CV_NODE_RADIUS - 17));
+          ringLabel.setAttribute("text-anchor", "middle");
+          ringLabel.setAttribute("fill", color);
+          ringLabel.textContent = "stored";
+          wrap.appendChild(ringLabel);
+        }
+      }
+      g.appendChild(wrap);
+    });
+    // Fan lanes and the along-arc stagger separate labels that share ONE
+    // edge, but two DIFFERENT edges whose nodes sit close together can still
+    // bring their per-arc labels into contact (the dense five-replica case).
+    // Resolve the measured overlaps so every rendered label stays legible.
+    propSeparateLabels(g);
+  }
+
+  // propSeparateLabels resolves rendered-label overlaps in the mark layer.
+  // It measures the ACTUAL rendered text boxes (getBoundingClientRect — the
+  // same geometry the legibility acceptance asserts on) and nudges
+  // overlapping labels apart along the axis of least penetration, then
+  // writes the resolved positions back through the SVG's screen CTM (the
+  // canvas viewBox scale). Deterministic (fixed pass budget, stable pair
+  // order), bounded (labels <= marks, passes <= PROP_LABEL_SEPARATE_PASSES),
+  // and the nudges stay a few pixels, so every label remains visually
+  // attached to its own arc. A zero-size box means the layer is not rendered
+  // (hidden panel): nothing is measurable and placement is left as placed —
+  // the next visible render resolves again.
+  var PROP_LABEL_SEPARATE_PASSES = 12;
+  var PROP_LABEL_SEPARATE_MARGIN = 3; // guaranteed screen-px gap between boxes
+
+  function propSeparateLabels(g) {
+    var labels = g.querySelectorAll("text.cv-prop-label");
+    if (labels.length < 2) return;
+    var ctm = null;
+    try { ctm = g.getScreenCTM(); } catch (e) { ctm = null; }
+    var sx = (ctm && isFinite(ctm.a) && ctm.a !== 0) ? ctm.a : 1;
+    var sy = (ctm && isFinite(ctm.d) && ctm.d !== 0) ? ctm.d : 1;
+    var boxes = [];
+    var i;
+    for (i = 0; i < labels.length; i++) {
+      var r = labels[i].getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) return; // not rendered: nothing to measure
+      boxes.push({
+        el: labels[i],
+        attrX: parseFloat(labels[i].getAttribute("x")) || 0,
+        attrY: parseFloat(labels[i].getAttribute("y")) || 0,
+        x0: r.x, y0: r.y,
+        x: r.x, y: r.y, w: r.width, h: r.height,
+      });
+    }
+    for (var pass = 0; pass < PROP_LABEL_SEPARATE_PASSES; pass++) {
+      var moved = false;
+      for (var a = 0; a < boxes.length; a++) {
+        for (var b = a + 1; b < boxes.length; b++) {
+          var A = boxes[a];
+          var B = boxes[b];
+          var ox = Math.min(A.x + A.w, B.x + B.w) - Math.max(A.x, B.x);
+          var oy = Math.min(A.y + A.h, B.y + B.h) - Math.max(A.y, B.y);
+          if (ox + PROP_LABEL_SEPARATE_MARGIN <= 0 || oy + PROP_LABEL_SEPARATE_MARGIN <= 0) continue;
+          if (ox <= oy) {
+            var dx = (ox + PROP_LABEL_SEPARATE_MARGIN) / 2;
+            if (A.x + A.w / 2 <= B.x + B.w / 2) { A.x -= dx; B.x += dx; }
+            else { A.x += dx; B.x -= dx; }
+          } else {
+            var dy = (oy + PROP_LABEL_SEPARATE_MARGIN) / 2;
+            if (A.y + A.h / 2 <= B.y + B.h / 2) { A.y -= dy; B.y += dy; }
+            else { A.y += dy; B.y -= dy; }
+          }
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+    for (i = 0; i < boxes.length; i++) {
+      var bx = boxes[i];
+      var ddx = (bx.x - bx.x0) / sx;
+      var ddy = (bx.y - bx.y0) / sy;
+      if (ddx !== 0) bx.el.setAttribute("x", (bx.attrX + ddx).toFixed(1));
+      if (ddy !== 0) bx.el.setAttribute("y", (bx.attrY + ddy).toFixed(1));
+    }
+  }
+
+  // --- presentation engine ----------------------------------------------------
+
+  function propClearTimer() {
+    if (propState.timer) {
+      clearTimeout(propState.timer);
+      propState.timer = null;
+    }
+  }
+
+  // propCancelTransient cancels the dwell timer AND the moving-dot animation
+  // (and removes any in-flight dot). Every cancellation path (selection
+  // change, deselection, document hide, view left, pause, mode switch,
+  // restart) goes through here, so no obsolete animation ever outlives the
+  // presentation session it belonged to.
+  function propCancelTransient() {
+    propClearTimer();
+    if (propState.raf !== null && window.cancelAnimationFrame) {
+      window.cancelAnimationFrame(propState.raf);
+    }
+    propState.raf = null;
+    var dotsG = document.getElementById("cv-prop-dots");
+    if (dotsG) dotsG.innerHTML = "";
+  }
+
+  function propRecordKey(key) {
+    propState.presentedKeys.push(key);
+    while (propState.presentedKeys.length > PROP_MAX_DEDUP) {
+      propState.presentedKeys.shift(); // bounded FIFO dedup state
+    }
+  }
+
+  // propStreamHighWater returns the highest sequence already presented for
+  // one stream (-1 when nothing from that stream has been presented yet).
+  // It scans the BOUNDED presented-key dedup state (at most PROP_MAX_DEDUP
+  // keys) — no new unbounded bookkeeping, consistent with the existing
+  // resource bounds.
+  function propStreamHighWater(streamId) {
+    var prefix = String(streamId == null ? "" : streamId) + ":";
+    var max = -1;
+    for (var i = 0; i < propState.presentedKeys.length; i++) {
+      var k = propState.presentedKeys[i];
+      if (k.lastIndexOf(prefix, 0) !== 0) continue;
+      var n = Number(k.substring(prefix.length));
+      if (isFinite(n) && n > max) max = n;
+    }
+    return max;
+  }
+
+  // propIsLateEntry reports whether a pending FOLLOW entry's recorded
+  // sequence is below the highest sequence already presented for its stream
+  // (a late or out-of-order arrival — e.g. a recorder clock regression or a
+  // delayed collection round). Follow mode presents newly collected
+  // observations as they arrive and cannot retroactively reorder what was
+  // already presented, so a late entry is presented HONESTLY: its
+  // description states the late arrival, and the entry is never silently
+  // dropped nor silently reordered. Previously presented sequences remain
+  // suppressed by the existing bounded dedup gate.
+  function propIsLateEntry(entry) {
+    var seq = (entry.ev && entry.ev.seq) || 0;
+    return propStreamHighWater(entry.ev && entry.ev.stream_id) > seq;
+  }
+
+  function propBuildMark(entry) {
+    var ev = entry.ev || {};
+    return {
+      rep: entry.a.rep,
+      recIdentity: String(entry.identity || ""),
+      peerIdentity: String(ev.peer == null ? "" : ev.peer),
+      stream: String(ev.stream_id == null ? "" : ev.stream_id),
+      seq: ev.seq || 0,
+      // The recorded authority context is stored IMMUTABLY (as recorded).
+      // The presentation classification is NEVER frozen here: an event
+      // presented as "current" under epoch e1 must not keep claiming
+      // current authority after the established context changes to e2.
+      cluster: String(ev.cluster_id == null ? "" : ev.cluster_id),
+      epoch: String(ev.epoch_id == null ? "" : ev.epoch_id),
+      attempt: ev.attempt || 0,
+      reason: String(ev.reason == null ? "" : ev.reason)
+    };
+  }
+
+  // propMarkAuth derives a mark's PRESENTATION authority classification
+  // from its immutable recorded context and the CURRENTLY established
+  // authority context — the same telClassifyAuthority rules as the tables,
+  // evaluated at render time. Authority changes therefore reconcile
+  // existing marks (current -> historical, and so on) on every render,
+  // whether or not playback is running and whether or not a new matching
+  // event arrives. A historical insertion is never presented as current
+  // storage evidence.
+  function propMarkAuth(mark) {
+    return telClassifyAuthority(
+      { cluster_id: mark.cluster || "", epoch_id: mark.epoch || "" },
+      telState.data && telState.data.authority);
+  }
+
+  // propPresent presents ONE entry: bookkeeping (bounded), the mark, and the
+  // current-event description. The follow-mode dedup gate prevents duplicate
+  // presentation of the same stream/sequence; replay presents its snapshot
+  // explicitly and is never gated (an explicit replay re-presents by design).
+  function propPresent(entry) {
+    if (!entry) return false;
+    if (propState.mode === "follow" && propState.presentedKeys.indexOf(entry.key) >= 0) {
+      return false; // duplicate presentation suppressed
+    }
+    entry.a = propAnalyze(entry);
+    // Late-arrival honesty applies to live follow only: replay presents an
+    // explicit fixed snapshot (its order is the merge order, not an arrival
+    // claim), and the dedup gate already suppresses re-presentation.
+    entry.late = propState.mode === "follow" && propIsLateEntry(entry);
+    entry.text = propDescribe(entry);
+    if (propState.mode === "follow") propRecordKey(entry.key);
+    // The last presented entry is retained so an authority change can
+    // RE-DERIVE its description without a new matching event arriving
+    // (the recorded event itself is never rewritten).
+    propState.currentEntry = entry;
+    propState.presentedCount++;
+    if (entry.a.rep !== null) {
+      propState.marks.push(propBuildMark(entry));
+      while (propState.marks.length > PROP_MAX_MARKS) {
+        propState.marks.shift();
+        propState.marksEvicted++; // explicit accounting for evicted marks
+      }
+    }
+    propState.currentText = entry.text;
+    propRenderMarks();
+    propRenderProgress();
+    return true;
+  }
+
+  // propTakeNext takes the next pending entry for the current mode. Follow
+  // presents in the SAME deterministic order as replay — the bounded merge
+  // (propOrderMerge): ascending sequence within each stream, chronological
+  // timestamps choosing among eligible independent streams — so presentation
+  // order NEVER depends on capture or arrival order, even when a burst of
+  // observations is collected in one polling round, and a recorder clock
+  // regression within one stream never reorders that stream. The queue itself
+  // remains a bounded FIFO for eviction (oldest captured entry is dropped
+  // first under pressure); take selects the merge's deterministic next entry
+  // rather than the head of the queue.
+  function propTakeNext() {
+    if (propState.mode === "replay") {
+      if (propState.cursor >= propState.snapshot.length) return null;
+      return propState.snapshot[propState.cursor++];
+    }
+    if (propState.queue.length === 0) return null;
+    var next = propOrderMerge(propState.queue)[0];
+    var idx = propState.queue.indexOf(next);
+    return propState.queue.splice(idx < 0 ? 0 : idx, 1)[0];
+  }
+
+  // propPresentNext presents the next pending event. With animated=true
+  // (automatic playback) it starts the moving-dot animation and chains to
+  // the next event after the dwell; with animated=false (the deterministic
+  // step() seam) it presents the final state synchronously and schedules
+  // nothing.
+  function propPresentNext(animated) {
+    var entry = propTakeNext();
+    if (!entry) return null;
+    if (!propPresent(entry)) {
+      // Follow-mode dedup suppressed this event; keep the chain alive if a
+      // later queued event remains.
+      if (animated && propState.playing) propScheduleNext();
+      return null;
+    }
+    if (animated && propAnimateDot(entry)) return entry; // chains on completion
+    if (animated) propScheduleNext();
+    return entry;
+  }
+
+  // propDotGeometry re-resolves one animating entry's path against the
+  // CURRENT topology on every animation frame: the recorded IDENTITIES are
+  // resolved through the same resolver, and the mark's lane offset is
+  // recomputed from the current node positions. It returns null when
+  // either endpoint no longer resolves to a rendered member — a replica
+  // that departs mid-flight never leaves the dot animating against
+  // obsolete captured coordinates, and a moved node carries the dot with
+  // it instead of stranding it at a stale position.
+  function propDotGeometry(entry) {
+    var live = propAnalyze(entry);
+    if (!live.valid || !live.hasPath) return null;
+    var outbound = live.rep === "attempt" || live.rep === "acknowledged" || live.rep === "failed";
+    var from = outbound ? live.recPos : live.peerPos;
+    var to = outbound ? live.peerPos : live.recPos;
+    var geo = { x1: from.x, y1: from.y, x2: to.x, y2: to.y };
+    // The dot travels the SAME lane arc its final mark draws (the mark was
+    // pushed just before this call), so motion and record agree. The mark
+    // is located by its recorded identity fields, not by array position,
+    // so the lane stays this entry's lane even if the bounded mark list
+    // changed underneath.
+    var lane = { bx: 0, by: 0 };
+    var streamId = String((entry.ev && entry.ev.stream_id) == null ? "" : entry.ev.stream_id);
+    var lanes = null;
+    for (var i = propState.marks.length - 1; i >= 0; i--) {
+      var m = propState.marks[i];
+      if (m.rep === live.rep && m.stream === streamId &&
+        m.seq === ((entry.ev && entry.ev.seq) || 0) &&
+        m.recIdentity === String(entry.identity || "")) {
+        if (lanes === null) lanes = propEdgeLanes(propState.marks);
+        lane = lanes[i];
+        break;
+      }
+    }
+    return { geo: geo, lane: lane };
+  }
+
+  // propAnimateDot runs the moving-dot animation for one presented entry's
+  // path. Returns false (and animates nothing) under reduced motion, without
+  // a path, or without the dot layer — the observation is still presented
+  // (mark + description), which is the meaningful non-motion presentation.
+  // The animation re-resolves its geometry against the CURRENT topology on
+  // every frame: when endpoint resolution or topology coordinates change
+  // mid-flight, the dot is cancelled (the final mark is reconciled by the
+  // next render) and the playback chain is rescheduled — cancellation
+  // never strands the remaining playback work.
+  function propAnimateDot(entry) {
+    if (propState.reducedMotion || !entry.a || !entry.a.hasPath) return false;
+    var dotsG = document.getElementById("cv-prop-dots");
+    if (!dotsG) return false;
+    var NS = "http://www.w3.org/2000/svg";
+    var first = propDotGeometry(entry);
+    if (!first) return false;
+    var dot = document.createElementNS(NS, "circle");
+    dot.setAttribute("class", "cv-prop-dot");
+    dot.setAttribute("r", "5");
+    dot.setAttribute("fill", PROP_COLORS[entry.a.rep] || PROP_COLORS.observation);
+    dot.setAttribute("cx", String(first.geo.x1));
+    dot.setAttribute("cy", String(first.geo.y1));
+    dotsG.appendChild(dot);
+    var dur = propAnimDurMs();
+    var t0 = null;
+    function frame(ts) {
+      if (propState.raf === null) return; // cancelled
+      var live = propDotGeometry(entry);
+      if (!live) {
+        // Topology or endpoint resolution changed under the animation:
+        // cancel the dot and keep the chain alive.
+        propState.raf = null;
+        if (dot.parentNode) dot.parentNode.removeChild(dot);
+        if (propState.active && propState.playing) propScheduleNext();
+        return;
+      }
+      var geo = live.geo;
+      var lane = live.lane;
+      var bowed = lane.bx !== 0 || lane.by !== 0;
+      var cx = bowed ? (geo.x1 + geo.x2) / 2 + lane.bx : 0;
+      var cy = bowed ? (geo.y1 + geo.y2) / 2 + lane.by : 0;
+      if (t0 === null) t0 = ts;
+      var p = dur > 0 ? Math.min(1, (ts - t0) / dur) : 1;
+      if (dot.parentNode) {
+        var px;
+        var py;
+        if (bowed) {
+          var q = 1 - p;
+          px = q * q * geo.x1 + 2 * q * p * cx + p * p * geo.x2;
+          py = q * q * geo.y1 + 2 * q * p * cy + p * p * geo.y2;
+        } else {
+          px = geo.x1 + (geo.x2 - geo.x1) * p;
+          py = geo.y1 + (geo.y2 - geo.y1) * p;
+        }
+        dot.setAttribute("cx", String(px));
+        dot.setAttribute("cy", String(py));
+      }
+      if (p < 1) {
+        propState.raf = window.requestAnimationFrame(frame);
+      } else {
+        propState.raf = null;
+        if (dot.parentNode) dot.parentNode.removeChild(dot);
+        propScheduleNext();
+      }
+    }
+    propState.raf = window.requestAnimationFrame(frame);
+    return true;
+  }
+
+  // propScheduleNext schedules the next automatic presentation after the
+  // dwell, and handles the replay-completed end state. In follow mode an
+  // empty queue simply waits: a newly collected observation schedules the
+  // next presentation here (observation-driven playback, not a fixed
+  // cadence), and the scheduled presentation always merges the FULLY
+  // enqueued batch — never the mid-arrival prefix — so order depends only
+  // on the deterministic merge, never on arrival order.
+  function propScheduleNext() {
+    propClearTimer();
+    if (!propState.active || !propState.playing) {
+      propRenderProgress();
+      return;
+    }
+    if (propState.mode === "replay" && propState.cursor >= propState.snapshot.length) {
+      propState.playing = false;
+      propState.pauseReason = "replay-complete";
+      // The controls must settle with the completed state, not merely the
+      // progress text: Play/Pause shows "Play" with a matching accessible
+      // label, because a completed replay has nothing to pause and the next
+      // Play restarts it from the beginning.
+      propRenderControls();
+      propRenderProgress();
+      return;
+    }
+    propState.timer = setTimeout(function () {
+      propState.timer = null;
+      if (!propState.active || !propState.playing) return;
+      propPresentNext(true);
+    }, propDwellMs());
+  }
+
+  // --- controls ---------------------------------------------------------------
+
+  function propShortId(id) {
+    var s = String(id || "");
+    return s.length > 13 ? s.substring(0, 13) + "…" : s;
+  }
+
+  function propRenderControls() {
+    var followBtn = document.getElementById("prop-mode-follow");
+    var replayBtn = document.getElementById("prop-mode-replay");
+    var playBtn = document.getElementById("prop-play");
+    var restartBtn = document.getElementById("prop-restart");
+    var speedSel = document.getElementById("prop-speed");
+    if (followBtn) followBtn.setAttribute("aria-pressed", propState.mode === "follow" ? "true" : "false");
+    if (replayBtn) replayBtn.setAttribute("aria-pressed", propState.mode === "replay" ? "true" : "false");
+    if (playBtn) {
+      playBtn.textContent = propState.playing ? "Pause" : "Play";
+      playBtn.disabled = !propState.active;
+      playBtn.setAttribute("aria-label", propState.playing ? "Pause playback" : "Play playback");
+    }
+    if (restartBtn) {
+      restartBtn.disabled = !propState.active || propState.mode !== "replay" || propState.snapshot.length === 0;
+    }
+    if (speedSel) speedSel.value = String(propState.speed);
+  }
+
+  function propRenderProgress() {
+    var el = document.getElementById("prop-progress");
+    var curEl = document.getElementById("prop-current");
+    if (el) {
+      var parts = [];
+      if (propState.mode === "replay") {
+        parts.push("Replay — event " + Math.min(propState.cursor, propState.snapshot.length) +
+          " of " + propState.snapshot.length + " (bounded snapshot)");
+        if (propState.snapshotSkipped > 0) {
+          parts.push(propState.snapshotSkipped + " older tracked event(s) outside the bounded " +
+            "playback snapshot (cap " + PROP_MAX_SNAPSHOT + ")");
+        }
+        parts.push("speed " + propState.speed + "×");
+      } else {
+        parts.push("Follow — observation-driven playback of newly collected events");
+      }
+      parts.push(propState.presentedCount + " presented");
+      if (propState.mode === "follow" && propState.queue.length > 0) {
+        parts.push(propState.queue.length + " queued");
+      }
+      if (propState.mode === "follow" && propState.queueSkipped > 0) {
+        parts.push(propState.queueSkipped + " queued event(s) skipped — bounded playback queue " +
+          "(cap " + PROP_MAX_QUEUE + ")");
+      }
+      if (!propState.playing && propState.pauseReason === "replay-complete") {
+        parts.push("replay complete");
+      } else if (!propState.playing) {
+        parts.push("paused" + (propState.pauseReason && propState.pauseReason !== "paused"
+          ? " — " + propState.pauseReason : ""));
+      }
+      el.textContent = parts.join(" · ");
+    }
+    if (curEl) {
+      if (propState.currentText) {
+        curEl.textContent = propState.currentText;
+      } else if (!propState.active) {
+        curEl.textContent = "";
+      } else if (propState.mode === "follow") {
+        curEl.textContent = "Waiting for newly collected observations for this message.";
+      } else if (propState.snapshot.length === 0) {
+        curEl.textContent = "No tracked events to replay for this message yet — events may still be in server-side retained history (use Retrieve history).";
+      } else {
+        curEl.textContent = "Press Play to start the replay.";
+      }
+    }
+  }
+
+  function propRender() {
+    var panel = document.getElementById("prop-panel");
+    if (!panel) return;
+    panel.hidden = !propState.active;
+    if (!propState.active) {
+      propRenderProgress();
+      return;
+    }
+    var titleEl = document.getElementById("prop-title");
+    if (titleEl) {
+      titleEl.textContent = "Propagation playback — message " + propShortId(selMsgState.messageId);
+      titleEl.title = selMsgState.messageId;
+    }
+    var badge = document.getElementById("prop-mode-badge");
+    if (badge) {
+      badge.textContent = propState.mode === "replay" ?
+        "REPLAY — historical snapshot" : "FOLLOW — new observations";
+      badge.className = "prop-mode-badge" + (propState.mode === "replay" ? " replay" : "");
+    }
+    propRenderControls();
+    propRenderProgress();
+  }
+
+  // propSetMode switches between follow and replay. Switching clears the
+  // presented marks and starts a fresh run of the new mode (the replay mode
+  // builds a NEW bounded snapshot — so events retrieved after an earlier
+  // replay become available to the subsequent one).
+  function propSetMode(mode) {
+    if (!propState.active) return;
+    if (mode !== "follow" && mode !== "replay") return;
+    if (mode === propState.mode) return;
+    propCancelTransient();
+    propState.gen++;
+    propState.mode = mode;
+    propState.marks = [];
+    propState.marksEvicted = 0;
+    propState.queue = [];
+    propState.queueSkipped = 0;
+    propState.snapshot = [];
+    propState.snapshotSkipped = 0;
+    propState.cursor = 0;
+    propState.currentText = "";
+    propState.currentEntry = null;
+    propState.pauseReason = "";
+    propState.playing = true;
+    if (mode === "replay") {
+      propBuildSnapshot();
+      propRender();
+      propRenderMarks();
+      if (propState.snapshot.length > 0) {
+        propPresentNext(true);
+      } else {
+        propState.playing = false;
+        propState.pauseReason = "no retained events";
+        propRender();
+      }
+      return;
+    }
+    propRender();
+    propRenderMarks();
+  }
+
+  function propPlay() {
+    if (!propState.active) return;
+    if (propState.mode === "replay" && propState.cursor >= propState.snapshot.length) {
+      // An empty snapshot has no events to replay at all: restarting would
+      // set playing=true and schedule no work, claiming a playback that is
+      // not happening. The honest state stays non-playing and the
+      // no-retained-events explanation remains visible.
+      if (propState.snapshot.length === 0) {
+        propState.playing = false;
+        propState.pauseReason = "no retained events";
+        propRender();
+        return;
+      }
+      // An explicit Play after a completed replay restarts it from the
+      // beginning (the snapshot itself is unchanged).
+      propRestart();
+      return;
+    }
+    propState.playing = true;
+    propState.pauseReason = "";
+    propRender();
+    if (!propState.timer && propState.raf === null) {
+      var pending = propState.mode === "replay"
+        ? propState.cursor < propState.snapshot.length
+        : propState.queue.length > 0;
+      if (pending) propPresentNext(true);
+    }
+  }
+
+  function propPause(reason) {
+    propState.playing = false;
+    propState.pauseReason = reason || "paused";
+    propCancelTransient();
+    propRender();
+  }
+
+  // propRestart restarts the replay from the beginning of the SAME bounded
+  // snapshot (rebuild is an explicit mode action, never an unpredictable
+  // change to an active replay).
+  function propRestart() {
+    if (!propState.active || propState.mode !== "replay") return;
+    propCancelTransient();
+    propState.gen++;
+    propState.cursor = 0;
+    propState.marks = [];
+    propState.marksEvicted = 0;
+    propState.currentText = "";
+    propState.currentEntry = null;
+    propState.pauseReason = "";
+    propState.playing = true;
+    propRenderMarks();
+    propRender();
+    if (propState.snapshot.length > 0) propPresentNext(true);
+  }
+
+  function propSetSpeed(x) {
+    var n = Number(x);
+    if (!isFinite(n) || n <= 0) return;
+    propState.speed = n;
+    if (propState.timer) {
+      // Reschedule a pending dwell at the new speed; presentation pacing
+      // changes, observations and recorded timestamps never do.
+      propClearTimer();
+      propScheduleNext();
+    }
+    propRender();
+  }
+
+  // propSuspend cancels obsolete animations and timers when the document is
+  // hidden or the topology leaves the view. Playback does NOT silently
+  // auto-resume: the paused state and its honest reason stay visible, and
+  // Play resumes explicitly.
+  function propSuspend(reason) {
+    propCancelTransient();
+    if (!propState.active || !propState.playing) return;
+    propState.playing = false;
+    propState.pauseReason = reason;
+    propRender();
+  }
+
+  // propAuthorityEqual compares two authority contexts by the fields the
+  // classification rules use (never by object identity): the presentation
+  // only needs to know whether the ESTABLISHED context changed.
+  function propAuthorityEqual(a, b) {
+    a = a || {};
+    b = b || {};
+    return (a.lifecycle_enabled === true) === (b.lifecycle_enabled === true) &&
+      String(a.cluster_id || "") === String(b.cluster_id || "") &&
+      String(a.epoch_id || "") === String(b.epoch_id || "");
+  }
+
+  // propReconcileAuthority re-derives the presentation state when the
+  // established authority context changes: existing marks are reclassified
+  // against the new context (propMarkAuth derives at render time, and
+  // propRenderMarks redraws them), and the current-event description is
+  // re-derived from the last presented entry — including while playback is
+  // paused and when no new matching event arrives. The recorded event is
+  // never rewritten: an event recorded under epoch e1 stays historical
+  // evidence once the context becomes e2, and historical insertion is
+  // never presented as current storage evidence.
+  function propReconcileAuthority() {
+    if (!propState.active) return;
+    if (propState.currentEntry) {
+      propState.currentEntry.text = propDescribe(propState.currentEntry);
+      propState.currentText = propState.currentEntry.text;
+    }
+    propRenderMarks();
+    propRenderProgress();
+  }
+
+  // propSessionReset cancels everything and clears all bounded playback
+  // state (selection change / deselection). The speed preference persists.
+  function propSessionReset() {
+    propState.gen++;
+    propCancelTransient();
+    propState.mode = "follow";
+    propState.playing = false;
+    propState.snapshot = [];
+    propState.snapshotSkipped = 0;
+    propState.cursor = 0;
+    propState.queue = [];
+    propState.queueSkipped = 0;
+    propState.marks = [];
+    propState.marksEvicted = 0;
+    propState.presentedKeys = [];
+    propState.presentedCount = 0;
+    propState.currentText = "";
+    propState.currentEntry = null;
+    propState.pauseReason = "";
+    propRenderMarks();
+  }
+
+  // propPrepare is the AUTOMATIC preparation when a message is selected
+  // (including after a successful submission): a fresh follow session, ready
+  // to present newly collected observations as the existing polling captures
+  // them.
+  function propPrepare() {
+    propSessionReset();
+    propState.active = true;
+    propState.playing = true;
+    propRender();
+  }
+
+  // propOnLiveEvent enqueues one NEWLY captured selected-message event for
+  // follow presentation. Only live collection enqueues: seeded history (at
+  // selection) and retrieved older history (explicit retrieval) are not
+  // "newly collected observations" — they are available through replay and
+  // the event history instead. Bounded queue with explicit skip accounting.
+  function propOnLiveEvent(identity, ev) {
+    if (!propState.active || propState.mode !== "follow") return;
+    var key = telEventKey(ev);
+    if (propState.presentedKeys.indexOf(key) >= 0) return; // already presented
+    propState.queue.push({ identity: String(identity || ""), ev: ev, key: key });
+    while (propState.queue.length > PROP_MAX_QUEUE) {
+      propState.queue.shift(); // bounded FIFO: oldest first
+      propState.queueSkipped++;
+    }
+    if (propState.playing && !propState.timer && propState.raf === null) {
+      // SCHEDULE, never present immediately: the rest of the current polling
+      // batch may still be enqueuing in this same synchronous task (the whole
+      // telemetry response merges in one callback), and presenting the first
+      // enqueued event now would order it by ARRIVAL instead of by the
+      // deterministic merge — a late-batch event with an earlier timestamp
+      // would lose its rightful position. The scheduled chain presents the
+      // merge head of the fully-enqueued batch, so presentation order depends
+      // only on the merge, never on arrival order within a batch. A pending
+      // timer or dot animation already chains the presentation.
+      propScheduleNext();
+    }
+  }
+
+  // propInitMotion tracks prefers-reduced-motion. Under the reduce
+  // preference no moving dot ever runs (propAnimateDot declines); the same
+  // observations are still presented step by step with the same descriptions
+  // and final-state marks — a meaningful non-motion presentation.
+  function propInitMotion() {
+    if (typeof window.matchMedia !== "function") return;
+    var mq;
+    try {
+      mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    } catch (e) {
+      return;
+    }
+    if (!mq) return;
+    propState.reducedMotion = !!mq.matches;
+    var onChange = function (e) {
+      propState.reducedMotion = !!(e && e.matches);
+      // A preference change cancels any in-flight dot animation — but it
+      // must NEVER leave a stalled playing state (the reproduced defect:
+      // both timer and frame cancelled while playing=true stranded the
+      // queue). The presentation chain is rescheduled so playback either
+      // continues meaningfully — under reduce: step-by-step presentation
+      // without dots, with the same descriptions and final-state marks —
+      // or settles into an accurate end state via propScheduleNext's own
+      // replay-complete handling. A paused session stays paused.
+      propCancelTransient();
+      if (propState.active && propState.playing) {
+        propScheduleNext();
+      }
+      propRenderProgress();
+    };
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+    } else if (typeof mq.addListener === "function") {
+      mq.addListener(onChange);
+    }
+  }
+
+  function propInit() {
+    var panel = document.getElementById("prop-panel");
+    if (!panel) return;
+    propInitMotion();
+    var followBtn = document.getElementById("prop-mode-follow");
+    if (followBtn) followBtn.addEventListener("click", function () { propSetMode("follow"); });
+    var replayBtn = document.getElementById("prop-mode-replay");
+    if (replayBtn) replayBtn.addEventListener("click", function () { propSetMode("replay"); });
+    var playBtn = document.getElementById("prop-play");
+    if (playBtn) {
+      playBtn.addEventListener("click", function () {
+        if (propState.playing) propPause("paused by user"); else propPlay();
+      });
+    }
+    var restartBtn = document.getElementById("prop-restart");
+    if (restartBtn) restartBtn.addEventListener("click", propRestart);
+    var speedSel = document.getElementById("prop-speed");
+    if (speedSel) {
+      speedSel.addEventListener("change", function () { propSetSpeed(parseFloat(speedSel.value)); });
+    }
+    propRender();
+  }
+
   // --- Bounded public interfaces (Stage 3 preparation) ---------------------
   //
   // window.GossipGridTopology is the small, reusable TOPOLOGY-COORDINATE
@@ -3569,6 +5099,88 @@
     }
   };
 
+  // window.GossipGridPropagation is the Stage 3C playback interface: a
+  // snapshot of the bounded playback state, the control operations, the
+  // rendered-mark snapshot, and the deterministic step() seam the behavioral
+  // suite uses instead of fragile wall-clock sleeps. It exposes NO mutable
+  // internals: every return value is an independent copy.
+  window.GossipGridPropagation = {
+    apiVersion: 1,
+    state: function () {
+      return {
+        active: propState.active,
+        mode: propState.mode,
+        playing: propState.playing,
+        speed: propState.speed,
+        reducedMotion: propState.reducedMotion,
+        messageId: selMsgState.messageId,
+        cursor: propState.cursor,
+        snapshotCount: propState.snapshot.length,
+        snapshotSkipped: propState.snapshotSkipped,
+        queueCount: propState.queue.length,
+        queueSkipped: propState.queueSkipped,
+        presentedCount: propState.presentedCount,
+        currentText: propState.currentText || "",
+        pauseReason: propState.pauseReason
+      };
+    },
+    // stats returns the bounded-resource accounting: the explicit bounds and
+    // the current/skipped/evicted counts under them. Events skipped because
+    // of playback resource limits are accounted here, never silently.
+    stats: function () {
+      return {
+        bounds: {
+          snapshot: PROP_MAX_SNAPSHOT,
+          queue: PROP_MAX_QUEUE,
+          marks: PROP_MAX_MARKS,
+          dedupKeys: PROP_MAX_DEDUP
+        },
+        snapshotCount: propState.snapshot.length,
+        snapshotSkipped: propState.snapshotSkipped,
+        queueCount: propState.queue.length,
+        queueSkipped: propState.queueSkipped,
+        marksCount: propState.marks.length,
+        marksEvicted: propState.marksEvicted,
+        dedupKeyCount: propState.presentedKeys.length,
+        presentedCount: propState.presentedCount
+      };
+    },
+    // marks returns an independent snapshot of the bounded mark records —
+    // the representation, recorded endpoint identities, stream, seq, and
+    // authority of every presented event that HAS a propagation
+    // representation. The authority is DERIVED at call time from the
+    // mark's immutable recorded context and the CURRENT authority context
+    // (the same classification the drawing uses), never frozen at
+    // presentation time. propRenderMarks DRAWS the records whose endpoints
+    // still resolve against the current topology; records whose identities
+    // no longer resolve are reconciled away from the drawing (the record is
+    // kept for explicit accounting — the drawing never misrepresents).
+    marks: function () {
+      return propState.marks.map(function (m) {
+        return {
+          rep: m.rep, from: m.recIdentity, to: m.peerIdentity,
+          stream: m.stream, seq: m.seq, auth: propMarkAuth(m),
+          attempt: m.attempt, reason: m.reason
+        };
+      });
+    },
+    setMode: function (mode) { propSetMode(mode); },
+    play: function () { propPlay(); },
+    pause: function () { propPause("paused by user"); },
+    restart: function () { propRestart(); },
+    setSpeed: function (x) { propSetSpeed(x); },
+    // step is the DETERMINISTIC presentation seam: it presents the next
+    // pending event with its final visual state (no moving dot, no timers,
+    // no wall-clock waiting) and returns the presentation description, or
+    // null when nothing is pending. Automatic playback and step() share the
+    // same presentation path, so what a test steps is exactly what a user
+    // would see.
+    step: function () {
+      var entry = propPresentNext(false);
+      return entry ? (propState.currentText || "") : null;
+    }
+  };
+
   // --- Init ---
 
   function init() {
@@ -3586,6 +5198,9 @@
     setInterval(loadDiagnostics, DIAG_POLL_MS);
     initClusterView();
     telInit();
+    // Stage 3C: wire the propagation playback controls (the panel starts
+    // hidden and is prepared automatically when a message is selected).
+    propInit();
   }
 
   if (document.readyState === "loading") {

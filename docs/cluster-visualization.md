@@ -13,8 +13,12 @@ Stage 2 was **live-verified in the canonical deployment on 2026-12-06 (CST)** (a
 [Stage 2 telemetry results](stage-2-telemetry-results.md)). Stage 3A (dedicated message
 propagation history and historical-retrieval correctness) implemented and locally tested
 (2026-12-06). Neither stage is marked fully
-accepted; full Milestone 7B acceptance remains outstanding. Stages 3B–4 remain designed but not
-implemented; the propagation animation is **Stage 3C** scope, not Stage 3B. This document defines the
+accepted; full Milestone 7B acceptance remains outstanding. Stage 3B (topology and interface
+refinements) is implemented and locally tested (2026-12-07), and Stage 3C (animated message
+propagation, including the playback-correctness corrections) is implemented and locally tested
+**ONLY** (2026-12-07) — not cluster-verified.
+Stage 4 remains designed but not implemented; the propagation animation is **Stage 3C** scope,
+not Stage 3B. This document defines the
 design for a cluster-wide view that composes per-replica diagnostics into a single operator-facing
 dashboard. It is
 **not** a new authorization mechanism, **not** a new transport, and **not** a new synchronization
@@ -883,8 +887,9 @@ incomplete and are never retrieved from), and the coverage-helper regression is 
 under any TMPDIR configuration (isolated synthetic repositories with sibling temporary bases
 inside the scratch area). It is
 **not** marked live-verified or architect-accepted; full Milestone 7B acceptance remains
-outstanding. Stages 3B–4 remain designed but not implemented; the propagation animation is
-Stage 3C scope, not Stage 3B.
+outstanding. Stages 3B and 3C are implemented and locally tested (2026-12-07) in the sections
+below — 3C locally tested ONLY, not cluster-verified — and Stage 4 remains designed but not
+implemented; the propagation animation is Stage 3C scope, not Stage 3B.
 
 Stage 3A solves the demonstrated problem from the Stage 2 live verification: routine
 anti-entropy activity displaced all events associated with the selected message from the
@@ -1024,10 +1029,12 @@ unavailable-outcome list was also corrected to mirror the server's classificatio
 **Implementation status:** Stage 3B is implemented and locally tested (2026-12-07), with the
 identity-resolution acceptance correction applied the same day after independent architect
 review. It is **not** marked live-verified or architect-accepted; full Milestone 7B acceptance
-remains outstanding. Stage 3C (propagation animation) is explicitly NOT implemented — Stage 3B
-only prepares the small, reusable interfaces Stage 3C will consume. No animation framework, no
+remains outstanding. Stage 3C (propagation animation) is implemented and locally tested
+(2026-12-07) — locally tested ONLY, not cluster-verified — in the section below; Stage 3B
+prepared the small, reusable interfaces Stage 3C consumes. Stage 3B itself introduced no
+animation framework, no
 new telemetry categories, no anti-entropy failure instrumentation, and no per-replica message
-counts were introduced, and no protocol, dependency, or infrastructure change was made.
+counts, and made no protocol, dependency, or infrastructure change.
 
 **Backend scope of the correction:** the original Stage 3B pass was entirely frontend
 (`internal/web/static`). The identity-resolution correction adds ONE narrow, read-only field to
@@ -1322,6 +1329,235 @@ roughly 50 px at 390 px wide, which produces very tall rows (up to 173 px for a 
 The data stays reachable by horizontal scrolling and the page never overflows, but the column
 proportions are poor on a phone. That table CSS is untouched by Stage 3B, so it is recorded
 here as a known limitation rather than absorbed as unrequested scope.
+
+#### Stage 3C — Animated message propagation (implemented 2026-12-07)
+
+- **Depends on:** Stage 1 (interactive topology and `window.GossipGridTopology`), Stage 2
+  (telemetry event buffers and UI panel), Stage 3A (selected-message history and its
+  retrieval controls), Stage 3B (identity resolution and the prepared frontend interfaces).
+
+**Implementation status:** Stage 3C is implemented and locally tested ONLY (2026-12-07); it is
+not cluster-verified, not live-verified, and not architect-accepted. Full Milestone 7B
+acceptance remains outstanding. The Stage 3C playback-correctness corrections (numeric
+chronological presentation order, authority re-derivation, animation lifecycle, failure
+semantics, and visual clarity) were applied on the same day and are covered by the eight
+dedicated regression scenarios described under Test coverage. Every playback behavior
+described here — and every captured screenshot — was exercised against synthetic fixtures in
+headless Chrome; all captures carry the synthetic-fixture badge.
+
+Stage 3C animates ACTUAL OBSERVED message propagation across the existing cluster topology.
+It introduces no new telemetry categories, no endpoints, no transport or protocol change, no
+animation-framework dependency, and no second identity vocabulary: playback is driven solely
+by events already collected through the existing bounded telemetry pipeline, correlated
+through the single Stage 3B resolver, and bounded by the caps below. Presentation never
+touches collection: filtering, pausing, replaying, and retrieval behave exactly as in
+Stages 3A/3B.
+
+[View full-size SVG](diagrams/generated/concept-propagation-animation.svg) · [View PNG](diagrams/generated/concept-propagation-animation.png)
+<!-- DIAGRAM:concept-propagation-animation -->
+```mermaid
+flowchart LR
+    subgraph OBS["Actual observed telemetry (existing bounded collection, unchanged)"]
+        SE["message_local / stored<br/>origin replica stored the message"]
+        GD["gossip_delivery attempted, acknowledged, failed<br/>recorded by the SENDING replica<br/>peer = intended destination"]
+        GI["gossip_inbound inserted, duplicate, conflict, expired<br/>recorded by the RECEIVING replica<br/>peer = authenticated immediate sender"]
+        AE["anti-entropy events<br/>collected and accounted, NOT animated"]
+    end
+    SE --> HIST["Selected-message history (Stage 3A)<br/>bounded 500 events under explicit selection<br/>explicit retrieval adds older retained events<br/>empty or partial history never implies never propagated"]
+    GD --> HIST
+    GI --> HIST
+    HIST -->|"follow: newly collected observations<br/>lag up to one polling interval plus collection delay"| ORDER["Deterministic presentation order<br/>numeric chronological comparison of parsed RFC3339 timestamps<br/>bounded merge of per-stream sequence-ordered groups<br/>never capture or arrival order;<br/>cross-replica timestamps establish no causality"]
+    HIST -->|"replay: bounded 200-event snapshot,<br/>skipped older events accounted"| ORDER
+    ORDER --> RESOLVE["Stage 3B identity resolution<br/>exact membership identity or established alias only<br/>unresolved, ambiguous, empty, inherited:<br/>no path, no invented node, fully accounted"]
+    TOPO["Cluster topology (Stage 1)<br/>identity-only coordinates;<br/>positionOf() returns null for non-members"] --> RESOLVE
+    RESOLVE --> RENDER["Mark layer (bounded 24 marks)<br/>8 representations, color never the only distinction<br/>shared undirected edges fan into quadratic arcs,<br/>labels staggered along the fan, endpoints on node centers<br/>marks store identities and reconcile on membership change<br/>current mark emphasized, accumulated marks recede"]
+    RENDER --> DOT["Moving dot travels the same arc as the final mark<br/>geometry re-resolved against current topology every frame;<br/>cancelled on every session-ending path;<br/>reduced motion presents without a dot"]
+    RENDER --> PLAY["Playback controls and honest state<br/>Follow, Replay, Play, Restart, speed 0.25x to 4x<br/>2400 ms dwell and 900 ms dot divided by speed, pacing only<br/>progress line, REPLAY badge, pause reasons<br/>authority re-derived from current context on every render"]
+    AE -->|"accounted, never animated"| PLAY
+```
+
+**Event meanings (the playback vocabulary):**
+
+Each representation carries its own color, dash pattern, shape (ring vs path vs arrow), and
+text label, so color is never the only distinction:
+
+| Kind / outcome | Representation | Meaning as drawn |
+| --- | --- | --- |
+| `message_local` / `stored` | ring on the origin replica, labeled `stored` | The ORIGIN replica stored the message; nothing was transferred, so no path is drawn. |
+| `gossip_delivery` / `attempted` | dashed outbound path toward the intended peer, labeled `attempt` (with `#n` when retrying) | An outbound delivery ATTEMPT recorded by the SENDING replica. Never a confirmed delivery. |
+| `gossip_delivery` / `acknowledged` | solid outbound path, labeled `✓ ack` | A validated acknowledgment of an attempt — a remote response, never a new insertion on the peer. |
+| `gossip_delivery` / `failed` | distinctly dashed outbound path, labeled `✕ failed` | A SENDER-OBSERVED failure: the sending replica's send call returned an error. The receiver's actual outcome may remain unknown — a transport error can surface after the receiver already stored the message — so playback never claims the receiver stored nothing; the engine's bounded reason is quoted verbatim in the event description. |
+| `gossip_inbound` / `inserted` | solid path from the authenticated immediate sender to the receiver plus a solid prominent ring on the receiver | A confirmed NEW stored copy at the receiving replica. |
+| `gossip_inbound` / `duplicate` | dashed path plus a hollow (dashed) ring on the receiver | Reception of an ALREADY-PRESENT message: no new storage. |
+| `gossip_inbound` / `conflict` | path plus ring in the conflict color | Rejected, conflicting content. |
+| `gossip_inbound` / `expired` | path plus ring in the expiration color | Rejected, retention expired. |
+
+Anti-entropy events are collected and accounted but are NOT animated: the panel states this,
+because anti-entropy reconciles retained history rather than propagating one selected
+message. Producer semantics are preserved exactly as recorded — `gossip_delivery` events come
+from the SENDING replica (its `peer` is the intended destination) and `gossip_inbound` events
+from the RECEIVING replica (its `peer` is the authenticated immediate sender) — and each mark
+is drawn from those recorded roles, never reinterpreted.
+
+**Identity and authority correctness:**
+
+- Every mark endpoint resolves through the ONE Stage 3B resolver
+  (`window.GossipGridTopology.resolveIdentity`): an exact membership identity or an explicitly
+  established alias, rendered `input → canonical` when the alias adds information. Unresolved,
+  ambiguous, empty, and inherited (`__proto__`-style) identities draw no path and invent no
+  node; the event stays fully accounted in the description and history with its recorded
+  spelling verbatim, and the description states that no animation is drawn.
+- Marks store IDENTITIES, never coordinates. A topology refresh, membership change, or
+  departed member reconciles the mark layer on every render: a mark whose endpoints no longer
+  resolve to rendered members is skipped, never misdrawn at an obsolete or invented position.
+- Authority is RE-DERIVED, never frozen at presentation time. Each mark stores the
+  IMMUTABLE recorded authority context of its event (cluster id and epoch id); the
+  presentation classification (`current`, `historical`, or `unknown`) is derived from that
+  recorded context against the CURRENT authority context on every render and description,
+  using the same classification as the tables. When a telemetry collection detects an
+  authority-context change, the mark layer, the current-event description, and the progress
+  line are re-derived immediately — a mark drawn under a previous epoch becomes `historical`
+  on the next render without any manual refresh, and the current-event description always
+  names the authority of the event being presented as of now. `unknown` stays visibly
+  unknown — ordinary gossip-delivery boundaries establish no epoch context — and historical
+  playback never implies current storage presence or current-epoch activity.
+
+**Shared-edge fan (legibility):**
+
+Several recorded events routinely share one replica pair — an outbound attempt, its
+acknowledged receipt, the receiver's insertion, and a duplicate all live on the same edge.
+Collapsing them onto a single line hides events, so marks that share an undirected edge fan
+out into parallel quadratic arcs: each mark's control point sits in a lane assigned in
+presentation order, its label sits outside its own arc, and the endpoints stay exactly on the
+node centers so direction and ring anchoring are never approximated by the fan. A mark alone
+on its edge renders as a plain straight line, unchanged, and the moving dot follows the same
+arc its final mark draws. This fan was added after visual inspection of the first captured
+animation frames showed same-edge marks collapsing into one indistinguishable line with
+stacked labels; a behavioral assertion now pins that shared-edge marks fan into distinct
+paths.
+
+On dense edges the labels themselves are STAGGERED along the quadratic Bezier of each fan
+arc (a fixed step of arc parameter `PROP_LABEL_T_STEP`), so several marks sharing one edge
+keep distinct, readable labels instead of overlapping at the arc midpoint. The CURRENTLY
+presented mark is emphasized at full opacity while accumulated marks recede (CSS opacity),
+so the operator's eye tracks the live event through dense playback even when many marks
+share the edges around it. A dense five-replica acceptance capture (four marks on each
+shared edge) pins the combined result.
+
+**Playback semantics:**
+
+- Follow mode is OBSERVATION-DRIVEN playback of newly collected telemetry: observations
+  arrive through the existing bounded polling, so presentation lags reality by up to the
+  polling interval plus collection delay. It is not a real-time packet trace, and the panel
+  says so.
+- Replay mode presents a bounded snapshot of the retained selected-message history in the
+  SAME deterministic order as follow mode: RFC3339 timestamps are parsed NUMERICALLY to
+  epoch milliseconds (variable fractional precision and optional timezone offsets included;
+  lexicographic string comparison is never used, because it mis-orders e.g.
+  `12:00:00.001Z` before `12:00:00Z`), and the parsed order is produced by a BOUNDED MERGE
+  of per-stream sequence-ordered groups: each stream's events keep their ascending recorded
+  sequence first, and the merge chooses among the stream heads chronologically, so even a
+  recorder clock regression cannot invert a stream's internal order. Ties break by source
+  identity, then sequence, then stream key, making the comparator transitive. Presentation
+  order never depends on capture or arrival order. Cross-replica timestamps inform order
+  only and establish no causality or latency.
+- Follow mode HONESTLY labels late arrivals: an observation whose sequence falls below a
+  stream's already-presented high-water mark (detected against the bounded presented-key
+  dedup state) is presented with an explicit "Late arrival" note in its description — it is
+  never silently folded into the "current" position as if it were new.
+- Controls: Follow, Replay, Play, Restart, and a speed selector (0.25× study through 4×).
+  Speed divides the dwell and dot duration only; it never changes what is presented or in
+  what order. The REPLAY badge and the progress line (`event X of Y · Z presented`, pause
+  reasons) keep historical playback visibly distinct from live follow.
+- The Play/Pause control ALWAYS agrees with what playback is actually doing. A replay that
+  runs out of events settles the whole control surface, not just the progress text: the
+  button reads `Play` with the `Play playback` accessible label, because a completed replay
+  has nothing left to pause and the next Play restarts the same bounded snapshot. Play on a
+  replay with an EMPTY snapshot never claims a playback — it stays honestly non-playing with
+  the no-retained-events explanation visible, instead of setting a `playing` flag that
+  schedules no work.
+- Cancellation is coherent: selection change, deselection, document hide, view left, pause,
+  mode switch, and restart all cancel the dwell timer, the moving dot, and any in-flight
+  animation; no obsolete animation outlives the session it belonged to.
+- Under `prefers-reduced-motion` no moving dot is ever created; the same observations are
+  presented step by step with marks and descriptions. A MOTION-PREFERENCE CHANGE MID-PLAYBACK
+  never stalls playback: the preference listener cancels the in-flight transient animation
+  and, when playback is actively running, reschedules the next step — the queue keeps
+  draining instead of freezing with a stale `playing` flag.
+- The moving dot's geometry is RE-RESOLVED against the current topology on every animation
+  frame. If an endpoint replica departs (or its position becomes unresolvable) mid-flight,
+  the dot is cancelled and the presentation chain is rescheduled against the resolved mark
+  layer — the dot never animates against obsolete coordinates, and no mark is skipped or
+  misdrawn because of it.
+- The test seams `window.GossipGridTestHooks.propStepMs` / `propAnimMs` shorten dwell and dot
+  duration for deterministic, timing-independent playback in the behavioral suite; they
+  affect presentation pacing only, never collection, recording, or observed timestamps.
+
+**Resource bounds and timing limits:**
+
+| Bound | Value | Purpose |
+| --- | --- | --- |
+| PROP_MAX_MARKS | 24 | Bounded rendered-mark layer; evicted marks are counted, never silently lost |
+| PROP_MAX_SNAPSHOT | 200 | Bounded replay snapshot (most-recent window) |
+| PROP_MAX_DEDUP | 256 | Bounded follow-mode presented-key dedup state |
+| PROP_BASE_STEP_MS | 2400 | Default dwell per presented event |
+| PROP_BASE_ANIM_MS | 900 | Default moving-dot duration |
+
+The selected-message and general histories keep their own Stage 3A/3B bounds; playback adds
+no unbounded state and no persistent browser storage.
+
+**Incomplete history, honestly presented:**
+
+- Playback presents only what the bounded histories retain. An empty or partial history never
+  implies the message was never propagated — the same rule as Stage 3A retrieval, restated in
+  the panel.
+- The replay snapshot is the most-recent bounded window: events outside it are counted and
+  named in the progress line ("N older tracked event(s) outside the bounded snapshot"), never
+  silently dropped.
+- Retrieved historical events join SUBSEQUENT replays; they never mutate an active replay or
+  its cursor.
+- Marks for members that have left the topology are skipped on the next render, and the event
+  description remains the honest record of what was observed.
+
+**Test coverage:**
+
+The headless-Chrome behavioral suite was extended from 84 to 97 scenarios by Stage 3C and to
+105 by the Stage 3C playback-correctness corrections (see [testing.md](testing.md)). The 13
+original scenarios cover: follow-mode playback of the recorded story with exact
+representations, directions, dashes, rings, and labels (including the shared-edge fan
+assertion); description honesty for attempt vs ack vs insertion vs duplicate vs failure; the
+other inbound outcomes and the unanimated kinds; unresolved, ambiguous, and inherited
+identities drawing no paths; authority classes staying distinguishable across re-renders;
+submission auto-selection preparing playback; replay pause/restart/speed controls; retrieved
+events joining later replays only; deterministic arrival-independent presentation order;
+bounded state under sustained activity; cancellation on selection change, deselection, and
+document visibility; topology-change mark reconciliation; and reduced-motion presentation
+without a moving dot.
+
+The 8 playback-correctness scenarios cover each corrected defect: numeric chronological
+ordering under variable RFC3339 fractional precision (the lexicographic-comparison defect);
+per-stream sequence preservation under recorder clock regression (the bounded-merge
+guarantee); follow-mode late sequences presented honestly with an explicit note; authority
+context changes reconciling marks, descriptions, and the progress line without a manual
+refresh (no frozen classification); motion-preference changes mid-playback never stalling the
+queue; an endpoint replica departing mid-animation cancelling the dot and continuing the
+presentation; coordinate changes mid-animation re-resolving the path against the current
+topology; and the dense five-replica fixture emphasizing the current event while separating
+overlapping shared-edge labels. The failure-semantics wording correction (sender-observed
+failure, never "delivered nothing") is asserted inside the existing description-honesty
+scenario, and the legend wording is asserted in the representations scenario. The
+visual-acceptance tool gained three propagation captures (light, dark, and the dense
+five-replica acceptance capture) badged as synthetic fixture data.
+
+**Limitations:**
+
+- Not cluster-verified: no propagation animation frame has been observed in a real cluster.
+- Anti-entropy activity is accounted but not animated.
+- No causality or latency is claimed from cross-replica timestamps.
+- Follow-mode presentation lags reality by the polling interval plus collection delay.
+- Replay covers only the bounded snapshot window; older retained events require explicit
+  retrieval (Stage 3A) and then join subsequent replays.
+- Per-replica message counts and convergence evidence remain Stage 3/Stage 4 design scope.
 
 #### Stage 3 — Replication visualization
 

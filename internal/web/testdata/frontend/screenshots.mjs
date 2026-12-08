@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { CDP, findChrome, launchChrome, openPage, sleep } from "./cdp.mjs";
 import {
-  cvFixture, healthy5, localReplica, remoteReplica,
+  CV_IDENTITY_SUFFIX, cvFixture, healthy3, healthy5, localReplica, remoteReplica,
   telEvent, telPage, telReplica, telView,
 } from "./fixtures.mjs";
 
@@ -140,8 +140,8 @@ const telEv = (seq, kind, outcome, extra = {}) => telEvent(Object.assign({
 const telHealthyFixture = () => telView([
   telReplica("gossipgrid-0", telPage(TEL_STREAM, [
     telEv(1, "message_local", "stored", { message_id: TEL_MSG, counts: { inserted: 1 } }),
-    telEv(2, "gossip_delivery", "acked", { peer: "gossipgrid-2.prod.svc.cluster.local", counts: { delivered: 1 } }),
-    telEv(3, "gossip_inbound", "inserted", { peer: "gossipgrid-3.prod.svc.cluster.local", message_id: TEL_MSG }),
+    telEv(2, "gossip_delivery", "acked", { peer: "gossipgrid-2." + CV_IDENTITY_SUFFIX, counts: { delivered: 1 } }),
+    telEv(3, "gossip_inbound", "inserted", { peer: "gossipgrid-3." + CV_IDENTITY_SUFFIX, message_id: TEL_MSG }),
     telEv(4, "antientropy", "partial", { peer: "gossipgrid-1", counts: { inventoried: 40, missing: 2, fetched: 2, inserted: 1 } }),
     telEv(5, "bootstrap", "progress", { counts: { pages_completed: 1, records_retained: 120 } }),
     telEv(6, "lifecycle", "transition", { prev_state: "SYNCING", new_state: "READY", reason: "initial sync complete" }),
@@ -158,12 +158,72 @@ const telHealthyFixture = () => telView([
 // retained history). Used for the compact-summary acceptance captures.
 const telIssuesFixture = () => telView([
   telReplica("gossipgrid-0", telPage(TEL_STREAM, [
-    telEv(8, "gossip_delivery", "failed", { peer: "gossipgrid-4.prod.svc.cluster.local", reason: "peer unreachable" }),
+    telEv(8, "gossip_delivery", "failed", { peer: "gossipgrid-4." + CV_IDENTITY_SUFFIX, reason: "peer unreachable" }),
     telEv(9, "gossip_inbound", "inserted", { peer: "gossipgrid-1", message_id: TEL_MSG }),
     telEv(10, "antientropy", "partial", { peer: "gossipgrid-2", counts: { inventoried: 18, missing: 0, fetched: 3, inserted: 3 } }),
   ], { first_seq: 1, last_seq: 34, count: 34, gap_before_cursor: true, has_more: true }),
     { is_local: true, discovery_state: "local" }),
 ], { authority: TEL_AUTHORITY, partial_aggregation: true, unavailable_count: 1 });
+
+// --- Propagation playback fixture (Milestone 6B Stage 3C) --------------------
+// The same recorded propagation story the behavioral suite verifies, served as
+// a fixed telemetry view: origin storage, an outbound delivery attempt, a
+// confirmed insertion at the receiver, a duplicate reception, a validated
+// acknowledgment, and a failed delivery — across two replica streams. Peer
+// semantics honour the documented producers: gossip_delivery is recorded by
+// the SENDING replica (peer = intended destination), gossip_inbound by the
+// RECEIVING replica (peer = the authenticated immediate sender). All
+// identities are synthetic test data.
+const PROP_STREAM_B = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+
+const propEv = (streamId, seq, ts, kind, outcome, extra = {}) => telEvent(Object.assign({
+  stream_id: streamId,
+  seq,
+  timestamp: ts,
+  kind,
+  outcome,
+  message_id: TEL_MSG,
+}, extra));
+
+const telPropagationFixture = () => telView([
+  telReplica("gossipgrid-0", telPage(TEL_STREAM, [
+    propEv(TEL_STREAM, 1, "2026-12-04T12:00:01Z", "message_local", "stored", { counts: { inserted: 1 } }),
+    propEv(TEL_STREAM, 2, "2026-12-04T12:00:02Z", "gossip_delivery", "attempted", { peer: "gossipgrid-1", attempt: 1 }),
+    propEv(TEL_STREAM, 4, "2026-12-04T12:00:04Z", "gossip_delivery", "acknowledged", { peer: "gossipgrid-1" }),
+    propEv(TEL_STREAM, 6, "2026-12-04T12:00:06Z", "gossip_delivery", "failed", { peer: "gossipgrid-2", attempt: 1, reason: "peer unreachable" }),
+  ], { first_seq: 1, last_seq: 6, count: 6 }), { is_local: true, discovery_state: "local" }),
+  telReplica("gossipgrid-1", telPage(PROP_STREAM_B, [
+    propEv(PROP_STREAM_B, 1, "2026-12-04T12:00:03Z", "gossip_inbound", "inserted", { peer: "gossipgrid-0" }),
+    propEv(PROP_STREAM_B, 2, "2026-12-04T12:00:05Z", "gossip_inbound", "duplicate", { peer: "gossipgrid-0" }),
+  ], { first_seq: 1, last_seq: 2, count: 2 })),
+], { authority: TEL_AUTHORITY });
+
+// Dense five-replica propagation fixture (Stage 3C playback-correction
+// acceptance): numerous attempts, acknowledgments, insertions, and
+// duplicates — four marks on EACH shared edge (the exact dense case whose
+// overlapping attempt/insertion and acknowledgment/duplicate labels the
+// visual review reported), on the healthy 5-replica topology. Fractional
+// timestamps exercise the numeric chronological merge. All identities are
+// synthetic test data.
+const PROP_STREAM_C = "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8";
+
+const telPropagationDenseFixture = () => telView([
+  telReplica("gossipgrid-0", telPage(TEL_STREAM, [
+    propEv(TEL_STREAM, 1, "2026-12-04T12:00:01Z", "message_local", "stored", { counts: { inserted: 1 } }),
+    propEv(TEL_STREAM, 2, "2026-12-04T12:00:02Z", "gossip_delivery", "attempted", { peer: "gossipgrid-1", attempt: 1 }),
+    propEv(TEL_STREAM, 3, "2026-12-04T12:00:03Z", "gossip_delivery", "attempted", { peer: "gossipgrid-2", attempt: 1 }),
+    propEv(TEL_STREAM, 4, "2026-12-04T12:00:04Z", "gossip_delivery", "acknowledged", { peer: "gossipgrid-1" }),
+    propEv(TEL_STREAM, 5, "2026-12-04T12:00:05Z", "gossip_delivery", "acknowledged", { peer: "gossipgrid-2" }),
+  ], { first_seq: 1, last_seq: 5, count: 5 }), { is_local: true, discovery_state: "local" }),
+  telReplica("gossipgrid-1", telPage(PROP_STREAM_B, [
+    propEv(PROP_STREAM_B, 1, "2026-12-04T12:00:02.500Z", "gossip_inbound", "inserted", { peer: "gossipgrid-0" }),
+    propEv(PROP_STREAM_B, 2, "2026-12-04T12:00:04.500Z", "gossip_inbound", "duplicate", { peer: "gossipgrid-0" }),
+  ], { first_seq: 1, last_seq: 2, count: 2 })),
+  telReplica("gossipgrid-2", telPage(PROP_STREAM_C, [
+    propEv(PROP_STREAM_C, 1, "2026-12-04T12:00:03.500Z", "gossip_inbound", "inserted", { peer: "gossipgrid-0" }),
+    propEv(PROP_STREAM_C, 2, "2026-12-04T12:00:05.500Z", "gossip_inbound", "duplicate", { peer: "gossipgrid-0" }),
+  ], { first_seq: 1, last_seq: 2, count: 2 })),
+], { authority: TEL_AUTHORITY });
 
 // --- Stub server (static assets + switchable fixture API) -------------------
 
@@ -273,6 +333,28 @@ async function shot(page, name, description, opts = {}) {
   console.error("captured " + name);
 }
 
+// drivePropagationReplay selects the story message and drives the bounded
+// replay to completion DETERMINISTICALLY (the step() presentation seam, no
+// wall-clock timing): every recorded event is presented and its mark drawn
+// against the current topology, so the capture shows the full animation
+// output — origin storage ring, attempt/insertion/duplicate/ack/failed paths
+// and rings, and their text labels.
+async function drivePropagationReplay(page) {
+  // Deterministic presentation pacing for the capture (never the real
+  // 2400ms/900ms defaults): the frame content is timing-independent.
+  await page.evalJs("window.GossipGridTestHooks = { propStepMs: 1, propAnimMs: 1 };");
+  await page.evalJs("window.GossipGridSelectedHistory.select(" + JSON.stringify(TEL_MSG) + ")");
+  await waitFor(page, "!document.getElementById('prop-panel').hidden", 5000, "propagation panel");
+  await page.evalJs("window.GossipGridPropagation.setMode('replay')");
+  await waitFor(page, "window.GossipGridPropagation.state().mode === 'replay'", 5000, "replay mode");
+  await page.evalJs(
+    "(function(){ window.GossipGridPropagation.pause();" +
+    " for (var i = 0; i < 60; i++) { if (window.GossipGridPropagation.step() === null) break; } })()");
+  await waitFor(page,
+    "document.querySelectorAll('#cv-propagation .cv-prop-mark').length === 6",
+    5000, "six propagation marks drawn");
+}
+
 // --- Main --------------------------------------------------------------------
 
 const chromePath = chromeArg || findChrome();
@@ -322,6 +404,13 @@ try {
         10000, opts.expectRows + " telemetry rows");
     }
     if (opts.extraWait) {
+      // Drive one more telemetry collection round before a resolution-dependent
+      // wait: the first telemetry response can be processed before the cluster
+      // view supplies the membership vocabulary, leaving identity resolution
+      // pending until the next render. One more round re-renders the rows
+      // against the now-complete identity model — the same hardening the
+      // behavioral suite applies against this load-order race.
+      await page.evalJs("window.GossipGridTelemetry.reload()");
       await waitFor(page, opts.extraWait, 10000, opts.extraWaitWhat || opts.extraWait);
     }
     if (opts.selectMessage) {
@@ -420,13 +509,16 @@ try {
       // The telemetry panel sits below the topology, so a viewport-only
       // capture would not show it at all.
       fullPage: true,
-      // The first telemetry response can be processed before the cluster view
-      // supplies the membership vocabulary; wait for the settled render. The
-      // resolved peer is not necessarily the newest row, so every Detail cell
-      // is searched.
+      // The peer is recorded under the server-established alias spelling
+      // (CV_IDENTITY_SUFFIX), so it resolves to its membership identity. The
+      // first telemetry response can be processed before the cluster view
+      // supplies the membership vocabulary; the dashboard drives one more
+      // collection round before this wait so the settled render is observed.
+      // The resolved peer is not necessarily the newest row, so every Detail
+      // cell is searched.
       extraWait: "(function(){ var tds = document.querySelectorAll('#tel-events .tel-detail');" +
         " for (var i = 0; i < tds.length; i++) {" +
-        "  if (tds[i].textContent.indexOf('gossipgrid-2.prod.svc.cluster.local → gossipgrid-2') >= 0) return true; }" +
+        "  if (tds[i].textContent.indexOf('" + "gossipgrid-2." + CV_IDENTITY_SUFFIX + " → gossipgrid-2') >= 0) return true; }" +
         " return false; })()",
       extraWaitWhat: "DNS alias resolution rendered",
     });
@@ -462,6 +554,67 @@ try {
       selectMessage: TEL_MSG,
       fullPage: true,
     });
+
+  // 15. Propagation playback (Stage 3C), LIGHT mode: the full recorded story
+  // drawn on the topology — origin storage ring, outbound delivery attempt,
+  // confirmed insertion, duplicate reception, validated acknowledgment, and
+  // failed delivery — with the playback controls, mode badge, progress,
+  // current-event description, and the compact animation legend. Captured by
+  // driving the bounded replay deterministically (the step() seam), so the
+  // frame content is timing-independent.
+  currentFixture = healthy3();
+  currentTelemetry = telPropagationFixture();
+  await page.navigate(serverUrl + "/");
+  await waitFor(page, "document.querySelectorAll('#cv-nodes .cv-node').length === 3", 10000, "3 nodes");
+  await drivePropagationReplay(page);
+  await injectBadge(page);
+  await shot(page, "15-propagation-full-story.png",
+    "Propagation playback (Stage 3C), light mode: the complete recorded story of one message drawn on the topology — the origin replica's storage ring (gossipgrid-0), an outbound delivery attempt toward gossipgrid-1, a confirmed insertion (sender to receiver, solid ring), a duplicate reception (hollow dashed ring — already present, no new storage), a validated acknowledgment, and a failed delivery toward gossipgrid-2 — together with the playback controls (Follow/Replay, Play/Pause, Restart, speed), the FOLLOW/REPLAY mode badge, the playback progress and current-event description, and the compact animation legend. Every representation is colour PLUS a text label and a distinct shape/dash pattern. SYNTHETIC FIXTURE DATA.",
+    { fullPage: true });
+
+  // 16. Propagation playback, DARK mode: the same full story in the dark
+  // palette. The two dimmest mark colours (duplicate slate, expired stone)
+  // are lightened for dark-canvas contrast; shapes, dashes, and labels keep
+  // every distinction.
+  await cdp.send("Emulation.setEmulatedMedia", { features: DARK }, page.sessionId);
+  currentFixture = healthy3();
+  currentTelemetry = telPropagationFixture();
+  await page.navigate(serverUrl + "/");
+  await waitFor(page, "document.querySelectorAll('#cv-nodes .cv-node').length === 3", 10000, "3 nodes");
+  await drivePropagationReplay(page);
+  await injectBadge(page);
+  await shot(page, "16-propagation-dark.png",
+    "Propagation playback (Stage 3C), dark mode: the same complete recorded story and playback interface in the dark palette — the topology marks, controls, mode badge, progress, current-event description, and legend remain legible, with the duplicate/expired mark colours lightened for the dark canvas while shapes, dashes, and labels keep every distinction. SYNTHETIC FIXTURE DATA.",
+    { fullPage: true });
+  await cdp.send("Emulation.setEmulatedMedia", { features: LIGHT }, page.sessionId);
+
+  // 17. Propagation playback DENSITY acceptance (Stage 3C): the dense
+  // five-replica fixture — four marks on EACH shared edge (two deliveries
+  // toward gossipgrid-1 and gossipgrid-2, each with its insertion and
+  // duplicate) — the exact dense case whose overlapping attempt/insertion and
+  // acknowledgment/duplicate labels the visual review reported. The capture
+  // must show the label staggering (fan arcs bowed apart) and the current-
+  // event emphasis (the presented mark at full opacity, accumulated marks
+  // receded). Fractional timestamps exercise the numeric chronological merge.
+  currentFixture = healthy5();
+  currentTelemetry = telPropagationDenseFixture();
+  await page.navigate(serverUrl + "/");
+  await waitFor(page, "document.querySelectorAll('#cv-nodes .cv-node').length === 5", 10000, "5 nodes");
+  await page.evalJs("window.GossipGridTestHooks = { propStepMs: 1, propAnimMs: 1 };");
+  await page.evalJs("window.GossipGridSelectedHistory.select(" + JSON.stringify(TEL_MSG) + ")");
+  await waitFor(page, "!document.getElementById('prop-panel').hidden", 5000, "propagation panel");
+  await page.evalJs("window.GossipGridPropagation.setMode('replay')");
+  await waitFor(page, "window.GossipGridPropagation.state().mode === 'replay'", 5000, "replay mode");
+  await page.evalJs(
+    "(function(){ window.GossipGridPropagation.pause();" +
+    " for (var i = 0; i < 60; i++) { if (window.GossipGridPropagation.step() === null) break; } })()");
+  await waitFor(page,
+    "document.querySelectorAll('#cv-propagation .cv-prop-mark').length === 9",
+    5000, "nine propagation marks drawn");
+  await injectBadge(page);
+  await shot(page, "17-propagation-dense-5replica.png",
+    "Propagation playback (Stage 3C), dense five-replica acceptance capture: the complete recorded story of one message on the healthy 5-replica topology — the origin replica's storage ring (gossipgrid-0), two outbound delivery attempts (toward gossipgrid-1 and gossipgrid-2), each with its confirmed insertion and duplicate reception (four marks on each shared edge), plus two validated acknowledgments — with the playback controls, mode badge, progress, current-event description, and legend. The last presented mark is emphasized at full opacity while accumulated marks recede, and the shared-edge labels are staggered along their fan arcs so the dense case remains readable. SYNTHETIC FIXTURE DATA.",
+    { fullPage: true });
 } finally {
   cdp.close();
   await cleanup();

@@ -195,14 +195,38 @@ The Stage 2 telemetry foundation is covered at four layers:
   preservation across membership change, display-only identity resolution, honest
   unresolvable-identity reporting, presentation-only category filtering, the compact
   collection-failure disclosure, persistent collection-failure visibility, and unchanged
-  selected-message retrieval under filtering), and now to 84 with the Stage 3B
+  selected-message retrieval under filtering), to 84 with the Stage 3B
   identity-resolution correction: an identity resolves ONLY from an exact membership
   identity or an alias the server explicitly established, so an identical Pod name in an
   unrelated namespace or under an arbitrary DNS suffix stays unresolved instead of being
   merged, missing alias information is never reconstructed, ambiguous alias information is
   reported rather than guessed, inherited `Object.prototype` keys (`constructor`,
   `__proto__`) are not membership identities, and a departed member's alias stops
-  resolving. Scenarios include: confirmed-message display
+  resolving, to 97 with the Stage 3C animated message propagation: recorded
+  selected-message events drive the SVG propagation animation with the correct
+  per-event representations (origin storage, outbound attempt, validated
+  acknowledgment, confirmed insertion, duplicate reception, failed delivery, conflict,
+  expired), an attempt/acknowledgment/duplicate never implying a confirmed new
+  insertion, identity- and authority-correct endpoint resolution (ambiguous,
+  unresolved, departed, and inherited-key identities draw no paths and never invent
+  nodes), bounded playback state with explicit skip/eviction accounting, deterministic
+  arrival-independent per-stream ordering with live dedup, replay/pause/restart/speed
+  controls over a bounded snapshot that retrieval and later collection extend only for
+  subsequent replays, cancellation on selection change, deselection, and hidden
+  documents, topology-change mark reconciliation, a meaningful reduced-motion
+  presentation, and marks sharing an undirected edge fanning into distinct quadratic
+  arcs (a legibility defect found during visual inspection of the captured animation
+  frames, now pinned by assertion), and now to 105 with the Stage 3C playback-correctness
+  corrections: numeric chronological ordering under variable RFC3339 fractional precision
+  via a bounded merge of per-stream sequence-ordered groups (recorder clock regression
+  cannot invert a stream's internal order), authority classification re-derived from the
+  immutable recorded context on every render instead of frozen at presentation time, late
+  follow-mode sequences explicitly labelled as late arrivals, motion-preference changes
+  mid-playback never stalling the presentation queue, mid-animation endpoint departure and
+  coordinate changes cancelling or re-resolving the moving dot instead of animating against
+  obsolete geometry, sender-observed failure wording (a transport error never claimed to mean
+  the receiver stored nothing), and the dense five-replica fixture emphasizing the current
+  event while separating overlapping shared-edge labels. Scenarios include: confirmed-message display
   after a 201 (pill badge, input cleared,
   telemetry filter focused on the new message ID), confirmed rows surviving server lists that
   lack them and ID-deduplicated merges, the pending submission guard, ambiguous
@@ -373,7 +397,7 @@ The two CI systems map the `make qa` constituent checks onto their execution mod
 | `static-checks` | `fmt-check`, `vet`, `lint`, `security` (gosec), `security-deps` (govulncheck), `docs-lint`, `diagrams-check`, `helm-lint`, `deploy-checks` |
 | `go-tests` | `test` (browser suite explicitly skipped via `GOSSIPGRID_SKIP_BROWSER_TESTS=1`) |
 | `go-tests-race` | `test-race` (browser suite explicitly skipped) |
-| `browser-tests` | `test-browser` — the **required** frontend behavioral gate: Node.js (pinned `actions/setup-node`) and Chrome are provisioned/verified explicitly; `GOSSIPGRID_REQUIRE_BROWSER_TESTS=1` turns every prerequisite, launch, results, and scenario failure into a hard failure; `-count=1` forces a **fresh** execution (a cached result from an earlier run is never accepted as the gate); result-set completeness is validated — the results must contain exactly the 84 harness-defined scenarios with unique nonempty names, so a truncated results file holding only successful scenarios fails |
+| `browser-tests` | `test-browser` — the **required** frontend behavioral gate: Node.js (pinned `actions/setup-node`) and Chrome are provisioned/verified explicitly; `GOSSIPGRID_REQUIRE_BROWSER_TESTS=1` turns every prerequisite, launch, results, and scenario failure into a hard failure; `-count=1` forces a **fresh** execution (a cached result from an earlier run is never accepted as the gate); result-set completeness is validated — the results must contain exactly the 105 harness-defined scenarios with unique nonempty names, so a truncated results file holding only successful scenarios fails |
 | `tools` | `test-evidence`, `test-version-injection`, `test-deploy-pipefail`, `test-coverage-makexpansion` |
 | `build` (gated on all five) | `build` |
 
@@ -391,7 +415,7 @@ reason when Node.js ≥ 22 or Chrome is absent, so backend developers need neith
 same pipeline). Setting both required and skip is a contradiction and fails. The `make test-browser`
 invocation passes `-count=1`, so the required gate always executes a **fresh** run (a cached result
 is never accepted). Result-set **completeness** is validated in every mode: the harness results must
-contain exactly the 84 harness-defined scenarios with unique nonempty names, so a truncated results
+contain exactly the 105 harness-defined scenarios with unique nonempty names, so a truncated results
 file holding only successful scenarios fails (`TestBrowserScenarioResultValidation` pins the
 validation rules).
 
