@@ -350,7 +350,32 @@
     li.appendChild(idEl);
     li.appendChild(bodyEl);
     li.appendChild(metaEl);
+    // Stage 3C.1: selecting a message from the Messages tab gives VISIBLE
+    // feedback and convenient navigation — the selected row is highlighted
+    // and marked, and an explicit button jumps to the Live view's propagation
+    // playback (where the selected-message summary also appears).
+    if (selMsgState.messageId && selMsgState.messageId === m.id) {
+      li.classList.add("msg-selected-row");
+      idEl.setAttribute("aria-current", "true");
+      idEl.setAttribute("aria-label", "Selected message " + m.id + " for propagation history");
+      var viewBtn = document.createElement("button");
+      viewBtn.type = "button";
+      viewBtn.className = "btn btn-secondary msg-view-live";
+      viewBtn.textContent = "View propagation in Live";
+      viewBtn.title = "Show this message's propagation playback in the Live view";
+      viewBtn.addEventListener("click", function () { switchTab("live"); });
+      li.appendChild(viewBtn);
+    }
     return li;
+  }
+
+  // renderMessageListFromState re-renders the message list from the last
+  // server data (Stage 3C.1): selection changes must update the visible
+  // selected-row feedback without requiring a new server round-trip.
+  function renderMessageListFromState() {
+    var d = msgState.lastServerData;
+    if (!d) return;
+    renderMessageList(d.messages || [], d.total);
   }
 
   function formatTime(s) {
@@ -1216,6 +1241,17 @@
     svg.setAttribute("viewBox", cvState.viewX + " " + cvState.viewY + " " + cvState.viewW + " " + cvState.viewH);
   }
 
+  // cvReconcileViewport re-applies the preserved view transform when the
+  // topology becomes visible again (returning to the Live tab or scrolling
+  // back into view) — Stage 3C.1 geometry reconciliation. Node positions are
+  // a pure function of membership and the user's zoom/pan is deliberately
+  // PRESERVED (never re-fit — topology zoom and pan survive tab changes), so
+  // reconciliation only guarantees the drawing matches the preserved state
+  // and the container's real geometry.
+  function cvReconcileViewport() {
+    cvApplyViewTransform();
+  }
+
   function cvSelectNode(rv) {
     cvState.selected = rv.identity;
     cvRenderDetail(rv);
@@ -1494,13 +1530,37 @@
     cvApplyViewTransform();
   }
 
-  // cvInitPolling implements the polling lifecycle: polling runs only when
-  // auto-refresh is checked, the document is visible, and the cluster view
-  // is in the viewport. It never polls uncontrolled in the background.
+  // cvInitPolling implements the polling lifecycle. Stage 3C.1 correction:
+  // ONE coordinated loop serves the whole dashboard. The cluster view is
+  // polled only while its topology is actually visible (Live tab active and
+  // in the viewport) — the existing bounded request coordination is
+  // preserved. While the TELEMETRY tab is active and the topology is not
+  // visible, the SAME loop (one timer — schedule() always clears any
+  // existing timer before arming a new one, never a second loop) keeps
+  // telemetry meaningfully refreshed. Every fetch stays bounded by the
+  // existing per-subsystem overlap guards (cvState.requesting,
+  // telState.requesting, and the shared request-ownership slot).
   function cvInitPolling() {
     var autoEl = document.getElementById("cv-auto");
+    function topologyVisible() {
+      return !document.hidden && cvState.inView && activeTab === "live";
+    }
+    function telemetryTabVisible() {
+      return !document.hidden && activeTab === "telemetry" && !cvState.inView;
+    }
     function pollingAllowed() {
-      return !!(autoEl && autoEl.checked) && !document.hidden && cvState.inView;
+      return !!(autoEl && autoEl.checked) && (topologyVisible() || telemetryTabVisible());
+    }
+    function pollNow() {
+      if (topologyVisible()) {
+        // The cluster-view fetch piggybacks the telemetry refresh (the
+        // established single-lifecycle behavior).
+        if (!cvState.requesting) cvLoadClusterView();
+      } else {
+        // Telemetry-only refresh while the Telemetry tab is active: bounded
+        // by telLoadTelemetry's own overlap guard and ownership slot.
+        telLoadTelemetry();
+      }
     }
     function schedule() {
       if (cvState.pollTimer) {
@@ -1509,15 +1569,21 @@
       }
       if (!pollingAllowed()) return;
       cvState.pollTimer = setTimeout(function () {
-        cvLoadClusterView();
+        cvState.pollTimer = null;
+        if (!pollingAllowed()) return; // re-check: visibility may have changed
+        pollNow();
         schedule();
       }, CV_POLL_MS);
     }
     function resume() {
       if (!pollingAllowed()) return;
-      if (!cvState.requesting) cvLoadClusterView();
+      pollNow();
       schedule();
     }
+    // Exposed so switchTab can re-arm (or clear) the single loop on tab
+    // change without creating a second timer.
+    cvState.pollResume = resume;
+    cvState.pollSchedule = schedule;
     if (autoEl) {
       autoEl.addEventListener("change", function () {
         if (autoEl.checked) { resume(); } else { schedule(); }
@@ -1541,7 +1607,17 @@
         // Stage 3C: leaving the viewport cancels obsolete animations the
         // same way hiding the tab does.
         if (!cvState.inView) propSuspend("topology left the view");
-        if (cvState.inView) { resume(); } else { schedule(); }
+        if (cvState.inView) {
+          // Stage 3C.1: reconciling the preserved viewport geometry against
+          // the now-visible SVG, and resuming playback presentation that
+          // was deferred while Live was hidden (never an explicitly paused
+          // session — pause reasons are not silently cleared).
+          cvReconcileViewport();
+          propResumeDeferred();
+          resume();
+        } else {
+          schedule();
+        }
       });
       obs.observe(container);
     }
@@ -2730,6 +2806,10 @@
     // Update the UI.
     telRenderSelectedMessage();
     telRenderEvents();
+    // Stage 3C.1: update the Live view's selected-message panel and the
+    // Messages tab's selected-row feedback.
+    updateLiveSelectedPanel();
+    renderMessageListFromState();
   }
 
   // selMsgDeselect clears the selected-message state and returns to
@@ -2758,6 +2838,10 @@
     }
     telRenderSelectedMessage();
     telRenderEvents();
+    // Stage 3C.1: update the Live view's selected-message panel and the
+    // Messages tab's selected-row feedback.
+    updateLiveSelectedPanel();
+    renderMessageListFromState();
   }
 
   // selMsgInsertEvent is the SINGLE bounded insertion+eviction helper shared
@@ -2817,6 +2901,23 @@
     }
     selMsgState.retrieving = false;
     releaseTelRequestOwnership("history");
+  }
+
+  // updateLiveSelectedPanel updates the Live view's compact selected-message
+  // panel (Stage 3C.1). Shows the selected message ID and provides quick
+  // navigation to the detailed telemetry in the Telemetry tab. Hidden when
+  // no message is selected.
+  function updateLiveSelectedPanel() {
+    var panel = document.getElementById("live-selected-panel");
+    var idEl = document.getElementById("live-selected-id");
+    if (!panel || !idEl) return;
+    if (!selMsgState.messageId) {
+      panel.hidden = true;
+      idEl.textContent = "";
+      return;
+    }
+    panel.hidden = false;
+    idEl.textContent = selMsgState.messageId;
   }
 
   // selMsgNewSession creates a FRESH bounded retrieval session: a fixed
@@ -4378,6 +4479,11 @@
   // step() seam) it presents the final state synchronously and schedules
   // nothing.
   function propPresentNext(animated) {
+    // Stage 3C.1: AUTOMATIC (animated) presentation requires a visible Live
+    // view — it never runs where the user cannot see it. The deterministic
+    // step() seam (animated=false) is an explicit presentation contract and
+    // is unaffected.
+    if (animated && !propLiveVisible()) return null;
     var entry = propTakeNext();
     if (!entry) return null;
     if (!propPresent(entry)) {
@@ -4509,6 +4615,14 @@
       propRenderProgress();
       return;
     }
+    // Stage 3C.1: never present invisibly — when the Live view is not
+    // actually showing, observations stay in the BOUNDED queue and
+    // presentation resumes when Live becomes visible (propResumeDeferred
+    // via switchTab / the IntersectionObserver).
+    if (!propLiveVisible()) {
+      propRenderProgress();
+      return;
+    }
     if (propState.mode === "replay" && propState.cursor >= propState.snapshot.length) {
       propState.playing = false;
       propState.pauseReason = "replay-complete";
@@ -4540,8 +4654,17 @@
     var playBtn = document.getElementById("prop-play");
     var restartBtn = document.getElementById("prop-restart");
     var speedSel = document.getElementById("prop-speed");
-    if (followBtn) followBtn.setAttribute("aria-pressed", propState.mode === "follow" ? "true" : "false");
-    if (replayBtn) replayBtn.setAttribute("aria-pressed", propState.mode === "replay" ? "true" : "false");
+    // Stage 3C.1: mode, play, and restart all require a selected message —
+    // they are DISABLED (not hidden) until one is selected. The speed control
+    // stays enabled: playback speed can be configured before submission.
+    if (followBtn) {
+      followBtn.disabled = !propState.active;
+      followBtn.setAttribute("aria-pressed", propState.mode === "follow" ? "true" : "false");
+    }
+    if (replayBtn) {
+      replayBtn.disabled = !propState.active;
+      replayBtn.setAttribute("aria-pressed", propState.mode === "replay" ? "true" : "false");
+    }
     if (playBtn) {
       playBtn.textContent = propState.playing ? "Pause" : "Play";
       playBtn.disabled = !propState.active;
@@ -4558,7 +4681,11 @@
     var curEl = document.getElementById("prop-current");
     if (el) {
       var parts = [];
-      if (propState.mode === "replay") {
+      if (!propState.active) {
+        // Honest idle state (Stage 3C.1): the panel stays visible before any
+        // message is selected; the progress line says exactly that.
+        parts.push("No message selected — playback inactive");
+      } else if (propState.mode === "replay") {
         parts.push("Replay — event " + Math.min(propState.cursor, propState.snapshot.length) +
           " of " + propState.snapshot.length + " (bounded snapshot)");
         if (propState.snapshotSkipped > 0) {
@@ -4569,15 +4696,17 @@
       } else {
         parts.push("Follow — observation-driven playback of newly collected events");
       }
-      parts.push(propState.presentedCount + " presented");
-      if (propState.mode === "follow" && propState.queue.length > 0) {
+      if (propState.active) parts.push(propState.presentedCount + " presented");
+      if (propState.mode === "follow" && propState.active && propState.queue.length > 0) {
         parts.push(propState.queue.length + " queued");
       }
       if (propState.mode === "follow" && propState.queueSkipped > 0) {
         parts.push(propState.queueSkipped + " queued event(s) skipped — bounded playback queue " +
           "(cap " + PROP_MAX_QUEUE + ")");
       }
-      if (!propState.playing && propState.pauseReason === "replay-complete") {
+      if (!propState.active) {
+        // no pause suffix in the idle state
+      } else if (!propState.playing && propState.pauseReason === "replay-complete") {
         parts.push("replay complete");
       } else if (!propState.playing) {
         parts.push("paused" + (propState.pauseReason && propState.pauseReason !== "paused"
@@ -4586,10 +4715,10 @@
       el.textContent = parts.join(" · ");
     }
     if (curEl) {
-      if (propState.currentText) {
+      if (!propState.active) {
+        curEl.textContent = "Submit a message or select one in Messages to begin propagation playback. Speed can be configured now; controls that require a selection are disabled.";
+      } else if (propState.currentText) {
         curEl.textContent = propState.currentText;
-      } else if (!propState.active) {
-        curEl.textContent = "";
       } else if (propState.mode === "follow") {
         curEl.textContent = "Waiting for newly collected observations for this message.";
       } else if (propState.snapshot.length === 0) {
@@ -4603,17 +4732,31 @@
   function propRender() {
     var panel = document.getElementById("prop-panel");
     if (!panel) return;
-    panel.hidden = !propState.active;
+    // Stage 3C.1 correction: the playback panel is ALWAYS visible in the Live
+    // tab — playback controls remain visible before any message is selected
+    // (this supersedes the earlier hide-the-panel-when-inactive behavior).
+    // Controls that require a selected message are disabled; the speed
+    // control stays visible and configurable.
+    panel.hidden = false;
+    var titleEl = document.getElementById("prop-title");
+    var badge = document.getElementById("prop-mode-badge");
     if (!propState.active) {
+      if (titleEl) {
+        titleEl.textContent = "Propagation playback";
+        titleEl.title = "";
+      }
+      if (badge) {
+        badge.textContent = "NO MESSAGE SELECTED";
+        badge.className = "prop-mode-badge";
+      }
+      propRenderControls();
       propRenderProgress();
       return;
     }
-    var titleEl = document.getElementById("prop-title");
     if (titleEl) {
       titleEl.textContent = "Propagation playback — message " + propShortId(selMsgState.messageId);
       titleEl.title = selMsgState.messageId;
     }
-    var badge = document.getElementById("prop-mode-badge");
     if (badge) {
       badge.textContent = propState.mode === "replay" ?
         "REPLAY — historical snapshot" : "FOLLOW — new observations";
@@ -4740,6 +4883,32 @@
     propState.playing = false;
     propState.pauseReason = reason;
     propRender();
+  }
+
+  // propLiveVisible reports whether the Live view is actually showing. The
+  // automatic presentation chain (dwell timers and moving dots) must NEVER
+  // run where the user cannot see it: selecting a message while Live is
+  // hidden still COLLECTS bounded observations, but their presentation is
+  // deferred until Live becomes visible again (propResumeDeferred).
+  function propLiveVisible() {
+    return activeTab === "live" && !document.hidden;
+  }
+
+  // propResumeDeferred resumes presentation of work queued while Live was
+  // hidden. It acts ONLY on a session that is active, playing, and NOT
+  // explicitly paused: the established "playback never silently auto-resumes"
+  // rule is preserved (a pause or suspend reason is never silently cleared —
+  // Play resumes explicitly). Bounded queue/snapshot state means the deferred
+  // observations are still presented when the user returns to Live.
+  function propResumeDeferred() {
+    if (!propState.active || !propState.playing || propState.pauseReason) return;
+    if (propState.timer !== null || propState.raf !== null) return;
+    if (!propLiveVisible()) return;
+    var pending = propState.mode === "replay"
+      ? propState.cursor < propState.snapshot.length
+      : propState.queue.length > 0;
+    if (!pending) return;
+    propScheduleNext();
   }
 
   // propAuthorityEqual compares two authority contexts by the fields the
@@ -5213,6 +5382,117 @@
     }
   };
 
+  // --- Tab navigation (Stage 3C.1) -------------------------------------------
+  //
+  // Four accessible tabs: Live, Messages, Telemetry, Diagnostics.
+  // Tab switching preserves ALL application state: selections, drafts, telemetry
+  // histories, playback preferences, topology viewport. No framework, no routing
+  // dependency — pure native HTML, CSS, JavaScript.
+  //
+  // State preservation mechanism: DOM elements in inactive panels are hidden with
+  // CSS (display:none via .tab-panel), NOT removed from the DOM. This preserves:
+  //   - Selected message and selected replica (cvState.selected, selMsgState.messageId)
+  //   - Unsubmitted message text (textarea.value)
+  //   - Telemetry histories, retrieval sessions, filters, and cursors (telState, selMsgState)
+  //   - Playback speed and mode (propState)
+  //   - Topology zoom and pan (cvState.viewX, viewY, viewW, viewH)
+  //   - Authentication and session renewal (unchanged; cookie polling continues)
+  //
+  // Animation rendering is paused while the Live tab is hidden to avoid unnecessary
+  // work, but playback STATE and collection HISTORY are preserved. Topology geometry
+  // remains valid when returning to Live because node positions are a pure function
+  // of membership (identity-sorted order and count), not of visibility or viewport.
+
+  var activeTab = "live";
+
+  function switchTab(tabName) {
+    if (tabName === activeTab) return;
+    var leavingLive = activeTab === "live" && tabName !== "live";
+
+    // Update tab button states and ARIA attributes.
+    var tabs = document.querySelectorAll(".tab");
+    tabs.forEach(function (tab) {
+      var isActive = tab.id === "tab-btn-" + tabName;
+      tab.classList.toggle("active", isActive);
+      tab.setAttribute("aria-selected", isActive ? "true" : "false");
+      tab.setAttribute("tabindex", isActive ? "0" : "-1");
+    });
+
+    // Update panel visibility. Panels are NOT recreated or destroyed — they are
+    // simply hidden/shown via the active class, preserving all DOM state.
+    var panels = document.querySelectorAll(".tab-panel");
+    panels.forEach(function (panel) {
+      var isActive = panel.id === "tab-" + tabName;
+      panel.classList.toggle("active", isActive);
+      if (isActive) {
+        panel.removeAttribute("hidden");
+      } else {
+        panel.setAttribute("hidden", "");
+      }
+    });
+
+    activeTab = tabName;
+
+    // Stage 3C.1 lifecycle coordination:
+    // - Leaving Live synchronously cancels obsolete animation work (the
+    //   IntersectionObserver does the same asynchronously; the synchronous
+    //   call closes the one-frame gap and the playback visibility guard in
+    //   propScheduleNext/propPresentNext blocks any presentation meanwhile).
+    if (leavingLive) {
+      propSuspend("Live view hidden");
+    }
+    // - Re-arm (or clear) the SINGLE coordinated polling loop for the new
+    //   tab. schedule() always clears any existing timer first, so tab
+    //   changes can never create a second polling loop.
+    if (cvState.pollSchedule) cvState.pollSchedule();
+    if (tabName === "telemetry") {
+      // Refresh telemetry immediately on entering the tab — one bounded
+      // fetch through the existing overlap/ownership guards (not a second
+      // loop); the periodic loop then keeps it meaningfully refreshed.
+      telLoadTelemetry();
+    }
+    if (tabName === "live") {
+      // Reconcile the preserved topology geometry against the now-visible
+      // SVG, and resume any playback deferred while Live was hidden (only
+      // for sessions that were not explicitly paused).
+      cvReconcileViewport();
+      propResumeDeferred();
+    }
+  }
+
+  function initTabs() {
+    var tabs = document.querySelectorAll(".tab");
+    tabs.forEach(function (tab) {
+      tab.addEventListener("click", function () {
+        var tabName = tab.id.replace("tab-btn-", "");
+        switchTab(tabName);
+      });
+      tab.addEventListener("keydown", function (e) {
+        var tabsArr = Array.from(tabs);
+        var idx = tabsArr.indexOf(tab);
+        if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+          e.preventDefault();
+          var next = tabsArr[(idx + 1) % tabsArr.length];
+          next.focus();
+          next.click();
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+          e.preventDefault();
+          var prev = tabsArr[(idx - 1 + tabsArr.length) % tabsArr.length];
+          prev.focus();
+          prev.click();
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          tabsArr[0].focus();
+          tabsArr[0].click();
+        } else if (e.key === "End") {
+          e.preventDefault();
+          tabsArr[tabsArr.length - 1].focus();
+          tabsArr[tabsArr.length - 1].click();
+        }
+      });
+    });
+  }
+
   // --- Init ---
 
   function init() {
@@ -5225,6 +5505,28 @@
     if (msgForm) msgForm.addEventListener("submit", function (e) { e.preventDefault(); submitMessage(); });
     var refresh = document.getElementById("msg-refresh");
     if (refresh) refresh.addEventListener("click", loadMessages);
+
+    // Stage 3C.1: wire the live-view selected-message panel controls.
+    var viewTelBtn = document.getElementById("live-view-telemetry");
+    if (viewTelBtn) {
+      viewTelBtn.addEventListener("click", function () {
+        if (selMsgState.messageId) {
+          // Navigate to Telemetry tab and ensure the selected message is visible.
+          switchTab("telemetry");
+          setTelemetryFilter(selMsgState.messageId);
+        }
+      });
+    }
+    var deselectBtn = document.getElementById("live-deselect");
+    if (deselectBtn) {
+      deselectBtn.addEventListener("click", function () {
+        selMsgDeselect();
+      });
+    }
+
+    // Initialize tab navigation (Stage 3C.1).
+    initTabs();
+
     loadMessages();
     loadDiagnostics();
     setInterval(loadDiagnostics, DIAG_POLL_MS);

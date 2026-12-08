@@ -18,244 +18,271 @@
 
     <div class="banner" id="banner"></div>
 
-    <!-- Cluster View (Milestone 6B Stage 1) -->
-    <div class="panel cluster-view-panel">
-      <div class="cluster-view-header">
-        <h2>Cluster Topology</h2>
-        <div class="cluster-view-controls">
-          <button type="button" id="cv-refresh" class="btn btn-secondary">Refresh</button>
-          <label class="cv-auto-label">
-            <input type="checkbox" id="cv-auto" checked>
-            <span>Auto (15s)</span>
-          </label>
-          <button type="button" id="cv-zoom-out" class="btn btn-secondary" aria-label="Zoom out" title="Zoom out">−</button>
-          <button type="button" id="cv-zoom-in" class="btn btn-secondary" aria-label="Zoom in" title="Zoom in">+</button>
-          <button type="button" id="cv-fit" class="btn btn-secondary" title="Fit the diagram to the current membership">Fit view</button>
-        </div>
-      </div>
-      <div class="cluster-view-summary" id="cv-summary">
-        <span class="cv-summary-item" id="cv-observer">Observer: …</span>
-        <span class="cv-summary-item" id="cv-epoch">Epoch: …</span>
-        <span class="cv-summary-item" id="cv-discovery">Discovery: …</span>
-        <span class="cv-summary-item" id="cv-counts">…</span>
-        <span class="cv-summary-item" id="cv-aggregated-at">Aggregated: …</span>
-        <span class="cv-summary-item cv-partial" id="cv-partial" hidden>⚠ Partial</span>
-        <span class="cv-summary-item cv-stale" id="cv-stale" hidden>⚠ Stale</span>
-      </div>
-      <div class="cv-warning" id="cv-warning" hidden></div>
-      <div class="cluster-view-body">
-        <div class="cluster-topology-container" id="cv-topology-container">
-          <!-- Layer order is significant: observation edges and the observer
-               marker are drawn UNDER the nodes so nodes stay visually
-               dominant. Stage 3C propagation marks and animation dots sit
-               ABOVE the observation edges (visually distinct from them) but
-               BELOW the observer marker and nodes (node state, readiness, and
-               observer indicators are never obscured by the animation). -->
-          <svg id="cv-topology" role="img" aria-label="Cluster topology diagram"
-               viewBox="0 0 800 400" preserveAspectRatio="xMidYMid meet">
-            <g id="cv-edges"></g>
-            <g id="cv-propagation"></g>
-            <g id="cv-prop-dots"></g>
-            <g id="cv-observer-marks"></g>
-            <g id="cv-nodes"></g>
-          </svg>
-          <div class="cv-topology-overlay" id="cv-topology-overlay" hidden>
-            <span id="cv-overlay-text">Loading…</span>
+    <!-- Tabbed interface (Stage 3C.1): four accessible tabs.
+         Live is the default view after login. Tab switching preserves all
+         application state — selections, drafts, telemetry histories, playback
+         preferences, and topology viewport. No framework, no routing dependency. -->
+    <div class="tabs" role="tablist" aria-label="Dashboard navigation">
+      <button class="tab btn active" role="tab" aria-selected="true" aria-controls="tab-live" id="tab-btn-live" tabindex="0">Live</button>
+      <button class="tab btn" role="tab" aria-selected="false" aria-controls="tab-messages" id="tab-btn-messages" tabindex="-1">Messages</button>
+      <button class="tab btn" role="tab" aria-selected="false" aria-controls="tab-telemetry" id="tab-btn-telemetry" tabindex="-1">Telemetry</button>
+      <button class="tab btn" role="tab" aria-selected="false" aria-controls="tab-diagnostics" id="tab-btn-diagnostics" tabindex="-1">Diagnostics</button>
+    </div>
+
+    <!-- Live tab (default): topology, composer, selected-message summary, playback controls, and selected-replica details.
+         Layout: topology on the left (wide), composer and selected-message info on the right (compact).
+         At 1280x900 desktop viewport: all three simultaneously visible without scrolling. -->
+    <div class="tab-panel active" id="tab-live" role="tabpanel" aria-labelledby="tab-btn-live">
+      <!-- Live view layout: two-column grid on desktop, single-column stack on narrow screens.
+           Left: topology (primary). Right: compact composer + selected-message summary.
+           Both columns share the same vertical space to avoid scrolling at 1280x900. -->
+      <div class="live-layout">
+        <!-- Left column: topology and playback -->
+        <div class="live-left">
+          <!-- Cluster View (Milestone 6B Stage 1) -->
+          <div class="panel cluster-view-panel">
+            <div class="cluster-view-header">
+              <h2>Cluster Topology</h2>
+              <div class="cluster-view-controls">
+                <button type="button" id="cv-refresh" class="btn btn-secondary">Refresh</button>
+                <label class="cv-auto-label">
+                  <input type="checkbox" id="cv-auto" checked>
+                  <span>Auto (15s)</span>
+                </label>
+                <button type="button" id="cv-zoom-out" class="btn btn-secondary" aria-label="Zoom out" title="Zoom out">−</button>
+                <button type="button" id="cv-zoom-in" class="btn btn-secondary" aria-label="Zoom in" title="Zoom in">+</button>
+                <button type="button" id="cv-fit" class="btn btn-secondary" title="Fit the diagram to the current membership">Fit view</button>
+              </div>
+            </div>
+            <div class="cluster-view-summary" id="cv-summary">
+              <span class="cv-summary-item" id="cv-observer">Observer: …</span>
+              <span class="cv-summary-item" id="cv-epoch">Epoch: …</span>
+              <span class="cv-summary-item" id="cv-discovery">Discovery: …</span>
+              <span class="cv-summary-item" id="cv-counts">…</span>
+              <span class="cv-summary-item" id="cv-aggregated-at">Aggregated: …</span>
+              <span class="cv-summary-item cv-partial" id="cv-partial" hidden>⚠ Partial</span>
+              <span class="cv-summary-item cv-stale" id="cv-stale" hidden>⚠ Stale</span>
+            </div>
+            <div class="cv-warning" id="cv-warning" hidden></div>
+            <!-- The topology is a direct child of the Live left column (Stage 3C.1
+                 correction): the former nested topology/detail grid is removed and
+                 replica details live in the right column beneath the composer and
+                 selected-message summary, keeping the left column compact enough
+                 that topology AND playback controls stay visible at 1280x900. -->
+            <div class="cluster-topology-container" id="cv-topology-container">
+              <!-- Layer order is significant: observation edges and the observer
+                   marker are drawn UNDER the nodes so nodes stay visually
+                   dominant. Stage 3C propagation marks and animation dots sit
+                   ABOVE the observation edges (visually distinct from them) but
+                   BELOW the observer marker and nodes (node state, readiness, and
+                   observer indicators are never obscured by the animation). -->
+              <svg id="cv-topology" role="img" aria-label="Cluster topology diagram"
+                   viewBox="0 0 800 400" preserveAspectRatio="xMidYMid meet">
+                <g id="cv-edges"></g>
+                <g id="cv-propagation"></g>
+                <g id="cv-prop-dots"></g>
+                <g id="cv-observer-marks"></g>
+                <g id="cv-nodes"></g>
+              </svg>
+              <div class="cv-topology-overlay" id="cv-topology-overlay" hidden>
+                <span id="cv-overlay-text">Loading…</span>
+              </div>
+            </div>
+            <!-- Lengthy explanation and legend moved into an accessible expandable
+                 section (Stage 3C.1 correction). The information is preserved in
+                 full; native <details>/<summary> keeps it keyboard- and
+                 screen-reader-accessible. -->
+            <details class="live-help" id="cv-guide">
+              <summary>Topology guide</summary>
+              <div class="live-help-body">
+                <p class="cv-caption">Interact: click or press Enter/Space on a node to inspect it; drag to pan;
+                  scroll or use +/− to zoom; "Fit view" frames the current membership. Dashed lines show status
+                  observations made by the replica serving this page — they are not gossip traffic. The dashed ring
+                  marks that serving replica (the observer): it identifies the viewpoint, not a leader, and every
+                  replica can be the observer. Node positions are derived from replica identity alone, so they do
+                  not shift when the observer or the response order changes.</p>
+                <div class="cluster-view-legend" id="cv-legend">
+                  <span class="cv-legend-item"><span class="cv-ring"></span> Observer (serves this page)</span>
+                  <span class="cv-legend-item"><span class="cv-dot ready"></span> Ready</span>
+                  <span class="cv-legend-item"><span class="cv-dot degraded"></span> Syncing / Degraded</span>
+                  <span class="cv-legend-item"><span class="cv-dot recovery"></span> Recovery required</span>
+                  <span class="cv-legend-item"><span class="cv-dot unreachable"></span> Unreachable / incomplete</span>
+                  <span class="cv-legend-item"><span class="cv-dot blocked"></span> Blocked locally</span>
+                  <span class="cv-legend-item"><span class="cv-dot rejected"></span> Rejected / invalid</span>
+                  <span class="cv-legend-item"><span class="cv-dot unknown-state"></span> Observed, state unknown</span>
+                  <span class="cv-legend-item"><span class="cv-dot not-observed"></span> Not observed / missing</span>
+                </div>
+              </div>
+            </details>
+            <!-- Propagation playback (Milestone 6B Stage 3C; Stage 3C.1 correction).
+                 The panel is ALWAYS visible in the Live tab — playback controls
+                 remain visible before any message is selected (this supersedes
+                 the earlier hide-the-panel behavior). Controls that require a
+                 selected message (mode, play, restart) are disabled until then;
+                 the speed control stays usable. Playback drives the
+                 #cv-propagation / #cv-prop-dots SVG layers from ACTUAL
+                 selected-message telemetry events. -->
+            <div class="prop-panel" id="prop-panel" aria-label="Message propagation playback">
+              <div class="prop-header">
+                <h3 class="prop-title" id="prop-title">Propagation playback</h3>
+                <span class="prop-mode-badge" id="prop-mode-badge"></span>
+              </div>
+              <div class="prop-controls">
+                <div class="prop-modes" role="group" aria-label="Playback mode">
+                  <button type="button" class="btn btn-secondary" id="prop-mode-follow" aria-pressed="true"
+                          title="Present newly collected observations of the selected message as they are captured">Follow</button>
+                  <button type="button" class="btn btn-secondary" id="prop-mode-replay" aria-pressed="false"
+                          title="Replay the retained selected-message history as a bounded snapshot">Replay</button>
+                </div>
+                <div class="prop-transport" role="group" aria-label="Playback transport controls">
+                  <button type="button" class="btn btn-secondary" id="prop-play" aria-pressed="true" disabled>Pause</button>
+                  <button type="button" class="btn btn-secondary" id="prop-restart" disabled
+                          title="Restart the replay from the beginning of the same bounded snapshot">Restart</button>
+                  <label class="prop-speed-label" for="prop-speed">Speed</label>
+                  <select id="prop-speed" class="prop-speed-select"
+                          title="Changes presentation pacing only — never collection, recording, or observed timestamps">
+                    <option value="0.25">0.25× study</option>
+                    <option value="0.5">0.5×</option>
+                    <option value="1" selected>1×</option>
+                    <option value="2">2×</option>
+                    <option value="4">4×</option>
+                  </select>
+                </div>
+              </div>
+              <div class="prop-progress" id="prop-progress"></div>
+              <p class="prop-current" id="prop-current" aria-live="polite"></p>
+              <!-- Legend and lengthy playback explanation moved into an accessible
+                   expandable section (Stage 3C.1 correction): the PRIMARY playback
+                   controls (modes, transport, speed) stay visible and compact while
+                   the full information is preserved and keyboard-accessible here. -->
+              <details class="live-help" id="prop-help">
+                <summary>Legend &amp; playback notes</summary>
+                <div class="live-help-body">
+                  <div class="prop-legend" role="group" aria-label="Propagation animation legend">
+                    <span class="prop-legend-item"><span class="prop-swatch prop-swatch-stored"></span> stored — origin replica stored the message</span>
+                    <span class="prop-legend-item"><span class="prop-swatch prop-swatch-attempt"></span> attempt — outbound delivery attempt, not a confirmed delivery</span>
+                    <span class="prop-legend-item"><span class="prop-swatch prop-swatch-acknowledged"></span> ack — validated peer response, not a new insertion</span>
+                    <span class="prop-legend-item"><span class="prop-swatch prop-swatch-failed"></span> failed — sender-observed failure, no successful acknowledgment</span>
+                    <span class="prop-legend-item"><span class="prop-swatch prop-swatch-inserted"></span> inserted — receiver confirmed a NEW stored copy</span>
+                    <span class="prop-legend-item"><span class="prop-swatch prop-swatch-duplicate"></span> duplicate — already present, no new storage</span>
+                    <span class="prop-legend-item"><span class="prop-swatch prop-swatch-conflict"></span> conflict — rejected, conflicting content</span>
+                    <span class="prop-legend-item"><span class="prop-swatch prop-swatch-expired"></span> expired — rejected, retention expired</span>
+                  </div>
+                  <p class="cv-caption">Follow mode is observation-driven playback of newly collected telemetry:
+                    observations arrive through the existing bounded polling, so presentation lags reality by up to
+                    the polling interval plus collection delay — it is not a real-time packet trace. Replay presents
+                    a bounded snapshot of the retained selected-message history; retrieved older history becomes
+                    available to subsequent replays without changing an active replay. Presentation order is a
+                    deterministic bounded merge: ascending sequence within each stream, chronological timestamps
+                    choosing among independent streams; cross-replica timestamps inform order only and establish
+                    no causality or latency. A late-below-watermark sequence that arrives after the fact is
+                    presented with its late arrival stated — follow cannot retroactively reorder what was already
+                    presented. Speed changes presentation only.
+                    Marks show recorded events: an attempt is never a confirmed delivery; a failed delivery is a
+                    sender-observed failure without successful acknowledgment — the receiver's actual outcome may
+                    remain unknown; an acknowledgment or a duplicate is never a new insertion; and historical
+                    playback never implies current storage presence or current replica readiness. Events whose
+                    identities cannot be resolved to rendered replicas stay visible in the history without a
+                    path.</p>
+                </div>
+              </details>
+            </div>
           </div>
         </div>
-        <div class="cluster-detail-panel" id="cv-detail">
-          <div class="cv-detail-empty">Select a node to see details.</div>
-        </div>
-      </div>
-      <p class="cv-caption">Interact: click or press Enter/Space on a node to inspect it; drag to pan;
-        scroll or use +/− to zoom; “Fit view” frames the current membership. Dashed lines show status
-        observations made by the replica serving this page — they are not gossip traffic. The dashed ring
-        marks that serving replica (the observer): it identifies the viewpoint, not a leader, and every
-        replica can be the observer. Node positions are derived from replica identity alone, so they do
-        not shift when the observer or the response order changes.</p>
-      <div class="cluster-view-legend" id="cv-legend">
-        <span class="cv-legend-item"><span class="cv-ring"></span> Observer (serves this page)</span>
-        <span class="cv-legend-item"><span class="cv-dot ready"></span> Ready</span>
-        <span class="cv-legend-item"><span class="cv-dot degraded"></span> Syncing / Degraded</span>
-        <span class="cv-legend-item"><span class="cv-dot recovery"></span> Recovery required</span>
-        <span class="cv-legend-item"><span class="cv-dot unreachable"></span> Unreachable / incomplete</span>
-        <span class="cv-legend-item"><span class="cv-dot blocked"></span> Blocked locally</span>
-        <span class="cv-legend-item"><span class="cv-dot rejected"></span> Rejected / invalid</span>
-        <span class="cv-legend-item"><span class="cv-dot unknown-state"></span> Observed, state unknown</span>
-        <span class="cv-legend-item"><span class="cv-dot not-observed"></span> Not observed / missing</span>
-      </div>
-      <!-- Propagation playback (Milestone 6B Stage 3C). Prepared automatically
-           when a message is selected (including after a successful submission);
-           hidden otherwise. Playback drives the #cv-propagation / #cv-prop-dots
-           SVG layers from ACTUAL selected-message telemetry events. -->
-      <div class="prop-panel" id="prop-panel" hidden aria-label="Message propagation playback">
-        <div class="prop-header">
-          <h3 class="prop-title" id="prop-title">Propagation playback</h3>
-          <span class="prop-mode-badge" id="prop-mode-badge"></span>
-        </div>
-        <div class="prop-controls">
-          <div class="prop-modes" role="group" aria-label="Playback mode">
-            <button type="button" class="btn btn-secondary" id="prop-mode-follow" aria-pressed="true"
-                    title="Present newly collected observations of the selected message as they are captured">Follow</button>
-            <button type="button" class="btn btn-secondary" id="prop-mode-replay" aria-pressed="false"
-                    title="Replay the retained selected-message history as a bounded snapshot">Replay</button>
+
+        <!-- Right column: compact composer and selected-message summary -->
+        <div class="live-right">
+          <!-- Message composer (moved from Messages tab). Submission logic unchanged.
+               Successful submission immediately displays and selects the message for propagation. -->
+          <div class="panel live-composer-panel">
+            <h2>Submit Message</h2>
+            <form id="msg-form" class="form-row">
+              <label for="msg-body">Message body (max 4096 bytes)</label>
+              <textarea id="msg-body" name="body" rows="3" maxlength="4096" placeholder="Enter message text…"></textarea>
+              <div class="msg-form-actions">
+                <button type="submit" id="msg-submit" class="btn btn-primary">Submit</button>
+              </div>
+            </form>
           </div>
-          <div class="prop-transport" role="group" aria-label="Playback transport controls">
-            <button type="button" class="btn btn-secondary" id="prop-play" aria-pressed="true">Pause</button>
-            <button type="button" class="btn btn-secondary" id="prop-restart"
-                    title="Restart the replay from the beginning of the same bounded snapshot">Restart</button>
-            <label class="prop-speed-label" for="prop-speed">Speed</label>
-            <select id="prop-speed" class="prop-speed-select"
-                    title="Changes presentation pacing only — never collection, recording, or observed timestamps">
-              <option value="0.25">0.25× study</option>
-              <option value="0.5">0.5×</option>
-              <option value="1" selected>1×</option>
-              <option value="2">2×</option>
-              <option value="4">4×</option>
-            </select>
+
+          <!-- Selected-message summary (compact). Shows the currently selected message and
+               provides quick navigation to its detailed telemetry in the Telemetry tab. -->
+          <div class="panel live-selected-panel" id="live-selected-panel" hidden>
+            <h2>Selected Message</h2>
+            <div id="live-selected-id" class="live-selected-id"></div>
+            <div class="live-selected-actions">
+              <button type="button" id="live-view-telemetry" class="btn btn-secondary" title="View detailed telemetry for this message">View Telemetry</button>
+              <button type="button" id="live-deselect" class="btn btn-secondary" title="Clear selection">Clear</button>
+            </div>
+          </div>
+
+          <!-- Selected-replica details (Stage 3C.1 correction): moved out of the
+               nested topology/detail grid into the right column beneath the
+               composer and selected-message summary, keeping it compact and
+               readable beside the topology. -->
+          <div class="panel live-replica-panel">
+            <h2>Replica Details</h2>
+            <div class="cluster-detail-panel live-replica-detail" id="cv-detail">
+              <div class="cv-detail-empty">Select a node to see details.</div>
+            </div>
           </div>
         </div>
-        <div class="prop-progress" id="prop-progress"></div>
-        <p class="prop-current" id="prop-current" aria-live="polite"></p>
-        <div class="prop-legend" role="group" aria-label="Propagation animation legend">
-          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-stored"></span> stored — origin replica stored the message</span>
-          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-attempt"></span> attempt — outbound delivery attempt, not a confirmed delivery</span>
-          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-acknowledged"></span> ack — validated peer response, not a new insertion</span>
-          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-failed"></span> failed — sender-observed failure, no successful acknowledgment</span>
-          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-inserted"></span> inserted — receiver confirmed a NEW stored copy</span>
-          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-duplicate"></span> duplicate — already present, no new storage</span>
-          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-conflict"></span> conflict — rejected, conflicting content</span>
-          <span class="prop-legend-item"><span class="prop-swatch prop-swatch-expired"></span> expired — rejected, retention expired</span>
-        </div>
-        <p class="cv-caption">Follow mode is observation-driven playback of newly collected telemetry:
-          observations arrive through the existing bounded polling, so presentation lags reality by up to
-          the polling interval plus collection delay — it is not a real-time packet trace. Replay presents
-          a bounded snapshot of the retained selected-message history; retrieved older history becomes
-          available to subsequent replays without changing an active replay. Presentation order is a
-          deterministic bounded merge: ascending sequence within each stream, chronological timestamps
-          choosing among independent streams; cross-replica timestamps inform order only and establish
-          no causality or latency. A late-below-watermark sequence that arrives after the fact is
-          presented with its late arrival stated — follow cannot retroactively reorder what was already
-          presented. Speed changes presentation only.
-          Marks show recorded events: an attempt is never a confirmed delivery; a failed delivery is a
-          sender-observed failure without successful acknowledgment — the receiver's actual outcome may
-          remain unknown; an acknowledgment or a duplicate is never a new insertion; and historical
-          playback never implies current storage presence or current replica readiness. Events whose
-          identities cannot be resolved to rendered replicas stay visible in the history without a
-          path.</p>
       </div>
     </div>
 
-    <!-- Telemetry (Milestone 6B Stage 2) -->
-    <div class="panel telemetry-panel" id="telemetry-panel">
-      <div class="cluster-view-header">
-        <h2>Telemetry — recent events</h2>
-        <div class="cluster-view-controls tel-controls">
-          <label class="tel-filter-label" for="tel-filter">Message ID</label>
-          <input type="text" id="tel-filter" class="tel-filter-input" placeholder="filter by message ID"
-                 aria-describedby="tel-filter-help">
-          <span id="tel-filter-help" class="visually-hidden">Narrows the displayed events to one message. It never changes what is collected or retained.</span>
-          <button type="button" id="tel-refresh" class="btn btn-secondary">Refresh</button>
+    <!-- Messages tab: complete message list and message selection. Composer moved to Live tab. -->
+    <div class="tab-panel" id="tab-messages" role="tabpanel" aria-labelledby="tab-btn-messages" hidden>
+      <div class="panel">
+        <h2>Messages</h2>
+        <div class="panel-meta" id="msg-count">Loading…</div>
+        <div class="msg-list-actions">
+          <button type="button" id="msg-refresh" class="btn btn-secondary">Refresh</button>
         </div>
+        <ul class="msg-list" id="msg-list"></ul>
+        <div class="empty" id="msg-empty" hidden>No messages yet.</div>
       </div>
-      <div class="tel-cats" id="tel-cats" role="group" aria-label="Event category filter for general activity">
-        <span class="tel-cats-label">Categories</span>
-        <span class="tel-cats-chips" id="tel-cats-chips"></span>
-        <span class="tel-cats-actions">
-          <button type="button" class="btn btn-telcat btn-secondary" id="tel-cats-all">All</button>
-          <button type="button" class="btn btn-telcat btn-secondary" id="tel-cats-none">None</button>
-        </span>
-        <span class="tel-cats-note" id="tel-cats-note">Presentation only — collection, retained history, cursors, and completeness accounting are unaffected.</span>
-      </div>
-      <div class="cluster-view-summary" id="tel-summary">
-        <span class="cv-summary-item" id="tel-availability">Telemetry: loading…</span>
-        <span class="cv-summary-item" id="tel-authority">…</span>
-        <span class="cv-summary-item" id="tel-retained">…</span>
-        <span class="cv-summary-item" id="tel-loss">…</span>
-        <span class="cv-summary-item" id="tel-gaps">…</span>
-        <span class="cv-summary-item" id="tel-aggregated-at">…</span>
-      </div>
-      <!-- Compact issue summary with expandable details (Stage 3B). This is a
-           disclosure, not an overlay: the topology and its controls stay usable,
-           and the always-visible summary line keeps genuine collection failures
-           named even while the details are collapsed. -->
-      <details class="tel-issues" id="tel-warning" hidden>
-        <summary id="tel-warning-summary"><span id="tel-warning-summary-text"></span></summary>
-        <ul class="tel-issues-body" id="tel-warning-body"></ul>
-      </details>
-      <div class="panel-meta" id="tel-event-count"></div>
-      <div class="tel-event-container">
-        <table class="tel-table">
-          <thead>
-            <tr>
-              <th>Time</th>
-              <th>Replica</th>
-              <th>Kind</th>
-              <th>Outcome</th>
-              <th>Authority</th>
-              <th>Message</th>
-              <th>Detail</th>
-            </tr>
-          </thead>
-          <tbody id="tel-events"></tbody>
-        </table>
-        <div class="empty" id="tel-empty" hidden>No telemetry events collected yet.</div>
-      </div>
-      <details class="tel-help">
-        <summary>What the columns mean</summary>
-        <div class="tel-help-body">
-          <p><strong>Replica</strong> is the replica whose event stream the row came from. <strong>Kind</strong>
-            is the recording boundary (message acceptance, gossip delivery, gossip receipt, anti-entropy,
-            bootstrap, lifecycle transition, initial sync). <strong>Detail</strong> keeps the identity exactly
-            as the recording replica recorded it; when that spelling is a known alias of a membership
-            identity the resolved identity is appended, and an identity that cannot be resolved is labelled
-            rather than merged into a guessed peer.</p>
-          <p><strong>Authority</strong> classifies the cluster/epoch context the event was recorded under:</p>
-          <ul>
-            <li><span class="tel-auth-current">current</span> — recorded under the context established right now.</li>
-            <li><span class="tel-auth-historical">historical</span> — recorded under a different (usually earlier)
-              context. Still inspectable, but never evidence of current-epoch propagation.</li>
-            <li><span class="tel-auth-unknown">unknown</span> — lifecycle protection is on, but this event carries
-              no authority context.</li>
-            <li><span class="tel-auth-disabled">no lifecycle</span> — lifecycle protection is disabled, so no
-              authority context exists at all.</li>
-          </ul>
-          <p><strong>Why ordinary gossip and anti-entropy events usually report unknown authority.</strong> An
-            authority context is only recorded where the code has an actual, coherent authorization decision to
-            attribute it to — peer request authorization, message admission, and the bootstrap pinned target.
-            Ordinary gossip delivery and anti-entropy transfer run on the engine's own schedule and are not
-            bound to one authorization decision, so they deliberately record <em>no</em> cluster/epoch rather
-            than borrowing the replica's cached published metadata. Recording a borrowed epoch would make an
-            event look like it was authorized under that epoch when it was not. Unknown stays unknown: it is
-            never retroactively relabeled once a context becomes available.</p>
-          <p><strong>Filtering</strong> (message ID and category) changes only which rows are displayed. It never
-            changes what is collected, what history is retained, the incremental cursors, or the completeness
-            accounting reported above.</p>
-        </div>
-      </details>
-      <p class="cv-caption">Events are collected by each replica and observed from peers over peer mTLS.
-        The list is a bounded browser-side history (deduplicated by stream and sequence). Availability gaps
-        and stream restarts are reported explicitly, never hidden.</p>
+    </div>
 
-      <!-- Selected-Message History (Milestone 6B Stage 3A) -->
-      <div id="selmsg-container" class="selmsg-container" hidden>
-        <div class="selmsg-header">
-          <span id="selmsg-id" class="selmsg-id"></span>
-          <div class="selmsg-controls" id="selmsg-controls">
-            <button type="button" id="selmsg-retrieve" class="btn btn-secondary" title="Retrieve retained historical events for this message from all replicas">Retrieve history</button>
-            <button type="button" id="selmsg-continue" class="btn btn-secondary" hidden title="Continue retrieval (budget was exhausted)">Continue</button>
-            <button type="button" id="selmsg-deselect" class="btn btn-secondary" title="Return to general activity view">Back to general</button>
+    <!-- Telemetry tab: general activity, selected-message history, category filters, historical retrieval, and collection diagnostics. -->
+    <div class="tab-panel" id="tab-telemetry" role="tabpanel" aria-labelledby="tab-btn-telemetry" hidden>
+      <!-- Telemetry (Milestone 6B Stage 2) -->
+      <div class="panel telemetry-panel" id="telemetry-panel">
+        <div class="cluster-view-header">
+          <h2>Telemetry — recent events</h2>
+          <div class="cluster-view-controls tel-controls">
+            <label class="tel-filter-label" for="tel-filter">Message ID</label>
+            <input type="text" id="tel-filter" class="tel-filter-input" placeholder="filter by message ID"
+                   aria-describedby="tel-filter-help">
+            <span id="tel-filter-help" class="visually-hidden">Narrows the displayed events to one message. It never changes what is collected or retained.</span>
+            <button type="button" id="tel-refresh" class="btn btn-secondary">Refresh</button>
           </div>
         </div>
-        <div class="tel-cats" id="selmsg-cats" role="group" aria-label="Event category filter for this message's history">
+        <div class="tel-cats" id="tel-cats" role="group" aria-label="Event category filter for general activity">
           <span class="tel-cats-label">Categories</span>
-          <span class="tel-cats-chips" id="selmsg-cats-chips"></span>
-          <button type="button" class="btn btn-telcat btn-secondary" id="selmsg-cats-all">All</button>
-          <button type="button" class="btn btn-telcat btn-secondary" id="selmsg-cats-none">None</button>
-          <span class="tel-cats-note">Presentation only — retrieval, cursors, and completeness accounting are unaffected.</span>
+          <span class="tel-cats-chips" id="tel-cats-chips"></span>
+          <span class="tel-cats-actions">
+            <button type="button" class="btn btn-telcat btn-secondary" id="tel-cats-all">All</button>
+            <button type="button" class="btn btn-telcat btn-secondary" id="tel-cats-none">None</button>
+          </span>
+          <span class="tel-cats-note" id="tel-cats-note">Presentation only — collection, retained history, cursors, and completeness accounting are unaffected.</span>
         </div>
-        <div id="selmsg-progress" class="panel-meta" hidden></div>
-        <div id="selmsg-incomplete" class="cv-warning" hidden></div>
+        <div class="cluster-view-summary" id="tel-summary">
+          <span class="cv-summary-item" id="tel-availability">Telemetry: loading…</span>
+          <span class="cv-summary-item" id="tel-authority">…</span>
+          <span class="cv-summary-item" id="tel-retained">…</span>
+          <span class="cv-summary-item" id="tel-loss">…</span>
+          <span class="cv-summary-item" id="tel-gaps">…</span>
+          <span class="cv-summary-item" id="tel-aggregated-at">…</span>
+        </div>
+        <!-- Compact issue summary with expandable details (Stage 3B). This is a
+             disclosure, not an overlay: the topology and its controls stay usable,
+             and the always-visible summary line keeps genuine collection failures
+             named even while the details are collapsed. -->
+        <details class="tel-issues" id="tel-warning" hidden>
+          <summary id="tel-warning-summary"><span id="tel-warning-summary-text"></span></summary>
+          <ul class="tel-issues-body" id="tel-warning-body"></ul>
+        </details>
+        <div class="panel-meta" id="tel-event-count"></div>
         <div class="tel-event-container">
           <table class="tel-table">
             <thead>
@@ -265,69 +292,120 @@
                 <th>Kind</th>
                 <th>Outcome</th>
                 <th>Authority</th>
+                <th>Message</th>
                 <th>Detail</th>
               </tr>
             </thead>
-            <tbody id="selmsg-history"></tbody>
+            <tbody id="tel-events"></tbody>
           </table>
-          <div class="empty" id="selmsg-empty" hidden></div>
+          <div class="empty" id="tel-empty" hidden>No telemetry events collected yet.</div>
         </div>
-        <p class="cv-caption">Selected-message history is bounded independently of the general telemetry
-          history. Events are preserved even when unrelated activity displaces them from the general view.
-          An empty result does NOT mean the message was never propagated — use Retrieve history to search
-          server-side retained events. Historical retrieval uses separate cursors and does not affect live
-          collection.</p>
+        <details class="tel-help">
+          <summary>What the columns mean</summary>
+          <div class="tel-help-body">
+            <p><strong>Replica</strong> is the replica whose event stream the row came from. <strong>Kind</strong>
+              is the recording boundary (message acceptance, gossip delivery, gossip receipt, anti-entropy,
+              bootstrap, lifecycle transition, initial sync). <strong>Detail</strong> keeps the identity exactly
+              as the recording replica recorded it; when that spelling is a known alias of a membership
+              identity the resolved identity is appended, and an identity that cannot be resolved is labelled
+              rather than merged into a guessed peer.</p>
+            <p><strong>Authority</strong> classifies the cluster/epoch context the event was recorded under:</p>
+            <ul>
+              <li><span class="tel-auth-current">current</span> — recorded under the context established right now.</li>
+              <li><span class="tel-auth-historical">historical</span> — recorded under a different (usually earlier)
+                context. Still inspectable, but never evidence of current-epoch propagation.</li>
+              <li><span class="tel-auth-unknown">unknown</span> — lifecycle protection is on, but this event carries
+                no authority context.</li>
+              <li><span class="tel-auth-disabled">no lifecycle</span> — lifecycle protection is disabled, so no
+                authority context exists at all.</li>
+            </ul>
+            <p><strong>Why ordinary gossip and anti-entropy events usually report unknown authority.</strong> An
+              authority context is only recorded where the code has an actual, coherent authorization decision to
+              attribute it to — peer request authorization, message admission, and the bootstrap pinned target.
+              Ordinary gossip delivery and anti-entropy transfer run on the engine's own schedule and are not
+              bound to one authorization decision, so they deliberately record <em>no</em> cluster/epoch rather
+              than borrowing the replica's cached published metadata. Recording a borrowed epoch would make an
+              event look like it was authorized under that epoch when it was not. Unknown stays unknown: it is
+              never retroactively relabeled once a context becomes available.</p>
+            <p><strong>Filtering</strong> (message ID and category) changes only which rows are displayed. It never
+              changes what is collected, what history is retained, the incremental cursors, or the completeness
+              accounting reported above.</p>
+          </div>
+        </details>
+        <p class="cv-caption">Events are collected by each replica and observed from peers over peer mTLS.
+          The list is a bounded browser-side history (deduplicated by stream and sequence). Availability gaps
+          and stream restarts are reported explicitly, never hidden.</p>
+
+        <!-- Selected-Message History (Milestone 6B Stage 3A) -->
+        <div id="selmsg-container" class="selmsg-container" hidden>
+          <div class="selmsg-header">
+            <span id="selmsg-id" class="selmsg-id"></span>
+            <div class="selmsg-controls" id="selmsg-controls">
+              <button type="button" id="selmsg-retrieve" class="btn btn-secondary" title="Retrieve retained historical events for this message from all replicas">Retrieve history</button>
+              <button type="button" id="selmsg-continue" class="btn btn-secondary" hidden title="Continue retrieval (budget was exhausted)">Continue</button>
+              <button type="button" id="selmsg-deselect" class="btn btn-secondary" title="Return to general activity view">Back to general</button>
+            </div>
+          </div>
+          <div class="tel-cats" id="selmsg-cats" role="group" aria-label="Event category filter for this message's history">
+            <span class="tel-cats-label">Categories</span>
+            <span class="tel-cats-chips" id="selmsg-cats-chips"></span>
+            <button type="button" class="btn btn-telcat btn-secondary" id="selmsg-cats-all">All</button>
+            <button type="button" class="btn btn-telcat btn-secondary" id="selmsg-cats-none">None</button>
+            <span class="tel-cats-note">Presentation only — retrieval, cursors, and completeness accounting are unaffected.</span>
+          </div>
+          <div id="selmsg-progress" class="panel-meta" hidden></div>
+          <div id="selmsg-incomplete" class="cv-warning" hidden></div>
+          <div class="tel-event-container">
+            <table class="tel-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Replica</th>
+                  <th>Kind</th>
+                  <th>Outcome</th>
+                  <th>Authority</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody id="selmsg-history"></tbody>
+            </table>
+            <div class="empty" id="selmsg-empty" hidden></div>
+          </div>
+          <p class="cv-caption">Selected-message history is bounded independently of the general telemetry
+            history. Events are preserved even when unrelated activity displaces them from the general view.
+            An empty result does NOT mean the message was never propagated — use Retrieve history to search
+            server-side retained events. Historical retrieval uses separate cursors and does not affect live
+            collection.</p>
+        </div>
       </div>
     </div>
 
-    <div class="layout">
-      <!-- Left column: messages -->
-      <div>
-        <div class="panel">
-          <h2>Messages</h2>
-          <div class="panel-meta" id="msg-count">Loading…</div>
-          <form id="msg-form" class="form-row">
-            <label for="msg-body">Submit a message</label>
-            <textarea id="msg-body" name="body" rows="3" maxlength="4096" placeholder="Message body (max 4096 bytes)"></textarea>
-            <div class="msg-form-actions">
-              <button type="submit" id="msg-submit" class="btn btn-primary">Submit</button>
-            </div>
-          </form>
-          <div class="msg-list-actions">
-            <button type="button" id="msg-refresh" class="btn btn-secondary">Refresh</button>
-          </div>
-          <ul class="msg-list" id="msg-list"></ul>
-          <div class="empty" id="msg-empty" hidden>No messages yet.</div>
-        </div>
+    <!-- Diagnostics tab: cluster, discovery, lifecycle, configuration, and health diagnostics. -->
+    <div class="tab-panel" id="tab-diagnostics" role="tabpanel" aria-labelledby="tab-btn-diagnostics" hidden>
+      <div class="panel">
+        <h2>Diagnostics</h2>
+        <table class="diag-table" id="diag-table">
+          <tbody>
+            <tr><th>Node</th><td id="d-node">…</td></tr>
+            <tr><th>Version</th><td id="d-version">…</td></tr>
+            <tr><th>FIPS module</th><td id="d-fips">…</td></tr>
+            <tr><th>FIPS enabled</th><td id="d-fips-enabled">…</td></tr>
+            <tr><th>Lifecycle state</th><td id="d-lifecycle">n/a</td></tr>
+            <tr><th>Lifecycle reason</th><td id="d-lifecycle-reason">n/a</td></tr>
+            <tr><th>Peer mTLS</th><td id="d-peertls">n/a</td></tr>
+            <tr><th>Peer cert fingerprint</th><td id="d-cert-fp">n/a</td></tr>
+            <tr><th>Peer TLS reloads</th><td id="d-reload-count">n/a</td></tr>
+            <tr><th>Credential state</th><td id="d-cred-state">n/a</td></tr>
+            <tr><th>Credential generation</th><td id="d-cred-gen">n/a</td></tr>
+          </tbody>
+        </table>
       </div>
 
-      <!-- Right column: peers + diagnostics -->
-      <div>
-        <div class="panel">
-          <h2>Peers</h2>
-          <div class="panel-meta" id="peer-meta">Loading…</div>
-          <ul class="peer-list" id="peer-list"></ul>
-          <div class="empty" id="peer-empty" hidden>No peers discovered.</div>
-        </div>
-
-        <div class="panel">
-          <h2>Diagnostics</h2>
-          <table class="diag-table" id="diag-table">
-            <tbody>
-              <tr><th>Node</th><td id="d-node">…</td></tr>
-              <tr><th>Version</th><td id="d-version">…</td></tr>
-              <tr><th>FIPS module</th><td id="d-fips">…</td></tr>
-              <tr><th>FIPS enabled</th><td id="d-fips-enabled">…</td></tr>
-              <tr><th>Lifecycle state</th><td id="d-lifecycle">n/a</td></tr>
-              <tr><th>Lifecycle reason</th><td id="d-lifecycle-reason">n/a</td></tr>
-              <tr><th>Peer mTLS</th><td id="d-peertls">n/a</td></tr>
-              <tr><th>Peer cert fingerprint</th><td id="d-cert-fp">n/a</td></tr>
-              <tr><th>Peer TLS reloads</th><td id="d-reload-count">n/a</td></tr>
-              <tr><th>Credential state</th><td id="d-cred-state">n/a</td></tr>
-              <tr><th>Credential generation</th><td id="d-cred-gen">n/a</td></tr>
-            </tbody>
-          </table>
-        </div>
+      <div class="panel">
+        <h2>Peers</h2>
+        <div class="panel-meta" id="peer-meta">Loading…</div>
+        <ul class="peer-list" id="peer-list"></ul>
+        <div class="empty" id="peer-empty" hidden>No peers discovered.</div>
       </div>
     </div>
   </div>

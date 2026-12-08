@@ -229,6 +229,36 @@ const telPropagationDenseFixture = () => telView([
 
 let currentFixture = healthy5();
 let currentTelemetry = telHealthyFixture();
+// Switchable confirmed-message list fixture (Stage 3C.1 tab captures): the
+// Messages tab renders these rows, and row selection produces the visible
+// selected-row feedback and the "View propagation in Live" navigation.
+let currentMessages = { total: 0, messages: [] };
+
+// The Messages-tab acceptance fixture: three synthetic confirmed messages.
+// Identities and bodies are clearly test data.
+const tabMessagesFixture = () => ({
+  total: 3,
+  messages: [
+    {
+      id: "019c0f1e-6c0a-7c00-8000-0000000000a1",
+      body: "synthetic acceptance message A — cluster convergence checkpoint",
+      origin: "gossipgrid-0",
+      created_at: "2026-12-04T12:00:00Z",
+    },
+    {
+      id: "019c0f1e-6c0a-7c00-8000-0000000000a2",
+      body: "synthetic acceptance message B — anti-entropy reconciliation probe",
+      origin: "gossipgrid-2",
+      created_at: "2026-12-04T11:58:30Z",
+    },
+    {
+      id: "019c0f1e-6c0a-7c00-8000-0000000000a3",
+      body: "synthetic acceptance message C — lifecycle transition notice",
+      origin: "gossipgrid-1",
+      created_at: "2026-12-04T11:57:00Z",
+    },
+  ],
+});
 
 const DIAGNOSTICS = {
   node_id: "gossipgrid-0", version: "v0.1.0-test", ready: true,
@@ -280,7 +310,7 @@ const server = createServer((req, res) => {
     return send(200, "application/json", JSON.stringify(DIAGNOSTICS));
   }
   if (req.method === "GET" && url.pathname === "/api/messages") {
-    return send(200, "application/json", JSON.stringify({ total: 0, messages: [] }));
+    return send(200, "application/json", JSON.stringify(currentMessages));
   }
   if (req.method === "POST" && url.pathname === "/login") {
     // Always reject: the invalid-password acceptance scenario.
@@ -380,6 +410,7 @@ try {
   const dashboard = async (name, description, fixture, expectedNodes, opts = {}) => {
     currentFixture = fixture;
     if (opts.telemetry !== undefined) currentTelemetry = opts.telemetry;
+    if (opts.messages !== undefined) currentMessages = opts.messages;
     if (opts.metrics) {
       await cdp.send("Emulation.setDeviceMetricsOverride", opts.metrics, page.sessionId);
     }
@@ -390,6 +421,25 @@ try {
     await waitFor(page,
       "document.querySelectorAll('#cv-nodes .cv-node').length === " + expectedNodes,
       10000, expectedNodes + " nodes");
+    if (opts.tab) {
+      // Switch to the capture's tab through the actual tab control (the same
+      // control a real user activates).
+      await page.evalJs("document.getElementById('tab-btn-" + opts.tab + "').click()");
+      await waitFor(page,
+        "(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-" + opts.tab + "'; })()",
+        5000, opts.tab + " tab active");
+    }
+    if (opts.selectRow) {
+      // Select the FIRST message row through its actual click interaction —
+      // the same flow the behavioral suite verifies with real pointer input:
+      // the row gains the visible selected feedback and the navigation button.
+      await page.evalJs(
+        "(function(){ var el = document.querySelector('#msg-list li .msg-id');" +
+        " if (!el) throw new Error('no message row rendered'); el.click(); })()");
+      await waitFor(page,
+        "document.querySelectorAll('#msg-list li.msg-selected-row').length === 1",
+        5000, "selected message row feedback");
+    }
     if (opts.select) {
       await page.evalJs(
         "(function(){ var g = document.querySelector('#cv-nodes [data-identity=\"" + opts.select + "\"]');" +
@@ -402,6 +452,15 @@ try {
       await waitFor(page,
         "document.querySelectorAll('#tel-events tr').length === " + opts.expectRows,
         10000, opts.expectRows + " telemetry rows");
+    }
+    if (opts.expectDiagRows) {
+      // The diagnostics table ships static placeholder rows; the meaningful
+      // readiness signal is the ACTUAL populated values (node identity and
+      // the peer list rendered from the diagnostics fixture).
+      await waitFor(page,
+        "(document.getElementById('d-node').textContent || '') !== '…' && " +
+        " document.querySelectorAll('#peer-list li').length > 0",
+        10000, "diagnostics values rendered");
     }
     if (opts.extraWait) {
       // Drive one more telemetry collection round before a resolution-dependent
@@ -502,9 +561,13 @@ try {
   // 10. Telemetry activity (Stage 3B): category chips, the presentation-only
   // note, identity-resolved peers, and the authority-classification help.
   await dashboard("10-telemetry-activity.png",
-    "Telemetry panel (Stage 3B): event-category chip row with All/None and the presentation-only note, the compact issue disclosure, the message-ID filter, per-row authority classification, and a peer recorded under its full DNS identity resolved to its membership identity.",
+    "Telemetry tab (Stage 3B): event-category chip row with All/None and the presentation-only note, the compact issue disclosure, the message-ID filter, per-row authority classification, and a peer recorded under its full DNS identity resolved to its membership identity.",
     healthy5(), 5, {
       telemetry: telHealthyFixture(),
+      // Stage 3C.1: the telemetry panel lives in the Telemetry tab; the
+      // capture must activate it through the actual tab control, or it would
+      // silently render the (default) Live tab instead.
+      tab: "telemetry",
       expectRows: 9,
       // The telemetry panel sits below the topology, so a viewport-only
       // capture would not show it at all.
@@ -526,29 +589,32 @@ try {
   // 11. Compact issue summary, COLLAPSED: a genuine collection failure is
   // named in the always-visible line without filling the panel.
   await dashboard("11-telemetry-issues-collapsed.png",
-    "Telemetry issue disclosure COLLAPSED: the always-visible summary names the collection failures (history gap, incomplete membership) and the accounting note count, in one compact line instead of the former full-width orange banner.",
-    healthy5(), 5, { telemetry: telIssuesFixture(), expectRows: 3, fullPage: true });
+    "Telemetry tab issue disclosure COLLAPSED: the always-visible summary names the collection failures (history gap, incomplete membership) and the accounting note count, in one compact line instead of the former full-width orange banner.",
+    healthy5(), 5, { telemetry: telIssuesFixture(), tab: "telemetry", expectRows: 3, fullPage: true });
 
   // 11b. The same disclosure EXPANDED by a real click on its summary.
   await dashboard("11b-telemetry-issues-expanded.png",
-    "Telemetry issue disclosure EXPANDED by clicking its summary: every issue is listed with an explicit failure / accounting severity tag and its full explanation; nothing was dropped to make the panel quieter.",
-    healthy5(), 5, { telemetry: telIssuesFixture(), expectRows: 3, expandIssues: true, fullPage: true });
+    "Telemetry tab issue disclosure EXPANDED by clicking its summary: every issue is listed with an explicit failure / accounting severity tag and its full explanation; nothing was dropped to make the panel quieter.",
+    healthy5(), 5, { telemetry: telIssuesFixture(), tab: "telemetry", expectRows: 3, expandIssues: true, fullPage: true });
 
   // 12. Narrow screen with the telemetry panel.
   await dashboard("12-telemetry-narrow.png",
-    "Narrow 390px viewport with the telemetry panel: the category chips wrap, the event table scrolls inside its own container, and no control overflows the viewport.",
-    healthy5(), 5, { telemetry: telHealthyFixture(), expectRows: 9, metrics: NARROW, fullPage: true });
+    "Narrow 390px viewport with the Telemetry tab active: the category chips wrap, the event table scrolls inside its own container, and no control overflows the viewport.",
+    healthy5(), 5, { telemetry: telHealthyFixture(), tab: "telemetry", expectRows: 9, metrics: NARROW, fullPage: true });
 
   // 13. Dark appearance with the telemetry panel.
   await dashboard("13-telemetry-dark.png",
-    "Dark theme with the telemetry panel: category chips, the compact issue disclosure, and the topology state labels stay legible in the dark palette.",
-    healthy5(), 5, { telemetry: telHealthyFixture(), expectRows: 9, media: DARK, fullPage: true });
+    "Dark theme with the Telemetry tab active: category chips, the compact issue disclosure, and the topology state labels stay legible in the dark palette.",
+    healthy5(), 5, { telemetry: telHealthyFixture(), tab: "telemetry", expectRows: 9, media: DARK, fullPage: true });
 
   // 14. Selected-message history with its OWN independent category filter.
   await dashboard("14-selected-message-history.png",
-    "Selected-message history (Stage 3A/3B): the dedicated bounded panel for one message with its own INDEPENDENT event-category chip row, retrieval controls, and progress line.",
+    "Selected-message history (Stage 3A/3B), in the Telemetry tab: the dedicated bounded panel for one message with its own INDEPENDENT event-category chip row, retrieval controls, and progress line.",
     healthy5(), 5, {
       telemetry: telHealthyFixture(),
+      // Stage 3C.1: the selected-message history panel lives in the Telemetry
+      // tab; activate it through the actual tab control.
+      tab: "telemetry",
       expectRows: 9,
       select: "gossipgrid-2",
       selectMessage: TEL_MSG,
@@ -615,6 +681,70 @@ try {
   await shot(page, "17-propagation-dense-5replica.png",
     "Propagation playback (Stage 3C), dense five-replica acceptance capture: the complete recorded story of one message on the healthy 5-replica topology — the origin replica's storage ring (gossipgrid-0), two outbound delivery attempts (toward gossipgrid-1 and gossipgrid-2), each with its confirmed insertion and duplicate reception (four marks on each shared edge), plus two validated acknowledgments — with the playback controls, mode badge, progress, current-event description, and legend. The last presented mark is emphasized at full opacity while accumulated marks recede, and the shared-edge labels are staggered along their fan arcs so the dense case remains readable. SYNTHETIC FIXTURE DATA.",
     { fullPage: true });
+
+  // --- Stage 3C.1 tabbed-interface acceptance captures ---------------------
+  // The four tabs (Live, Messages, Telemetry, Diagnostics) in the light
+  // appearance, the Live tab in the dark appearance, and the narrow-screen
+  // stacked layout with the tab bar. Each capture goes through the ACTUAL tab
+  // control; the Messages capture selects a message through the row's actual
+  // click interaction.
+
+  // 18. Live tab with a selected replica and a selected message: the left
+  // column holds the topology and the always-visible playback controls; the
+  // right column stacks the composer, selected-message summary, and replica
+  // details.
+  await dashboard("18-tabs-live-selected.png",
+    "Live tab (Stage 3C.1), light appearance, with selected replica gossipgrid-2 and selected message: the left column holds the interactive topology and the propagation playback controls (always visible, follow mode prepared, collapsed legend/notes disclosure); the right column stacks the composer, the selected-message summary, and the replica details panel. The topology guide and the playback legend/notes are collapsed into accessible expandable sections. SYNTHETIC FIXTURE DATA.",
+    healthy5(), 5, { select: "gossipgrid-2", selectMessage: TEL_MSG, telemetry: telHealthyFixture() });
+
+  // 19. Messages tab with the selected-row feedback and navigation button.
+  await dashboard("19-tabs-messages-selected.png",
+    "Messages tab (Stage 3C.1), light appearance: the complete confirmed-message list; the first row is selected through its actual click interaction and shows the visible selected-row feedback (highlight, aria-current marking) and the explicit 'View propagation in Live' navigation button. The composer lives in the Live tab, not here. SYNTHETIC FIXTURE DATA.",
+    healthy5(), 5, {
+      tab: "messages",
+      messages: tabMessagesFixture(),
+      selectRow: true,
+      telemetry: telHealthyFixture(),
+    });
+
+  // 20. Telemetry tab (general activity view).
+  await dashboard("20-tabs-telemetry.png",
+    "Telemetry tab (Stage 3C.1), light appearance: the general activity view — the bounded event table (newest first), the presentation-only category filters, the message-ID filter, collection diagnostics, and the selected-message history panel. SYNTHETIC FIXTURE DATA.",
+    healthy5(), 5, {
+      tab: "telemetry",
+      telemetry: telHealthyFixture(),
+      expectRows: 9,
+    });
+
+  // 21. Diagnostics tab.
+  await dashboard("21-tabs-diagnostics.png",
+    "Diagnostics tab (Stage 3C.1), light appearance: cluster diagnostics, discovery information, lifecycle state, configuration, and health diagnostics composed from the existing diagnostics endpoint. SYNTHETIC FIXTURE DATA.",
+    healthy5(), 5, {
+      tab: "diagnostics",
+      telemetry: telHealthyFixture(),
+      expectDiagRows: true,
+    });
+
+  // 22. Live tab in the DARK appearance with the same selected state.
+  await dashboard("22-tabs-live-dark.png",
+    "Live tab (Stage 3C.1), DARK appearance, with selected replica and message: the refined layout and the always-visible playback controls in the dark palette — topology, composer, selected-message summary, replica details, and playback controls remain legible; the collapsed legend disclosures keep their dark styling. SYNTHETIC FIXTURE DATA.",
+    healthy5(), 5, {
+      select: "gossipgrid-2",
+      selectMessage: TEL_MSG,
+      telemetry: telHealthyFixture(),
+      media: DARK,
+    });
+
+  // 23. Narrow screen with the tabbed interface: tab bar + stacked Live view.
+  await dashboard("23-tabs-narrow-live.png",
+    "Narrow 390px viewport (Stage 3C.1), light appearance: the tab bar stays reachable (horizontally scrollable), and the Live view stacks single-column — topology, composer, selected-message summary, replica details, and the playback controls — with no page-level horizontal overflow and the primary controls rendered. SYNTHETIC FIXTURE DATA.",
+    healthy5(), 5, {
+      metrics: NARROW,
+      select: "gossipgrid-2",
+      selectMessage: TEL_MSG,
+      telemetry: telHealthyFixture(),
+      fullPage: true,
+    });
 } finally {
   cdp.close();
   await cleanup();

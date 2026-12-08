@@ -216,7 +216,7 @@ The Stage 2 telemetry foundation is covered at four layers:
   documents, topology-change mark reconciliation, a meaningful reduced-motion
   presentation, and marks sharing an undirected edge fanning into distinct quadratic
   arcs (a legibility defect found during visual inspection of the captured animation
-  frames, now pinned by assertion), and now to 105 with the Stage 3C playback-correctness
+  frames, now pinned by assertion), to 105 with the Stage 3C playback-correctness
   corrections: numeric chronological ordering under variable RFC3339 fractional precision
   via a bounded merge of per-stream sequence-ordered groups (recorder clock regression
   cannot invert a stream's internal order), authority classification re-derived from the
@@ -226,7 +226,30 @@ The Stage 2 telemetry foundation is covered at four layers:
   coordinate changes cancelling or re-resolving the moving dot instead of animating against
   obsolete geometry, sender-observed failure wording (a transport error never claimed to mean
   the receiver stored nothing), and the dense five-replica fixture emphasizing the current
-  event while separating overlapping shared-edge labels. Scenarios include: confirmed-message display
+  event while separating overlapping shared-edge labels, to 108 with the sliding
+  authentication session renewal (the session-expiration-reason notice on the login form, and
+  the expired versus non-expired 401-during-polling redirect behaviors), and to 118 with the
+  Stage 3C.1 Live Interface Refinement: the tabbed dashboard (Live as the default
+  authenticated view — topology, composer, selected-message summary, playback controls, and
+  selected-replica details; Messages list; Telemetry; Diagnostics — with accessible tab
+  semantics, arrow-key navigation, and correct hidden-panel behavior); the compact Live
+  layout (the playback panel ALWAYS visible before selection with selection-dependent
+  controls disabled and speed configurable, replica details moved out of the removed nested
+  topology/detail grid into the right column, and legends/guides collapsed into accessible
+  `<details>` disclosures); the 1280x900 simultaneous-visibility geometry verified against
+  actual rendered geometry through a real CDP viewport override (restored in `finally`)
+  before AND after selection; state preservation across tab changes (draft text, message and
+  replica selections, telemetry filters, histories, cursors, retrieval sessions, playback
+  speed/mode, and topology zoom/pan — exercised with REAL message-row and replica clicks,
+  bounded retry around the legitimate topology re-render race in which a coordinated refresh
+  replaces node DOM mid-gesture so the browser correctly fires no click); the tab-aware
+  polling lifecycle (telemetry refreshes exactly one request per interval while its tab is
+  active without the topology being visible and without a second polling loop — verified with
+  the stub server's real request counters; selecting a message while Live is hidden never
+  consumes playback observations invisibly; leaving Live suspends animation with an honest
+  visible reason; returning reconciles preserved geometry and resumes only deferred — never
+  explicitly paused — sessions); and the narrow-screen layout remaining usable without
+  page-level horizontal overflow. Scenarios include: confirmed-message display
   after a 201 (pill badge, input cleared,
   telemetry filter focused on the new message ID), confirmed rows surviving server lists that
   lack them and ID-deduplicated merges, the pending submission guard, ambiguous
@@ -397,7 +420,7 @@ The two CI systems map the `make qa` constituent checks onto their execution mod
 | `static-checks` | `fmt-check`, `vet`, `lint`, `security` (gosec), `security-deps` (govulncheck), `docs-lint`, `diagrams-check`, `helm-lint`, `deploy-checks` |
 | `go-tests` | `test` (browser suite explicitly skipped via `GOSSIPGRID_SKIP_BROWSER_TESTS=1`) |
 | `go-tests-race` | `test-race` (browser suite explicitly skipped) |
-| `browser-tests` | `test-browser` — the **required** frontend behavioral gate: Node.js (pinned `actions/setup-node`) and Chrome are provisioned/verified explicitly; `GOSSIPGRID_REQUIRE_BROWSER_TESTS=1` turns every prerequisite, launch, results, and scenario failure into a hard failure; `-count=1` forces a **fresh** execution (a cached result from an earlier run is never accepted as the gate); result-set completeness is validated — the results must contain exactly the 105 harness-defined scenarios with unique nonempty names, so a truncated results file holding only successful scenarios fails |
+| `browser-tests` | `test-browser` — the **required** frontend behavioral gate: Node.js (pinned `actions/setup-node`) and Chrome are provisioned/verified explicitly; `GOSSIPGRID_REQUIRE_BROWSER_TESTS=1` turns every prerequisite, launch, results, and scenario failure into a hard failure; `-count=1` forces a **fresh** execution (a cached result from an earlier run is never accepted as the gate); result-set completeness is validated — the results must contain exactly the 118 harness-defined scenarios with unique nonempty names, so a truncated results file holding only successful scenarios fails |
 | `tools` | `test-evidence`, `test-version-injection`, `test-deploy-pipefail`, `test-coverage-makexpansion` |
 | `build` (gated on all five) | `build` |
 
@@ -415,7 +438,7 @@ reason when Node.js ≥ 22 or Chrome is absent, so backend developers need neith
 same pipeline). Setting both required and skip is a contradiction and fails. The `make test-browser`
 invocation passes `-count=1`, so the required gate always executes a **fresh** run (a cached result
 is never accepted). Result-set **completeness** is validated in every mode: the harness results must
-contain exactly the 105 harness-defined scenarios with unique nonempty names, so a truncated results
+contain exactly the 118 harness-defined scenarios with unique nonempty names, so a truncated results
 file holding only successful scenarios fails (`TestBrowserScenarioResultValidation` pins the
 validation rules).
 

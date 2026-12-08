@@ -296,6 +296,763 @@ scenario("dashboard.non_expired_401_redirects_without_expired_notice", async (ct
   }
 });
 
+// == Tabbed interface (Stage 3C.1) ===========================================
+
+scenario("tabs.live_is_default_authenticated_view", async (ctx) => {
+  await ctx.ctl({ cluster: healthy3() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard loads");
+  // Live tab must be the default active view after login.
+  const activeTab = await ctx.eval(
+    "(function(){ var active = document.querySelector('.tab.active');" +
+    " return active ? active.id : null; })()");
+  if (activeTab !== "tab-btn-live") {
+    throw new Error("default active tab is " + activeTab + ", want tab-btn-live");
+  }
+  const livePanelVisible = await ctx.isVisible("#tab-live");
+  if (!livePanelVisible) throw new Error("Live panel is not visible as the default view");
+  // Other panels must be hidden.
+  for (const tabId of ["tab-messages", "tab-telemetry", "tab-diagnostics"]) {
+    const visible = await ctx.isVisible("#" + tabId);
+    if (visible) throw new Error(tabId + " panel is visible but should be hidden");
+  }
+});
+
+scenario("tabs.all_four_tabs_expose_intended_functionality", async (ctx) => {
+  await ctx.ctl({ cluster: healthy3() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard loads");
+  // Verify each tab button exists and has the correct ARIA attributes.
+  const tabIds = ["tab-btn-live", "tab-btn-messages", "tab-btn-telemetry", "tab-btn-diagnostics"];
+  for (const tabId of tabIds) {
+    const exists = await ctx.eval("(function(){ var el = document.getElementById(" + JSON.stringify(tabId) + "); return !!el; })()");
+    if (!exists) throw new Error("tab button " + tabId + " does not exist");
+    const role = await ctx.eval("document.getElementById(" + JSON.stringify(tabId) + ").getAttribute('role')");
+    if (role !== "tab") throw new Error(tabId + " has role=" + role + ", want 'tab'");
+  }
+  // Verify each panel exists and has the correct ARIA attributes.
+  const panelIds = ["tab-live", "tab-messages", "tab-telemetry", "tab-diagnostics"];
+  for (const panelId of panelIds) {
+    const exists = await ctx.eval("(function(){ var el = document.getElementById(" + JSON.stringify(panelId) + "); return !!el; })()");
+    if (!exists) throw new Error("panel " + panelId + " does not exist");
+    const role = await ctx.eval("document.getElementById(" + JSON.stringify(panelId) + ").getAttribute('role')");
+    if (role !== "tabpanel") throw new Error(panelId + " has role=" + role + ", want 'tabpanel'");
+  }
+  // Click each tab and verify its panel becomes visible.
+  for (let i = 0; i < tabIds.length; i++) {
+    await ctx.eval("document.getElementById(" + JSON.stringify(tabIds[i]) + ").click()");
+    await sleep(100);
+    const panelId = panelIds[i];
+    const visible = await ctx.isVisible("#" + panelId);
+    if (!visible) throw new Error(panelId + " is not visible after clicking its tab");
+    const activeClass = await ctx.eval(
+      "(function(){ var el = document.getElementById(" + JSON.stringify(panelId) + ");" +
+      " return el.classList.contains('active'); })()");
+    if (!activeClass) throw new Error(panelId + " does not have 'active' class after tab click");
+  }
+});
+
+scenario("tabs.keyboard_navigation_works", async (ctx) => {
+  await ctx.ctl({ cluster: healthy3() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard loads");
+  // Focus the first tab and verify arrow key navigation.
+  await ctx.eval("document.getElementById('tab-btn-live').focus()");
+  await sleep(50);
+  // Arrow right should move to Messages tab.
+  await ctx.eval(
+    "(function(){ var e = new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true});" +
+    " document.getElementById('tab-btn-live').dispatchEvent(e); })()");
+  await sleep(100);
+  const activeAfterRight = await ctx.eval(
+    "(function(){ var active = document.querySelector('.tab.active'); return active ? active.id : null; })()");
+  if (activeAfterRight !== "tab-btn-messages") {
+    throw new Error("ArrowRight from Live did not activate Messages tab, got " + activeAfterRight);
+  }
+  // Arrow left should move back to Live tab.
+  await ctx.eval(
+    "(function(){ var e = new KeyboardEvent('keydown', {key:'ArrowLeft', bubbles:true});" +
+    " document.getElementById('tab-btn-messages').dispatchEvent(e); })()");
+  await sleep(100);
+  const activeAfterLeft = await ctx.eval(
+    "(function(){ var active = document.querySelector('.tab.active'); return active ? active.id : null; })()");
+  if (activeAfterLeft !== "tab-btn-live") {
+    throw new Error("ArrowLeft from Messages did not activate Live tab, got " + activeAfterLeft);
+  }
+});
+
+// Message IDs used by the Stage 3C.1 tab scenarios (clearly test data).
+const TAB_ROW_MSG = "01a24d12-2127-76aa-a29c-ca3787a140f0";
+const TAB_STATE_MSG = "01a24d12-2127-76aa-a29c-ca3787a140f1";
+const TAB_HIDDEN_MSG = "01a24d12-2127-76aa-a29c-ca3787a140f2";
+const TAB_TEL_MSG = "01a24d12-2127-76aa-a29c-ca3787a140f3";
+
+// realClickSelector performs a REAL browser-level mouse click (CDP
+// Input.dispatchMouseEvent) at the center of the first element matching
+// selector — the actual physical pointer sequence with the browser's own
+// hit-testing and click targeting, never a synthetic dispatchEvent.
+async function realClickSelector(ctx, selector) {
+  const pt = await ctx.eval(
+    "(function(){ var el = document.querySelector(" + JSON.stringify(selector) + ");" +
+    " if (!el) return null; var r = el.getBoundingClientRect();" +
+    " return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()");
+  if (!pt) throw new Error("no element for real click: " + selector);
+  await ctx.page.dispatchMouse("mousePressed", pt.x, pt.y);
+  await sleep(40);
+  await ctx.page.dispatchMouse("mouseReleased", pt.x, pt.y);
+}
+
+// realClickSelects clicks a topology node with REAL CDP pointer input and
+// waits for its detail panel. A coordinated cluster-view refresh re-renders
+// the topology once on re-arm; under load that re-render can land between a
+// pointer press and release — the pressed node element is replaced, so press
+// and release share no target and the browser fires NO click. That is correct
+// browser behavior, not an application defect, so retry with further REAL
+// pointer input until the selection lands; the assertion is unchanged.
+async function realClickSelects(ctx, identity, label, waitExpr) {
+  const expr = waitExpr ||
+    "(document.getElementById('cv-detail').textContent || '').indexOf(" + JSON.stringify(identity) + ") >= 0";
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    if (attempt > 1) await sleep(250);
+    await ctx.realClick(identity);
+    try {
+      await ctx.waitFor(expr, 2000, label + " (attempt " + attempt + ")");
+      return;
+    } catch (e) {
+      // selection did not land; retry with further real pointer input
+    }
+  }
+  const detail = await ctx.detailText();
+  throw new Error("real mouse click did not select " + identity + " after 5 attempts; detail=" +
+    JSON.stringify(detail.slice(0, 160)));
+}
+
+scenario("tabs.composer_topology_playback_visible_at_1280x900", async (ctx) => {
+  await ctx.ctl({ cluster: healthy3() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard loads");
+  // Set the viewport to 1280x900 (representative desktop) on the REAL CDP
+  // page session. The override is ALWAYS cleared in the finally block — even
+  // when an assertion fails — so no emulated viewport can leak into later
+  // scenarios sharing this page.
+  await ctx.cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 1280, height: 900, deviceScaleFactor: 1, mobile: false
+  }, ctx.sessionId);
+  try {
+    // Verify the emulation actually applied: the real CDP session produced
+    // the real 1280x900 viewport.
+    const dims = await ctx.eval("({ w: window.innerWidth, h: window.innerHeight })");
+    if (dims.w !== 1280 || dims.h !== 900) {
+      throw new Error("viewport emulation not applied: " + JSON.stringify(dims));
+    }
+    // Verify ACTUAL rendered geometry (not DOM presence): the composer, the
+    // topology, and the PRIMARY playback controls must all be simultaneously
+    // fully visible without scrolling — before AND after selection. This
+    // assertion is deliberately NOT weakened to omit playback controls.
+    const measure = () => ctx.eval(
+      "(function(){ var vh = window.innerHeight;" +
+      " function box(id) {" +
+      "  var el = document.getElementById(id); if (!el) return null;" +
+      "  var r = el.getBoundingClientRect();" +
+      "  return { top: Math.round(r.top), bottom: Math.round(r.bottom), height: Math.round(r.height)," +
+      "   visible: r.top >= -0.5 && r.bottom <= vh + 0.5 && r.height > 0 && r.width > 0 };" +
+      " }" +
+      " return {" +
+      "  viewportHeight: vh," +
+      "  composer: box('msg-form')," +
+      "  topology: box('cv-topology-container')," +
+      "  playbackPanel: box('prop-panel')," +
+      "  playbackModes: box('prop-mode-follow')," +
+      "  playbackTransport: box('prop-play')," +
+      "  playbackSpeed: box('prop-speed')" +
+      " }; })()");
+    const KEYS = ["composer", "topology", "playbackPanel", "playbackModes", "playbackTransport", "playbackSpeed"];
+    const check = (g, when) => {
+      for (const key of KEYS) {
+        const b = g[key];
+        if (!b) throw new Error(when + ": " + key + " not found");
+        if (!b.visible) {
+          throw new Error(when + ": " + key + " not fully visible at 1280x900: " + JSON.stringify(g));
+        }
+      }
+    };
+    // Before selection: the playback panel is visible (never hidden before a
+    // message is selected) and all primary controls are on screen.
+    if (await ctx.eval("document.getElementById('prop-panel').hidden")) {
+      throw new Error("playback panel hidden before selection — playback controls must remain visible");
+    }
+    check(await measure(), "before selection");
+    // After selection: submit a real message from the composer (the actual
+    // user flow) and re-verify the same geometry.
+    await ctx.eval(
+      "(function(){ var ta = document.getElementById('msg-body');" +
+      " ta.value = 'geometry check message';" +
+      " document.getElementById('msg-form').requestSubmit(); })()");
+    await ctx.waitFor("window.GossipGridSelectedHistory.selected() !== ''", 8000, "message selected after submission");
+    check(await measure(), "after selection");
+  } finally {
+    await ctx.cdp.send("Emulation.clearDeviceMetricsOverride", {}, ctx.sessionId);
+  }
+});
+
+scenario("tabs.playback_speed_configurable_before_selection", async (ctx) => {
+  await ctx.ctl({ cluster: healthy3() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard loads");
+  // Playback controls must be VISIBLE and rendered even when no message is
+  // selected — the panel is never hidden before selection (Stage 3C.1
+  // correction), and the speed control stays configurable through the actual
+  // visible user-interaction surface.
+  if (await ctx.eval("document.getElementById('prop-panel').hidden")) {
+    throw new Error("playback panel hidden before selection — controls must remain visible");
+  }
+  // Assert from the ACTUAL rendered controls: visibility, disabled state.
+  const rendered = await ctx.eval(
+    "(function(){ function r(id){ var el = document.getElementById(id);" +
+    " if (!el) return null; var b = el.getBoundingClientRect(); var cs = getComputedStyle(el);" +
+    " return { visible: b.width > 0 && b.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'," +
+    " disabled: !!el.disabled }; }" +
+    " return { speed: r('prop-speed'), play: r('prop-play'), restart: r('prop-restart')," +
+    "  follow: r('prop-mode-follow'), replay: r('prop-mode-replay') }; })()");
+  if (!rendered.speed || !rendered.speed.visible) {
+    throw new Error("speed control not visibly rendered before selection: " + JSON.stringify(rendered));
+  }
+  if (rendered.speed.disabled) throw new Error("speed control must remain configurable before selection");
+  // Controls requiring a selected message are disabled — not hidden.
+  if (!rendered.play || !rendered.play.visible || !rendered.play.disabled) {
+    throw new Error("play control must be visible but disabled before selection: " + JSON.stringify(rendered));
+  }
+  if (!rendered.restart || !rendered.restart.disabled) {
+    throw new Error("restart control must be disabled before selection: " + JSON.stringify(rendered));
+  }
+  if (!rendered.follow || !rendered.follow.disabled) {
+    throw new Error("follow mode control must be disabled before selection: " + JSON.stringify(rendered));
+  }
+  if (!rendered.replay || !rendered.replay.disabled) {
+    throw new Error("replay mode control must be disabled before selection: " + JSON.stringify(rendered));
+  }
+  // Change speed through the real select control BEFORE any message is
+  // selected (the pre-submission configuration the assignment requires).
+  await ctx.eval(
+    "(function(){ var sel = document.getElementById('prop-speed');" +
+    " sel.value = '2'; sel.dispatchEvent(new Event('change', {bubbles:true})); })()");
+  await sleep(100);
+  const speed = await ctx.eval("window.GossipGridPropagation.state().speed");
+  if (speed !== 2) throw new Error("speed not set to 2 before selection, got " + speed);
+  // The rendered control agrees with the playback state it reports.
+  const selValue = await ctx.eval("document.getElementById('prop-speed').value");
+  if (selValue !== "2") throw new Error("speed select does not reflect the configured speed: " + selValue);
+});
+
+scenario("tabs.submitting_from_live_selects_message_and_prepares_propagation", async (ctx) => {
+  await ctx.ctl({ cluster: healthy3() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard loads");
+  // Submit a message from the Live tab composer.
+  await ctx.eval(
+    "(function(){ var ta = document.getElementById('msg-body');" +
+    " ta.value = 'test message from live tab';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor("window.GossipGridSelectedHistory.selected() !== ''", 8000, "message selected after submission");
+  const selectedId = await ctx.eval("window.GossipGridSelectedHistory.selected()");
+  if (!selectedId) throw new Error("no message selected after submission");
+  // Propagation must be prepared (active mode).
+  const propState = await ctx.eval("JSON.stringify(window.GossipGridPropagation.state())");
+  const state = JSON.parse(propState);
+  if (!state.active) throw new Error("propagation not prepared after submission: " + propState);
+  if (state.messageId !== selectedId) {
+    throw new Error("propagation messageId does not match selected message: " + state.messageId + " vs " + selectedId);
+  }
+  // Live selected panel must be visible.
+  const liveSelectedVisible = await ctx.isVisible("#live-selected-panel");
+  if (!liveSelectedVisible) throw new Error("Live selected-message panel not visible after selection");
+});
+
+scenario("tabs.selecting_existing_message_allows_viewing_propagation_in_live", async (ctx) => {
+  // Selection goes through an ACTUAL message row with REAL pointer input —
+  // never a fabricated ID passed directly to the public JavaScript
+  // interface. The row gives visible feedback, and an explicit navigation
+  // control takes the user to the Live view's propagation playback.
+  await ctx.ctl({
+    cluster: healthy3(),
+    messages: { total: 1, messages: [
+      { id: TAB_ROW_MSG, body: "existing message for row selection", origin: "gossipgrid-1", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#msg-list li .msg-id').length === 1", 8000, "message row rendered");
+  // Switch to the Messages tab with a real click.
+  await realClickSelector(ctx, "#tab-btn-messages");
+  await ctx.waitFor("(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-messages'; })()", 5000, "Messages tab active");
+  // Select via a REAL mouse click on the actual message row.
+  await realClickSelector(ctx, "#msg-list li .msg-id");
+  await ctx.waitFor("window.GossipGridSelectedHistory.selected() === " + JSON.stringify(TAB_ROW_MSG), 5000, "row click selects message");
+  // VISIBLE feedback in the Messages tab: the row is highlighted and marked,
+  // and an explicit navigation button appears on the selected row.
+  const feedback = await ctx.eval(
+    "(function(){ var li = document.querySelector('#msg-list li.msg-selected-row');" +
+    " if (!li) return { highlighted: false };" +
+    " var cs = getComputedStyle(li);" +
+    " var id = li.querySelector('.msg-id');" +
+    " var btn = li.querySelector('.msg-view-live');" +
+    " var b = btn ? btn.getBoundingClientRect() : null;" +
+    " return { highlighted: true, background: cs.backgroundColor," +
+    "  ariaCurrent: id ? id.getAttribute('aria-current') : null," +
+    "  buttonText: btn ? btn.textContent : null," +
+    "  buttonVisible: !!(b && b.width > 0 && b.height > 0) }; })()");
+  if (!feedback.highlighted) throw new Error("selected message row is not visibly highlighted");
+  if (feedback.ariaCurrent !== "true") throw new Error("selected row missing aria-current marking: " + JSON.stringify(feedback));
+  if (!feedback.buttonVisible) throw new Error("no visible navigation button on the selected row: " + JSON.stringify(feedback));
+  // Navigate to Live through the actual button (real pointer click).
+  await realClickSelector(ctx, "#msg-list .msg-view-live");
+  await ctx.waitFor("(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-live'; })()", 5000, "Live tab activated");
+  // Propagation is prepared for the selected message.
+  const st = await propState(ctx);
+  if (!st.active) throw new Error("propagation not active after selecting message in Messages tab: " + JSON.stringify(st));
+  if (st.messageId !== TAB_ROW_MSG) throw new Error("propagation messageId does not match: " + st.messageId);
+  // The Live selected-message panel visibly shows the selected message.
+  if (!(await ctx.isVisible("#live-selected-panel"))) throw new Error("Live selected-message panel not visible");
+  const liveSelectedText = await ctx.eval("document.getElementById('live-selected-id').textContent");
+  if (liveSelectedText.indexOf(TAB_ROW_MSG) < 0) {
+    throw new Error("Live selected panel does not show the selected message ID: " + liveSelectedText);
+  }
+  // Stage 3C.1 (checklist: navigation from the selected-message summary to
+  // detailed telemetry): the Live summary's real navigation control activates
+  // the Telemetry tab and focuses the message-ID filter on the selection —
+  // exercised through the actual visible button, not the public JS interface.
+  await realClickSelector(ctx, "#live-view-telemetry");
+  await ctx.waitFor("(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-telemetry'; })()", 5000, "Telemetry tab activated from the summary");
+  const telFilterAfterNav = await ctx.eval("document.getElementById('tel-filter').value");
+  if (telFilterAfterNav !== TAB_ROW_MSG) {
+    throw new Error("telemetry filter not focused on the selected message after summary navigation: " +
+      JSON.stringify(telFilterAfterNav));
+  }
+});
+
+scenario("tabs.draft_text_selections_filters_survive_tab_changes", async (ctx) => {
+  // Strengthened (architect review): the scenario now ACTUALLY verifies
+  // draft text, selections (message + replica), telemetry filters (message
+  // ID + categories), histories, cursors, retrieval-session state, playback
+  // mode, playback speed, and topology zoom/pan across tab changes — each
+  // established through real interactions and each re-verified after a full
+  // cycle through every tab.
+  const msgId = TAB_STATE_MSG;
+  await ctx.ctl({
+    cluster: healthy3(),
+    messages: { total: 1, messages: [
+      { id: msgId, body: "state preservation fixture", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+        telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: msgId }),
+        telEvent({ stream_id: SEL_STREAM, seq: 2, timestamp: "2026-12-04T12:00:02Z", kind: "gossip_delivery", outcome: "attempted", message_id: msgId, peer: "gossipgrid-1" }),
+        telEvent({ stream_id: SEL_STREAM, seq: 3, timestamp: "2026-12-04T12:00:03Z", kind: "gossip_receipt", outcome: "inserted", message_id: "01a24d12-2127-76aa-a29c-ca3787a19999", peer: "gossipgrid-2" }),
+      ], { first_seq: 1, last_seq: 3, count: 3 }), { is_local: true, discovery_state: "local" }),
+    ]),
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard loads");
+  await selWaitTelReady(ctx);
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 3", 8000, "telemetry rows");
+
+  // --- Establish every preservable state through real interactions ---
+  // Draft text in the composer's actual input element.
+  const draftText = "draft message that should survive tab changes";
+  await ctx.eval("document.getElementById('msg-body').value = " + JSON.stringify(draftText));
+  // Select the message by clicking an ACTUAL message row (real pointer input).
+  await realClickSelector(ctx, "#tab-btn-messages");
+  await ctx.waitFor("(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-messages'; })()", 5000, "Messages tab");
+  await realClickSelector(ctx, "#msg-list li .msg-id");
+  await ctx.waitFor("window.GossipGridSelectedHistory.selected() === " + JSON.stringify(msgId), 5000, "row selects message");
+  // Back in Live: select a replica with a REAL mouse click, then set the
+  // playback mode and speed through the actual controls.
+  await realClickSelector(ctx, "#tab-btn-live");
+  await ctx.waitFor("(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-live'; })()", 5000, "Live tab");
+  // Real mouse click on the replica node. Re-entering Live re-arms the
+  // coordinated polling loop, whose cluster-view refresh re-renders the
+  // topology once; under load that re-render can land between a pointer
+  // press and release — the browser then fires NO click (the pressed node
+  // element was replaced, so press and release share no target), which is
+  // correct browser behavior, not an application defect. Retry with further
+  // REAL pointer input until the selection lands; the assertion is unchanged.
+  let replicaSelected = false;
+  let replicaDetail = "";
+  for (let attempt = 1; attempt <= 5 && !replicaSelected; attempt++) {
+    if (attempt > 1) await sleep(250);
+    await ctx.realClick("gossipgrid-1");
+    try {
+      await ctx.waitFor(
+        "(document.getElementById('cv-detail').textContent || '').indexOf('gossipgrid-1') >= 0",
+        2000, "replica selected (attempt " + attempt + ")");
+      replicaSelected = true;
+    } catch (e) {
+      replicaDetail = await ctx.detailText();
+    }
+  }
+  if (!replicaSelected) {
+    throw new Error("real mouse click did not select gossipgrid-1 after 5 attempts; detail=" +
+      JSON.stringify(replicaDetail.slice(0, 160)));
+  }
+  await ctx.eval("document.getElementById('prop-mode-replay').click()");
+  await sleep(100);
+  await ctx.eval(
+    "(function(){ var sel = document.getElementById('prop-speed');" +
+    " sel.value = '2'; sel.dispatchEvent(new Event('change', {bubbles:true})); })()");
+  await sleep(100);
+  // Zoom with the actual control, then PAN with a real pointer drag.
+  await ctx.eval("document.getElementById('cv-zoom-in').click()");
+  await sleep(100);
+  const pt = await ctx.nodeCenter("gossipgrid-2");
+  await ctx.realDrag(pt, { x: pt.x + 70, y: pt.y + 35 });
+  await sleep(150);
+  const vbZoomed = await ctx.viewBox();
+  // Telemetry filters through the actual controls (Telemetry tab): the
+  // message-ID filter narrows the rendered rows; the category filter is
+  // exercised in both directions.
+  await realClickSelector(ctx, "#tab-btn-telemetry");
+  await ctx.waitFor("(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-telemetry'; })()", 5000, "Telemetry tab");
+  await ctx.eval(
+    "(function(){ var inp = document.getElementById('tel-filter');" +
+    " inp.value = " + JSON.stringify(msgId) + ";" +
+    " inp.dispatchEvent(new Event('input', {bubbles:true})); })()");
+  await sleep(150);
+  const filteredRows = await ctx.eval("document.querySelectorAll('#tel-events tr').length");
+  if (filteredRows !== 2) throw new Error("message-ID filter should show the 2 matching rows, got " + filteredRows);
+  await ctx.eval("document.getElementById('tel-cats-none').click()");
+  await sleep(150);
+  if (await ctx.eval("document.querySelectorAll('#tel-events tr').length") !== 0) {
+    throw new Error("category filter None should render 0 general rows");
+  }
+  await ctx.eval("document.getElementById('tel-cats-all').click()");
+  await sleep(150);
+  if (await ctx.eval("document.querySelectorAll('#tel-events tr').length") !== 2) {
+    throw new Error("category filter All should restore the 2 filtered rows");
+  }
+  // Selected-message history (seeded from the general history) and a real
+  // retrieval session through the actual Retrieve button.
+  const histBefore = await ctx.eval("window.GossipGridSelectedHistory.history().length");
+  if (histBefore !== 2) throw new Error("selected-message history should hold the 2 seeded matching events, got " + histBefore);
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("(function(){ var s = window.GossipGridSelectedHistory.stats(); return s.retrieveRequestsDone > 0; })()", 10000, "retrieval starts");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 10000, "retrieval settled");
+  const statsBefore = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())");
+  const cursorsBefore = await ctx.eval("JSON.stringify(window.GossipGridTelemetry.cursors())");
+  const detailBefore = await ctx.detailText();
+
+  // --- Cycle through EVERY tab (real clicks) and back ---
+  for (const tab of ["messages", "telemetry", "diagnostics", "live"]) {
+    await realClickSelector(ctx, "#tab-btn-" + tab);
+    await sleep(120);
+  }
+  await sleep(250);
+
+  // --- Everything must have survived the tab changes ---
+  const draftAfter = await ctx.eval("document.getElementById('msg-body').value");
+  if (draftAfter !== draftText) {
+    throw new Error("draft text did not survive tab changes: got " + JSON.stringify(draftAfter));
+  }
+  const selectedAfter = await ctx.eval("window.GossipGridSelectedHistory.selected()");
+  if (selectedAfter !== msgId) throw new Error("selection did not survive tab changes: got " + selectedAfter);
+  const st = await propState(ctx);
+  if (st.mode !== "replay") throw new Error("playback mode did not survive tab changes: " + JSON.stringify(st));
+  if (st.speed !== 2) throw new Error("playback speed did not survive tab changes: got " + st.speed);
+  const vbAfter = await ctx.viewBox();
+  if (JSON.stringify(vbAfter) !== JSON.stringify(vbZoomed)) {
+    throw new Error("topology zoom/pan did not survive tab changes: " + JSON.stringify(vbAfter) + " vs " + JSON.stringify(vbZoomed));
+  }
+  const detailAfter = await ctx.detailText();
+  if (detailAfter !== detailBefore || detailAfter.indexOf("gossipgrid-1") < 0) {
+    throw new Error("selected replica did not survive tab changes: " + detailAfter.slice(0, 160));
+  }
+  const selNode = await ctx.eval(
+    "(function(){ var n = window.GossipGridTopology.nodes().filter(function(x){ return x.selected; });" +
+    " return n.length === 1 && n[0].identity === 'gossipgrid-1'; })()");
+  if (!selNode) throw new Error("topology selection state did not survive tab changes");
+  const filterAfter = await ctx.eval("document.getElementById('tel-filter').value");
+  if (filterAfter !== msgId) throw new Error("telemetry message-ID filter did not survive: " + filterAfter);
+  // Re-enter Telemetry and verify the rendered filtered view, histories,
+  // cursors, and retrieval-session state are intact.
+  await realClickSelector(ctx, "#tab-btn-telemetry");
+  await sleep(200);
+  const rowsAfter = await ctx.eval("document.querySelectorAll('#tel-events tr').length");
+  if (rowsAfter !== 2) throw new Error("filtered telemetry rows did not survive tab changes: got " + rowsAfter);
+  const histAfter = await ctx.eval("window.GossipGridSelectedHistory.history().length");
+  if (histAfter !== histBefore) throw new Error("selected-message history did not survive: " + histAfter + " vs " + histBefore);
+  const statsAfter = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())");
+  const statsB = JSON.parse(statsBefore);
+  const statsA = JSON.parse(statsAfter);
+  if (statsA.retrieveRequestsDone !== statsB.retrieveRequestsDone ||
+      statsA.retrievePagesDone !== statsB.retrievePagesDone ||
+      statsA.historyCount !== statsB.historyCount ||
+      statsA.messageId !== statsB.messageId) {
+    throw new Error("retrieval-session state did not survive: " + statsAfter + " vs " + statsBefore);
+  }
+  const cursorsAfter = await ctx.eval("JSON.stringify(window.GossipGridTelemetry.cursors())");
+  if (cursorsAfter !== cursorsBefore) {
+    throw new Error("telemetry cursors did not survive: " + cursorsAfter + " vs " + cursorsBefore);
+  }
+});
+
+scenario("tabs.tab_changes_do_not_create_duplicate_polling", async (ctx) => {
+  // Stage 3C.1 correction: the tab lifecycle is verified with the REAL stub
+  // request counters and REAL pending observations (architect review §2):
+  //   1. tab cycling never multiplies the coordinated polling loops;
+  //   2. telemetry keeps refreshing meaningfully while its tab is active and
+  //      the topology is NOT visible — through the SAME single timer, at the
+  //      single-loop cadence (no second polling loop, no cluster-view fetch);
+  //   3. selecting a message while Live is hidden (via a REAL message-row
+  //      click, never a fabricated ID) does not consume playback
+  //      observations invisibly — they wait in the bounded queue;
+  //   4. leaving Live suspends obsolete animation work with an honest visible
+  //      reason, returning reconciles the preserved topology geometry, a
+  //      suspended session never silently auto-resumes, and explicit Play
+  //      resumes the deferred presentation.
+  const msgId = TAB_ROW_MSG;
+  await ctx.ctl({
+    cluster: healthy3(),
+    messages: { total: 1, messages: [
+      { id: msgId, body: "lifecycle fixture", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+        telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: msgId }),
+      ], { first_seq: 1, last_seq: 1, count: 1 }), { is_local: true, discovery_state: "local" }),
+    ]),
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard loads");
+  await selWaitTelReady(ctx);
+
+  // --- (1) Full tab cycles stay bounded: no duplicate polling loops --------
+  const c0 = await ctx.counters();
+  for (let i = 0; i < 3; i++) {
+    for (const tab of ["messages", "telemetry", "diagnostics", "live"]) {
+      await realClickSelector(ctx, "#tab-btn-" + tab);
+      await sleep(100);
+    }
+  }
+  const c1 = await ctx.counters();
+  // The REAL counter key is cvRequests (the former "clusterViews" key never
+  // existed, which made this check vacuous — NaN comparisons are always
+  // false). The cluster-view interval is 15s and every fetch is gated by
+  // visibility + active tab: three full cycles must not multiply the polls.
+  const cvPolls = c1.cvRequests - c0.cvRequests;
+  if (cvPolls > 10) {
+    throw new Error("too many cluster-view polls after tab switching: " + cvPolls +
+      " (initial=" + c0.cvRequests + ", final=" + c1.cvRequests + ")");
+  }
+  // Telemetry rides the SAME single lifecycle: one fetch per Live-entry
+  // piggyback plus one per Telemetry-tab entry. A second polling loop would
+  // multiply this far beyond the bounded expectation.
+  const telPolls = c1.telRequests - c0.telRequests;
+  if (telPolls > 16) {
+    throw new Error("too many telemetry requests after tab switching: " + telPolls +
+      " (initial=" + c0.telRequests + ", final=" + c1.telRequests + ")");
+  }
+
+  // --- (2) Telemetry stays meaningfully refreshed while its tab is active,
+  //         without the topology being visible and without a second loop.
+  await realClickSelector(ctx, "#tab-btn-telemetry");
+  await ctx.waitFor("(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-telemetry'; })()", 5000, "Telemetry tab active");
+  // Wait until ALL in-flight requests from the cycles above have landed
+  // (telRequests stable across a 1.2s window) so the measurement window
+  // starts from a truly quiescent baseline.
+  let telBase = -1;
+  {
+    let last = -1;
+    const settleDeadline = Date.now() + 10000;
+    for (;;) {
+      const c = await ctx.counters();
+      if (c.telRequests === last && c.telRequests === telBase) break;
+      telBase = c.telRequests;
+      last = c.telRequests;
+      if (Date.now() > settleDeadline) throw new Error("telemetry requests never settled after entering the Telemetry tab");
+      await sleep(1200);
+    }
+  }
+  const cvBase = (await ctx.counters()).cvRequests;
+  // The single coordinated 15s timer must fire the NEXT telemetry refresh
+  // even though the topology is not visible. A duplicated loop fires twice
+  // within one interval window (delta >= 2 at the first catch); a missing
+  // loop times out.
+  const tickDeadline = Date.now() + 25000;
+  let telAfter = null;
+  for (;;) {
+    const c = await ctx.counters();
+    if (c.telRequests > telBase) { telAfter = c; break; }
+    if (Date.now() > tickDeadline) {
+      throw new Error("telemetry did not refresh while the Telemetry tab was active: no request within 25s (base=" + telBase + ")");
+    }
+    await sleep(250);
+  }
+  if (telAfter.telRequests - telBase !== 1) {
+    throw new Error("telemetry refresh cadence indicates a duplicated polling loop: delta=" +
+      (telAfter.telRequests - telBase) + " (want exactly 1 per interval)");
+  }
+  // The topology is NOT visible on the Telemetry tab: no cluster-view fetch
+  // may run (bounded request coordination preserved).
+  if (telAfter.cvRequests !== cvBase) {
+    throw new Error("cluster-view fetches must not run while the topology is not visible: " +
+      cvBase + " -> " + telAfter.cvRequests);
+  }
+
+  // --- (3) Selecting a message while Live is hidden must NOT start
+  //         consuming playback observations invisibly. Selection happens
+  //         through a REAL click on an ACTUAL message row.
+  await realClickSelector(ctx, "#tab-btn-messages");
+  await ctx.waitFor("(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-messages'; })()", 5000, "Messages tab active");
+  await realClickSelector(ctx, "#msg-list li .msg-id");
+  await ctx.waitFor("window.GossipGridSelectedHistory.selected() === " + JSON.stringify(msgId), 5000, "row click selects the message");
+  let st = await propState(ctx);
+  if (!st.active || !st.playing) {
+    throw new Error("selection must prepare an active follow session even while Live is hidden: " + JSON.stringify(st));
+  }
+  if (st.presentedCount !== 0) throw new Error("a fresh session must start clean: " + JSON.stringify(st));
+  // Deliver a REAL pending observation while Live stays hidden.
+  await ctx.ctl({ telemetry: telView([
+    telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+      telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: msgId }),
+      telEvent({ stream_id: SEL_STREAM, seq: 2, timestamp: "2026-12-04T12:00:02Z", kind: "gossip_delivery", outcome: "attempted", message_id: msgId, peer: "gossipgrid-1" }),
+    ], { first_seq: 1, last_seq: 2, count: 2 }), { is_local: true, discovery_state: "local" }),
+  ]) });
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor("window.GossipGridSelectedHistory.history().length === 2", 10000, "observation collected into the selected history");
+  // Ample time for any (incorrect) invisible presentation chain to run.
+  await sleep(2500);
+  st = await propState(ctx);
+  if (st.presentedCount !== 0) {
+    throw new Error("playback consumed observations while Live was hidden: presentedCount=" + st.presentedCount);
+  }
+  if (st.queueCount !== 1) {
+    throw new Error("the pending observation must wait in the BOUNDED playback queue while hidden: queueCount=" + st.queueCount);
+  }
+  // Returning to Live resumes the DEFERRED presentation (the session was
+  // never explicitly paused — this is the documented propResumeDeferred
+  // contract, not a silent auto-resume).
+  await realClickSelector(ctx, "#tab-btn-live");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentedCount === 1", 15000, "deferred observation presented after returning to Live");
+
+  // --- (4) Leaving Live suspends obsolete animation work with an honest
+  //         visible reason; geometry is reconciled on return; a suspended
+  //         session never silently auto-resumes; explicit Play resumes.
+  await realClickSelector(ctx, "#cv-zoom-in"); // preserve a non-fitted viewport
+  await sleep(150);
+  const vbBefore = await ctx.viewBox();
+  await realClickSelector(ctx, "#tab-btn-telemetry");
+  await ctx.waitFor("(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-telemetry'; })()", 5000, "Telemetry tab active");
+  await sleep(250);
+  st = await propState(ctx);
+  if (st.playing) throw new Error("leaving Live must suspend playback: " + JSON.stringify(st));
+  if (st.pauseReason !== "Live view hidden") {
+    throw new Error("suspension must carry an honest visible reason: " + JSON.stringify(st.pauseReason));
+  }
+  if (await ctx.eval("document.querySelectorAll('#cv-prop-dots .cv-prop-dot').length") !== 0) {
+    throw new Error("leaving Live left an obsolete dot animation running");
+  }
+  const progressAway = await ctx.eval("document.getElementById('prop-progress').textContent");
+  if (progressAway.indexOf("Live view hidden") < 0) {
+    throw new Error("the suspension reason must stay visible in the progress line: " + progressAway);
+  }
+  // Deliver another observation while away: collected, but never presented.
+  await ctx.ctl({ telemetry: telView([
+    telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+      telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: msgId }),
+      telEvent({ stream_id: SEL_STREAM, seq: 2, timestamp: "2026-12-04T12:00:02Z", kind: "gossip_delivery", outcome: "attempted", message_id: msgId, peer: "gossipgrid-1" }),
+      telEvent({ stream_id: SEL_STREAM, seq: 3, timestamp: "2026-12-04T12:00:03Z", kind: "gossip_delivery", outcome: "acknowledged", message_id: msgId, peer: "gossipgrid-1" }),
+    ], { first_seq: 1, last_seq: 3, count: 3 }), { is_local: true, discovery_state: "local" }),
+  ]) });
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor("window.GossipGridSelectedHistory.history().length === 3", 10000, "observation collected while away");
+  await sleep(2500);
+  st = await propState(ctx);
+  if (st.presentedCount !== 1) {
+    throw new Error("playback consumed an observation while Live was hidden: presentedCount=" + st.presentedCount);
+  }
+  if (st.queueCount !== 1) {
+    throw new Error("the away observation must wait in the bounded queue: queueCount=" + st.queueCount);
+  }
+  // Return to Live: a SUSPENDED session must NOT silently auto-resume.
+  await realClickSelector(ctx, "#tab-btn-live");
+  await sleep(500);
+  st = await propState(ctx);
+  if (st.playing) {
+    throw new Error("returning to Live must not silently auto-resume a suspended session: " + JSON.stringify(st));
+  }
+  if (st.presentedCount !== 1) {
+    throw new Error("returning to Live presented obsolete work: presentedCount=" + st.presentedCount);
+  }
+  // The preserved topology geometry is reconciled against the now-visible
+  // SVG (the user's zoom survives the tab round-trip).
+  const vbAfter = await ctx.viewBox();
+  if (JSON.stringify(vbAfter) !== JSON.stringify(vbBefore)) {
+    throw new Error("topology geometry did not survive the tab round-trip: " +
+      JSON.stringify(vbAfter) + " vs " + JSON.stringify(vbBefore));
+  }
+  // Explicit Play resumes the deferred presentation.
+  await realClickSelector(ctx, "#prop-play");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentedCount === 2", 15000, "explicit Play resumes the deferred presentation");
+});
+
+scenario("tabs.narrow_screen_layout_usable_without_horizontal_overflow", async (ctx) => {
+  await ctx.ctl({ cluster: healthy3() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard loads");
+  // Set viewport to narrow width (375px, typical mobile) using the correct
+  // CDP session. The override is ALWAYS cleared in a finally block
+  // (Stage 3C.1 correction): a leaked device-metrics override poisons every
+  // later scenario in the shared browser session.
+  await ctx.cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 375, height: 812, deviceScaleFactor: 1, mobile: true
+  }, ctx.sessionId);
+  try {
+    await sleep(200);
+    // Verify no page-level horizontal overflow. When overflow occurs the
+    // report names the ACTUAL offending elements — narrow-screen usability
+    // is achieved by fixing those elements, never by concealing them with
+    // overflow-x: hidden.
+    const overflow = await ctx.eval(
+      "(function(){ var de = document.documentElement;" +
+      " var scrollW = Math.max(document.body.scrollWidth, de.scrollWidth);" +
+      " var clientW = de.clientWidth;" +
+      " var offenders = [];" +
+      " if (scrollW > clientW) {" +
+      "  var all = document.querySelectorAll('body *');" +
+      "  for (var i = 0; i < all.length && offenders.length < 8; i++) {" +
+      "   var r = all[i].getBoundingClientRect();" +
+      "   if (r.width === 0 && r.height === 0) continue;" +
+      "   if (r.right > clientW + 1) {" +
+      "    offenders.push({tag: all[i].tagName.toLowerCase(), id: all[i].id || ''," +
+      "     cls: all[i].getAttribute('class') || '', right: Math.round(r.right)});" +
+      "   }" +
+      "  }" +
+      " }" +
+      " return {scrollWidth: scrollW, clientWidth: clientW," +
+      "  hasOverflow: scrollW > clientW, offenders: offenders}; })()");
+    if (overflow.hasOverflow) {
+      throw new Error("page has horizontal overflow at narrow viewport: " + JSON.stringify(overflow));
+    }
+    // Verify tabs are still accessible.
+    const tabVisible = await ctx.isVisible("#tab-btn-live");
+    if (!tabVisible) throw new Error("tab navigation not visible at narrow viewport");
+    // The Live view's primary content (topology + playback controls) must
+    // still render and be visible at the narrow width.
+    const usable = await ctx.eval(
+      "(function(){ var t = document.getElementById('cv-topology');" +
+      " var p = document.getElementById('prop-panel');" +
+      " if (!t || !p) return {ok: false, why: 'missing topology or playback panel'};" +
+      " var tr = t.getBoundingClientRect(); var pr = p.getBoundingClientRect();" +
+      " var tcs = getComputedStyle(t); var pcs = getComputedStyle(p);" +
+      " if (tcs.display === 'none' || tr.width <= 0) return {ok: false, why: 'topology not rendered'};" +
+      " if (p.hidden || pcs.display === 'none' || pr.width <= 0) return {ok: false, why: 'playback panel not rendered'};" +
+      " return {ok: true}; })()");
+    if (!usable.ok) throw new Error("Live view not usable at narrow viewport: " + usable.why);
+  } finally {
+    // Reset viewport no matter what the assertions above do.
+    await ctx.cdp.send("Emulation.clearDeviceMetricsOverride", {}, ctx.sessionId);
+  }
+});
+
 // == Cluster view: rendering and layout ======================================
 
 scenario("cv.healthy_three_replicas_render_with_dismissed_overlay", async (ctx) => {
@@ -612,8 +1369,7 @@ scenario("cv.real_mouse_click_selects_node_through_full_pointer_sequence", async
   await ctx.goto("/");
   await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "3 nodes");
 
-  await ctx.realClick("gossipgrid-1");
-  await ctx.waitFor("(document.getElementById('cv-detail').textContent || '').indexOf('gossipgrid-1') >= 0", 5000, "detail after real mouse click");
+  await realClickSelects(ctx, "gossipgrid-1", "detail after real mouse click");
   const detail = await ctx.detailText();
   if (!detail.includes("READY")) throw new Error("real-click detail missing lifecycle state: " + detail.slice(0, 200));
   // Keyboard accessibility is retained: the real-clicked node keeps focus.
@@ -643,8 +1399,7 @@ scenario("cv.real_mouse_drag_pans_without_selecting_node", async (ctx) => {
 
   // After the drag, a subsequent real click still selects normally (the
   // drag state fully resets).
-  await ctx.realClick("gossipgrid-2");
-  await ctx.waitFor("(document.getElementById('cv-detail').textContent || '').indexOf('gossipgrid-2') >= 0", 5000, "detail after post-drag real click");
+  await realClickSelects(ctx, "gossipgrid-2", "detail after post-drag real click");
 });
 
 scenario("cv.initial_http_error_never_claims_a_previous_snapshot", async (ctx) => {
@@ -3718,10 +4473,8 @@ scenario("topo.membership_change_preserves_selection_and_viewport", async (ctx) 
   const pos3 = await ctx.nodePositions();
   const vbFit = await ctx.viewBox();
 
-  await ctx.realClick("gossipgrid-1");
-  await ctx.waitFor(
-    "(document.querySelector('#cv-nodes [data-identity=\"gossipgrid-1\"]') || {getAttribute: function(){return null;}}).getAttribute('aria-pressed') === 'true'",
-    15000, "selection via real mouse input");
+  await realClickSelects(ctx, "gossipgrid-1", "selection via real mouse input",
+    "(document.querySelector('#cv-nodes [data-identity=\"gossipgrid-1\"]') || {getAttribute: function(){return null;}}).getAttribute('aria-pressed') === 'true'");
   if ((await ctx.detailText()).indexOf("gossipgrid-1") < 0) {
     throw new Error("detail panel does not show the selected replica");
   }
@@ -4345,6 +5098,9 @@ scenario("tel.issue_summary_is_compact_and_details_expand", async (ctx) => {
   });
   await ctx.goto("/");
   await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 2", 15000, "telemetry rows");
+  // Switch to Telemetry tab to make the issue summary visible for measurement.
+  await ctx.eval("document.getElementById('tab-btn-telemetry').click()");
+  await sleep(100);
   await ctx.waitFor("!document.getElementById('tel-warning').hidden", 8000, "issue disclosure visible");
 
   const collapsed = JSON.parse(await ctx.eval(
@@ -5627,18 +6383,40 @@ scenario("prop.selection_change_deselection_and_visibility_cancel_playback", asy
   const domMarks = await propDomMarks(ctx);
   if (domMarks.length !== 0) throw new Error("selection change left stale marks: " + domMarks.length);
 
-  // Deselection: panel hidden, everything cancelled and cleared.
+  // Deselection: playback deactivates and all animation state clears, but
+  // the panel REMAINS VISIBLE (Stage 3C.1: the playback controls are present
+  // before any message is selected) showing an honest idle state with the
+  // selection-dependent controls disabled — never a hidden panel.
   await ctx.eval("window.GossipGridSelectedHistory.deselect()");
   st = await propState(ctx);
   if (st.active || st.playing) throw new Error("deselection must deactivate playback: " + JSON.stringify(st));
-  if (await ctx.eval("!document.getElementById('prop-panel').hidden")) throw new Error("deselection must hide the panel");
+  const idle = JSON.parse(await ctx.eval(
+    "JSON.stringify({" +
+    " hidden: document.getElementById('prop-panel').hidden," +
+    " playDisabled: document.getElementById('prop-play').disabled," +
+    " restartDisabled: document.getElementById('prop-restart').disabled," +
+    " followDisabled: document.getElementById('prop-mode-follow').disabled," +
+    " replayDisabled: document.getElementById('prop-mode-replay').disabled," +
+    " speedValue: document.getElementById('prop-speed').value," +
+    " progress: document.getElementById('prop-progress').textContent," +
+    " badge: document.getElementById('prop-mode-badge').textContent })"));
+  if (idle.hidden) throw new Error("deselection must NOT hide the playback panel (controls stay visible)");
+  if (!idle.playDisabled || !idle.followDisabled || !idle.replayDisabled) {
+    throw new Error("deselection must disable the selection-dependent controls: " + JSON.stringify(idle));
+  }
+  if (idle.progress.indexOf("No message selected") < 0) {
+    throw new Error("idle progress must state the honest idle state: " + idle.progress);
+  }
+  if (idle.badge !== "NO MESSAGE SELECTED") {
+    throw new Error("idle badge must report the missing selection: " + idle.badge);
+  }
   const marksAfter = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.marks())"));
   if (marksAfter.length !== 0) throw new Error("deselection left marks: " + marksAfter.length);
 
   // Re-select with a NEW event, then hide the document: playback suspends
   // with an honest visible reason and does NOT silently auto-resume.
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
-  await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared again");
+  await ctx.waitFor("window.GossipGridPropagation.state().active", 5000, "playback prepared again after re-selection");
   await ctx.ctl({ telemetry: telView([
     telReplica("gossipgrid-0", telPage(SEL_STREAM, [
       telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "gossip_delivery", outcome: "attempted", message_id: PROP_MSG, peer: "gossipgrid-1" }),

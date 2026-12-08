@@ -16,7 +16,9 @@ propagation history and historical-retrieval correctness) implemented and locall
 accepted; full Milestone 7B acceptance remains outstanding. Stage 3B (topology and interface
 refinements) is implemented and locally tested (2026-12-07), and Stage 3C (animated message
 propagation, including the playback-correctness corrections) is implemented and locally tested
-**ONLY** (2026-12-07) — not cluster-verified.
+**ONLY** (2026-12-07) — not cluster-verified. Stage 3C.1 (Live Interface Refinement: the tabbed
+dashboard, the compact Live layout, and the tab-aware polling/playback lifecycle) is implemented
+and locally tested (2026-12-08) — not cluster-verified; see its implementation notes below.
 Stage 4 remains designed but not implemented; the propagation animation is **Stage 3C** scope,
 not Stage 3B. This document defines the
 design for a cluster-wide view that composes per-replica diagnostics into a single operator-facing
@@ -1558,6 +1560,121 @@ five-replica acceptance capture) badged as synthetic fixture data.
 - Replay covers only the bounded snapshot window; older retained events require explicit
   retrieval (Stage 3A) and then join subsequent replays.
 - Per-replica message counts and convergence evidence remain Stage 3/Stage 4 design scope.
+
+#### Stage 3C.1 — Live Interface Refinement (implemented 2026-12-08)
+
+**Depends on:** Stage 1 (topology and cluster view), Stage 2 (telemetry panel and its
+collection lifecycle), Stage 3A (selected-message history and retrieval), Stage 3C
+(propagation playback and its controls).
+
+**Implementation status:** Stage 3C.1 is implemented and locally tested (2026-12-08); it is
+NOT cluster-verified and NOT architect-accepted (the 2026-12-08 architect review rejected the
+first completion report; the findings are addressed in this pass). Full Milestone 7B
+acceptance remains outstanding.
+
+Live Kubernetes verification demonstrated that the vertically stacked interface made it
+difficult to submit a message and observe its propagation without immediate scrolling.
+Stage 3C.1 reorganizes the EXISTING functionality into a compact tabbed dashboard. It is
+layout and navigation ONLY: no gossip behavior, replication protocol, telemetry producer,
+playback ordering, event semantics, history bound, authentication behavior, endpoint,
+transport, or dependency changes; no frontend framework, routing dependency, or new backend
+API; the established visual identity is preserved.
+
+**Tabbed interface.** Four accessible tabs replace the single vertical stack: **Live** (the
+default authenticated view: topology, composer, selected-message summary, playback controls,
+and selected-replica details), **Messages** (the complete message list and message
+selection), **Telemetry** (general activity, selected-message history, category filters,
+historical retrieval, and collection diagnostics), and **Diagnostics** (the existing cluster,
+discovery, lifecycle, configuration, and health diagnostics). The tabs use native
+`role="tablist"`/`role="tab"`/`role="tabpanel"` semantics with arrow-key navigation, visible
+focus, and correct hidden-panel behavior. Every panel keeps its EXISTING implementation —
+functionality was reorganized, never duplicated: the composer moved from Messages to Live
+with its submission logic unchanged, the telemetry panel kept its piggybacked collection
+lifecycle, and the diagnostics panel is unchanged.
+
+**Live layout.** The Live view is a two-column grid on desktop (topology left; composer,
+selected-message summary, and replica details right) and stacks responsively on narrow
+screens. Three corrections from the first pass are load-bearing:
+
+- The playback panel is ALWAYS visible in the Live tab — playback controls remain visible
+  before any message is selected, deliberately superseding the earlier hide-the-panel
+  behavior. Controls that require a selected message (mode, play, restart) are disabled
+  until then and the speed control stays configurable through the actual visible
+  user-interaction surface; deselection returns the panel to an honest idle state
+  ("NO MESSAGE SELECTED", progress stating the selection is absent) rather than hiding it.
+- The former nested topology/detail grid (`.cluster-view-body`) is REMOVED. Selected-replica
+  details live in the right column beneath the composer and the selected-message summary,
+  keeping them compact and readable beside the topology.
+- Lengthy explanations and legends (the topology guide and the playback legend/notes) move
+  into native `<details>`/`<summary>` disclosures so the primary content stays compact while
+  the full information is preserved and keyboard- and screen-reader-accessible.
+
+At a representative 1280x900 desktop viewport the topology, the composer, and the PRIMARY
+playback controls are simultaneously fully visible without scrolling, before AND after a
+selection — verified against ACTUAL rendered geometry through a real CDP viewport override
+(`Emulation.setDeviceMetricsOverride`, always cleared in a `finally` block), not DOM
+presence. The viewport assertion is deliberately not weakened to omit playback controls.
+
+**Navigation and state preservation.** Tab changes hide panels with CSS (`display:none`),
+never by removing DOM, so switching tabs does not recreate application state. Preserved
+across a full tab cycle: the selected message and selected replica, unsubmitted draft text,
+telemetry histories, retrieval sessions, filters, and cursors, playback speed and mode,
+topology zoom and pan, and the authenticated session. Selecting an existing message in
+Messages gives convenient visible feedback (the selected row is highlighted and the
+Live right column shows the selected-message summary) with a "View Telemetry" button that
+navigates to the message's detailed telemetry. The behavioral suite verifies this with an
+ACTUAL message row click through the real UI — never a fabricated ID passed directly to the
+public JavaScript interface.
+
+**Tab lifecycle coordination.** The cluster-view polling loop remains ONE bounded,
+visibility-aware loop; telemetry collection piggybacks on it (no second timer). The
+lifecycle is tab-aware rather than purely viewport-driven:
+
+- While the Telemetry tab is active, telemetry keeps refreshing meaningfully (exactly one
+  request per interval — verified with the stub server's real request counters) even though
+  the topology is not visible, without creating another polling loop.
+- Selecting a message while Live is hidden queues its observations without consuming the
+  playback presentation invisibly: the queue count advances while the presented count
+  stays at zero until Live becomes visible.
+- Leaving Live suspends obsolete animation work with an honest reason (for example "Live
+  view hidden"); returning reconciles the preserved viewport geometry against the visible
+  SVG and resumes only DEFERRED presentation — a session that was explicitly paused is
+  never auto-resumed, and Play resumes it explicitly.
+- Document visibility handling and the bounded request coordination are unchanged.
+
+**Narrow screens.** The layout stacks responsively and the control rows wrap
+(`flex-wrap`), so no page-level horizontal overflow is introduced; the behavioral suite
+verifies actual narrow-screen usability (the topology and playback panel still render and
+are usable) with the emulated viewport restored in a `finally` block.
+
+**Testing.** The headless-Chrome behavioral suite grew from 108 to 118 scenarios (required
+gate): Live is the default authenticated view; all four tabs expose their intended
+functionality; keyboard navigation and focus work; the 1280x900 geometry is verified before
+and after selection; playback speed is configurable before selection; submitting from Live
+immediately selects the message and prepares propagation; selecting an existing message
+allows viewing its propagation in Live; draft text, selections, filters, histories,
+cursors, playback preferences, and topology zoom/pan survive tab changes; tab changes
+create no duplicate polling (verified with real request counters) and no obsolete animation
+work; and the narrow-screen layout stays usable. One harness subtlety is recorded: after a
+tab round-trip, the coordinated cluster-view refresh can replace the topology node DOM
+between the pointerdown and pointerup of a REAL CDP mouse click, so the browser correctly
+fires no click event; the state-preservation scenario retries the real pointer input a
+bounded number of times instead of falling back to synthetic `dispatchEvent` (which would
+not exercise the real browser event pipeline).
+
+**Ancillary correction.** The stale `SetRenewedSessionCookie` source comment (which overstated
+the browser-side absolute-expiration guarantee) is corrected to state that Max-Age is relative
+to the browser's receipt time per RFC 6265 and that the signed absolute deadline remains the
+authoritative, server-re-enforced boundary. The authentication implementation itself is
+unchanged.
+
+**Limitations:**
+
+- Not cluster-verified: the tabbed dashboard has not been exercised in a real cluster.
+- The telemetry table on very narrow screens still requires horizontal scrolling with
+  nowrap columns (pre-existing, recorded in the Stage 3B notes; untouched here).
+- Playback presentation still lags reality by the polling interval plus collection delay
+  (Stage 3C semantics, unchanged).
 
 #### Stage 3 — Replication visualization
 

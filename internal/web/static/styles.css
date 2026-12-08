@@ -31,6 +31,149 @@ html, body {
   max-width: 1200px;
   margin: 0 auto;
   padding: 16px;
+  /* Deliberately NO overflow-x hiding (Stage 3C.1 correction): narrow-screen
+     usability is verified by fixing the actual overflowing elements, never by
+     concealing content that exceeds the viewport. */
+}
+
+/* Tabbed interface (Stage 3C.1): four accessible tabs.
+   Tab switching preserves all application state. Native HTML, CSS, JavaScript only. */
+.tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 2px solid var(--border);
+  margin-bottom: 16px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.tab {
+  padding: 10px 20px;
+  background: transparent;
+  border: none;
+  border-bottom: 3px solid transparent;
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+  font-family: inherit;
+}
+.tab:hover {
+  color: var(--text);
+}
+.tab.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+.tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 4px 4px 0 0;
+}
+
+/* Tab panels: only the active panel is visible. Inactive panels are hidden but
+   their DOM state (selections, filters, histories) persists. */
+.tab-panel {
+  display: none;
+}
+.tab-panel.active {
+  display: block;
+}
+
+/* Live view layout: two-column grid on desktop (topology left, composer/selected right),
+   single-column stack on narrow screens. At 1280x900 viewport, all three elements
+   (topology, composer, playback controls) are simultaneously visible without scrolling. */
+.live-layout {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+}
+@media (min-width: 1024px) {
+  .live-layout {
+    grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
+  }
+}
+.live-left {
+  min-width: 0;
+}
+.live-right {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* Live view composer panel: compact form at the top of the right column. */
+.live-composer-panel {
+  margin-bottom: 0;
+}
+
+/* Live view selected-message summary: compact card showing the selected message
+   and quick navigation to its detailed telemetry. Hidden when no message selected. */
+.live-selected-panel {
+  margin-bottom: 0;
+}
+.live-selected-id {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-all;
+  margin-bottom: 12px;
+  padding: 8px;
+  background: var(--code-bg);
+  border-radius: 6px;
+}
+.live-selected-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Accessible expandable explanation sections (Stage 3C.1 correction): the
+   topology guide and the playback legend/notes move into native
+   <details>/<summary> disclosures so the Live left column stays compact
+   (topology + primary playback controls visible at 1280x900) while the full
+   information remains keyboard- and screen-reader-accessible. Mirrors the
+   established .tel-help pattern. */
+.live-help {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.live-help > summary {
+  cursor: pointer;
+  color: var(--accent-dark);
+  list-style: none;
+}
+.live-help > summary::-webkit-details-marker { display: none; }
+.live-help > summary::before { content: "▸ "; }
+.live-help[open] > summary::before { content: "▾ "; }
+.live-help > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.live-help-body {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--code-bg);
+  line-height: 1.55;
+}
+.live-help-body p { margin: 0 0 8px; }
+.live-help-body p:last-child { margin-bottom: 0; }
+
+/* Selected-replica details panel (Stage 3C.1): the detail host sits inside a
+   right-column panel, so its standalone frame is removed — it reads as an
+   inset section beneath the "Replica Details" heading. */
+.live-replica-panel .cluster-detail-panel {
+  border: none;
+  background: transparent;
+  padding: 0;
+  max-height: 300px;
+  overflow-y: auto;
 }
 
 /* Header */
@@ -347,6 +490,20 @@ form .form-row { margin-bottom: 12px; }
   padding-left: 8px;
   padding-right: 8px;
 }
+/* Selected message row (Stage 3C.1): selecting a message in the Messages tab
+   gives VISIBLE feedback — the row is highlighted and marked, and a explicit
+   navigation button appears so the user can jump straight to the Live view's
+   propagation playback. The tint works in both appearances. */
+.msg-list li.msg-selected-row {
+  background: rgba(37, 99, 235, 0.10);
+  border-radius: 6px;
+  padding-left: 8px;
+  padding-right: 8px;
+  outline: 1px solid rgba(37, 99, 235, 0.45);
+}
+.msg-view-live {
+  margin-top: 6px;
+}
 
 /* Telemetry panel (Milestone 6B Stage 2) */
 .telemetry-panel .cluster-view-controls {
@@ -643,6 +800,9 @@ form .form-row { margin-bottom: 12px; }
 .cluster-view-controls {
   display: flex;
   align-items: center;
+  /* Wrap on narrow viewports: the control row must never force page-level
+     horizontal overflow (Stage 3C.1 narrow-screen correction). */
+  flex-wrap: wrap;
   gap: 10px;
   font-size: 13px;
 }
@@ -680,16 +840,9 @@ form .form-row { margin-bottom: 12px; }
   color: var(--warn);
   font-weight: 500;
 }
-.cluster-view-body {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
-  gap: 16px;
-}
-@media (max-width: 767px) {
-  .cluster-view-body {
-    grid-template-columns: 1fr;
-  }
-}
+/* The former nested topology/detail grid (.cluster-view-body) is REMOVED
+   (Stage 3C.1 correction): replica details now live in the Live right column
+   beneath the composer and selected-message summary (.live-replica-panel). */
 .cluster-topology-container {
   position: relative;
   background: var(--bg);
@@ -932,19 +1085,19 @@ form .form-row { margin-bottom: 12px; }
 
 /* Propagation playback (Milestone 6B Stage 3C) */
 .prop-panel {
-  margin-top: 16px;
-  padding-top: 12px;
+  margin-top: 8px;
+  padding-top: 10px;
   border-top: 2px solid var(--border);
 }
-.prop-panel[hidden] {
-  display: none;
-}
+/* The panel is ALWAYS visible in the Live tab (Stage 3C.1 correction):
+   playback controls remain visible before message selection; controls that
+   require a selection are disabled instead of hiding the whole panel. */
 .prop-header {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 .prop-title {
   font-size: 14px;
@@ -974,7 +1127,7 @@ form .form-row { margin-bottom: 12px; }
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 .prop-modes,
 .prop-transport {
@@ -999,14 +1152,14 @@ form .form-row { margin-bottom: 12px; }
 .prop-progress {
   font-size: 12px;
   color: var(--muted);
-  margin-bottom: 4px;
+  margin-bottom: 2px;
 }
 /* The current-event description is the authoritative plain-language account
    of what is being presented; min-height avoids layout shift between events. */
 .prop-current {
   font-size: 13px;
   font-weight: 500;
-  margin: 0 0 8px;
+  margin: 0 0 6px;
   min-height: 1.5em;
   overflow-wrap: anywhere;
 }
@@ -1157,6 +1310,7 @@ form .form-row { margin-bottom: 12px; }
   .tel-issue-failure .tel-issue-tag { color: #fcd34d; border-color: #78350f; }
   .tel-issues.tel-issues-failure > summary { color: #fcd34d; }
   .tel-help > summary { color: #93c5fd; }
+  .live-help > summary { color: #93c5fd; }
   /* Stage 3C propagation palette: the light-tuned mark colors keep the
      canonical values (the documented palette the behavioral suite pins), but
      the two dimmest — duplicate slate and expired stone — fall below readable

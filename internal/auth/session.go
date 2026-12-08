@@ -325,10 +325,13 @@ func SetSessionCookie(w http.ResponseWriter, cookieValue, csrfToken string, secu
 // The browser-side expiry is the session's ORIGINAL absolute deadline, never
 // a fresh now+SessionTTL: absoluteExpiry is the session's EXP (issued-at +
 // SessionTTL, from the validated payload). Max-Age is the remaining whole
-// seconds until that deadline (clamped at 0), so the cookie can never
-// outlive the absolute session lifetime even if the server and browser
-// clocks drift. The security attributes (HttpOnly, Secure, SameSite=Strict,
-// Path=/) match the original session cookie exactly.
+// seconds until that deadline (clamped at 0). Per RFC 6265, Max-Age is
+// relative to the browser's RECEIPT time, not the server's issuance time; a
+// delayed response can therefore leave a browser-side cookie outliving the
+// signed absolute deadline. The signed absolute deadline is authoritative and
+// re-enforced server-side on every request, so the browser-side artifact does
+// not weaken the security boundary. The security attributes (HttpOnly,
+// Secure, SameSite=Strict, Path=/) match the original session cookie exactly.
 func SetRenewedSessionCookie(w http.ResponseWriter, cookieValue string, secure bool, now, absoluteExpiry time.Time) {
 	maxAge := int(absoluteExpiry.Sub(now).Seconds())
 	if maxAge < 0 {
