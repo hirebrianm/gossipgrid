@@ -1676,6 +1676,157 @@ unchanged.
 - Playback presentation still lags reality by the polling interval plus collection delay
   (Stage 3C semantics, unchanged).
 
+#### Stage 3C.2 — Propagation Visualization Refinement (implemented 2026-12-08)
+
+**Depends on:** Stage 1 (topology), Stage 2 (telemetry collection), Stage 3A
+(selected-message history and retrieval), Stage 3C (propagation playback), and
+Stage 3C.1 (tabbed Live layout).
+
+**Implementation status:** Stage 3C.2 is implemented and locally tested (2026-12-08); it is
+NOT cluster-verified and NOT architect-reviewed. Full Milestone 7B acceptance remains
+outstanding.
+
+Stage 3C stepped EVERY recorded event through the animation, so a typical
+five-replica propagation spent most of its steps on routine outbound attempts,
+validated acknowledgments, and duplicate receptions — correct, but slow to read and
+cluttered on screen. Separately, a real defect in the topology refresh cycle could
+swallow a user's node selection. Stage 3C.2 refines presentation clarity and pacing,
+adds an at-a-glance propagation summary, and fixes the click race. It changes
+PRESENTATION ONLY: no gossip behavior, replication protocol, telemetry producer,
+event semantics, recording, retrieval, history bound, authentication, endpoint,
+transport, or dependency changes; no frontend framework; the established visual
+identity, lifecycle colors, observer indication, identity resolution, and authority
+distinctions are all preserved.
+
+**Presentation modes.** Two modes present the SAME actual recorded telemetry —
+nothing is fabricated, dropped, reordered, and no causal relationship is inferred:
+
+- **Propagation** (the DEFAULT) steps only the recorded propagation story: origin
+  storage, confirmed insertions, sender-observed failures, conflicts, expirations,
+  and other non-animated observations. ROUTINE representations — outbound
+  delivery attempts, validated acknowledgments, duplicate receptions — are
+  SUMMARIZED, never individually stepped: they stay in the underlying history and
+  in the numerical summary, they just do not consume animation steps. The progress
+  line reports the exact number of summarized routine events (never silently
+  dropped), and the mode badge names the active presentation.
+- **Detailed traffic** preserves the Stage 3C behavior: every recorded event with
+  a representation is stepped individually.
+
+Switching modes is a USER PREFERENCE (like speed and driver mode): it cancels
+transient animation work, PRESERVES the follow queue, bounded snapshot, retrieval
+cursors, presented-key dedup state, accumulated marks, event collection, retained
+histories, and authority information; reschedules an active playing session under
+the new presentation; a paused session stays paused (a switch never silently
+resumes playback); and no timer or animation frame is stranded either way.
+
+A replay that runs out of events — including a snapshot whose FINAL entries are
+routine events consumed as summaries with nothing to animate — settles to the
+honest completed state: playback stops, the progress line reports the completion,
+and the visible AND accessible controls synchronize with it (the control offers
+Play, which restarts the same bounded snapshot; it never offers to pause a
+playback that is not running and has nothing left to pause).
+
+**Pacing.** The default dwell (700 ms) and dot-animation (600 ms) durations were
+tuned so a TYPICAL five-replica propagation in the default Propagation presentation
+reads within several seconds — about 1.3 s per stepped event at 1×, so five steps
+take roughly six seconds. Speed remains user-adjustable (0.25× study … 4×),
+Detailed traffic remains available for event-by-event replay, and the pacing
+changes affect presentation only — never collection, recording, or observed
+timestamps. The behavioral suite uses the documented `propStepMs` / `propAnimMs`
+seams instead of these defaults.
+
+**Compact propagation summary.** A compact summary renders near the topology and
+counts OBSERVED EVENTS from the available selected-message history — derived
+independently of the presentation mode and of every presentation filter, so the
+events skipped as routine steps are exactly the events the counts account for.
+Its honesty rules are enforced in code:
+
+- Replica storage/insertion counts are DEDUPLICATED through the ESTABLISHED
+  identity resolver: a replica recorded under its DNS alias is the SAME replica;
+  ambiguous or unresolved spellings are counted separately and stay visible —
+  never merged into a guessed member. Unresolved-identity counts are surfaced
+  explicitly.
+- Authority buckets (current / historical / unknown, including lifecycle-disabled
+  with no authority context) use the established `telClassifyAuthority` rules: a
+  replica with a historical observation is NEVER combined into an apparent
+  current-epoch coverage result.
+- The summary states explicitly that it reports "recorded observations, NOT
+  verified current storage coverage" — independently verified per-replica storage
+  coverage is later scope (Stage 3D) and is deliberately NOT claimed here.
+- Incomplete history stays visible: browser-side eviction, unseeded or incomplete
+  retrieval, and unavailable/missing sources are all reported. History that has
+  NEVER been retrieved is disclosed explicitly as such — the absence of a
+  retrieval session never implies completeness. When a retrieval session
+  exists, the summary REUSES that session's own accounting: creation-time
+  membership-coverage gaps and per-source terminal issues are disclosed, and
+  server-side recorder loss (events the recorders evicted or dropped before
+  retention) is aggregated from the same per-replica counters the telemetry
+  panel reports.
+
+**Topology click-race correction.** Every topology refresh used to replace the
+whole node layer (`innerHTML = ""` plus rebuild). A refresh landing between a
+pointer press and release replaced the pressed element, so press and release
+shared no target and Chrome fired NO click — the user's selection was swallowed.
+The node `<g>` elements are now keyed by `data-identity` and UPDATED IN PLACE
+(attributes, labels, title, state); only genuinely new or departed members are
+created or removed, and only the non-interactive edge/observer layers (never hit
+targets) are rebuilt. The order-enforcement step moves ONLY nodes whose position
+actually changed — it never re-appends an already-connected node, because
+re-appending detaches and re-reattaches the element, and Chrome suppresses the
+click when the press target is detached mid-gesture (moving a DIFFERENT node is
+harmless; moving the pressed node is not). This is keyed reuse of the existing
+elements — deliberately NOT a virtual DOM or rendering framework. Keyboard focus
+survives reuse naturally, and the click/keydown handlers resolve the replica from
+the element's `data-identity` at event time (never from a stale closure). The
+correction is verified with a DETERMINISTIC single-press-release regression (a
+trusted CDP mouse press and release across a topology refresh, with NO retry)
+plus a negative control (a genuinely replaced node swallows the click, pinning the
+browser semantics rather than the app behavior).
+
+**Live dashboard.** The selected-message panel in Live is enriched with the
+message body, origin, created timestamp, confirmation status, and a compact
+message ID, so the user can read what was submitted while watching it propagate.
+The playback controls moved into the topology header bar directly above the
+diagram, keeping the whole propagation surface — controls, topology, summary —
+together. The 1280x900 simultaneous-visibility geometry from Stage 3C.1 is
+preserved with the more compact control bar.
+
+**Testing.** The headless-Chrome behavioral suite grew from 118 to 128 scenarios
+(required gate; `expectedBrowserScenarioCount` kept in sync): Propagation is the
+default view (routine representations summarized, every representation stepped
+under Detailed traffic); a presentation switch preserves history, cursors, marks,
+and the follow queue and never strands work (including a paused session that stays
+paused); the summary is identity-deduplicated and authority-aware (a DNS alias
+merges into its canonical replica; historical observations never inflate
+current-epoch coverage); the summary discloses incomplete history honestly; a
+single trusted press-release selects a node across a topology refresh with no
+retry; a replaced node demonstrably swallows the click (negative control); and the
+enriched live selected-message panel renders body, origin, timestamp,
+confirmation, and compact ID. The final-acceptance corrections added three
+regressions: an ENTIRELY routine replay snapshot and a snapshot whose FINAL entry
+is routine both settle to the honest completed state (no stranded
+`playing=true` with no timer or frame) with the visible and accessible controls
+synchronized; the summary discloses unretrieved history (no retrieval session)
+and server-side recorder loss explicitly; and a retrieval session's membership
+gaps and per-source issues are surfaced through the summary's own accounting.
+The visual-acceptance set grew from 23 to 28
+captures: propagation-mode dense five-replica light/dark/narrow plus
+detailed-traffic dense dark/narrow; the pre-existing dense captures now drive
+Detailed traffic explicitly (their implicit reliance on "everything is stepped"
+would otherwise have broken under the new default).
+
+**Limitations:**
+
+- Not cluster-verified and not architect-reviewed.
+- The summary reports recorded observations only; it never claims verified
+  current-epoch storage coverage (per-replica storage verification is Stage 3D
+  scope).
+- Playback presentation still lags reality by the polling interval plus
+  collection delay (Stage 3C semantics, unchanged).
+- The telemetry table on very narrow screens still requires horizontal scrolling
+  with nowrap columns (pre-existing, recorded in the Stage 3B notes; untouched
+  here).
+
 #### Stage 3 — Replication visualization
 
 - **Depends on:** Stage 2 (the telemetry event buffers and event types).

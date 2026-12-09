@@ -402,29 +402,26 @@ async function realClickSelector(ctx, selector) {
   await ctx.page.dispatchMouse("mouseReleased", pt.x, pt.y);
 }
 
-// realClickSelects clicks a topology node with REAL CDP pointer input and
-// waits for its detail panel. A coordinated cluster-view refresh re-renders
-// the topology once on re-arm; under load that re-render can land between a
-// pointer press and release — the pressed node element is replaced, so press
-// and release share no target and the browser fires NO click. That is correct
-// browser behavior, not an application defect, so retry with further REAL
-// pointer input until the selection lands; the assertion is unchanged.
+// realClickSelects clicks a topology node with ONE real CDP pointer
+// press/release pair and waits for its detail panel.
+//
+// Stage 3C.2: the former retry-with-further-real-input workaround is
+// REMOVED. It existed because a coordinated cluster-view refresh could
+// replace the pressed <g> between pointer press and release, so the browser
+// fired no click (press and release share no target) — correct browser
+// behavior, but an application defect in effect. The underlying behavior is
+// now corrected: node elements are retained and updated in place when
+// membership is unchanged, so a refresh between press and release can no
+// longer swallow the click. The deterministic race regression
+// (cv.single_press_release_selects_node_across_topology_refresh) and its
+// negative control (cv.replaced_node_swallows_click_negative_control) pin
+// both directions of that guarantee; a plain click that fails here now fails
+// honestly instead of being retried away.
 async function realClickSelects(ctx, identity, label, waitExpr) {
   const expr = waitExpr ||
     "(document.getElementById('cv-detail').textContent || '').indexOf(" + JSON.stringify(identity) + ") >= 0";
-  for (let attempt = 1; attempt <= 5; attempt++) {
-    if (attempt > 1) await sleep(250);
-    await ctx.realClick(identity);
-    try {
-      await ctx.waitFor(expr, 2000, label + " (attempt " + attempt + ")");
-      return;
-    } catch (e) {
-      // selection did not land; retry with further real pointer input
-    }
-  }
-  const detail = await ctx.detailText();
-  throw new Error("real mouse click did not select " + identity + " after 5 attempts; detail=" +
-    JSON.stringify(detail.slice(0, 160)));
+  await ctx.realClick(identity);
+  await ctx.waitFor(expr, 3000, label);
 }
 
 scenario("tabs.composer_topology_playback_visible_at_1280x900", async (ctx) => {
@@ -449,6 +446,11 @@ scenario("tabs.composer_topology_playback_visible_at_1280x900", async (ctx) => {
     // topology, and the PRIMARY playback controls must all be simultaneously
     // fully visible without scrolling — before AND after selection. This
     // assertion is deliberately NOT weakened to omit playback controls.
+    // Stage 3C.2: the primary playback controls moved OUT of the playback
+    // panel into the compact controls bar directly under the topology header
+    // (so mode/speed are configurable before any submission). The measured
+    // playback surface is therefore the bar — every control group in it —
+    // plus the playback panel's prepared (non-hidden) state.
     const measure = () => ctx.eval(
       "(function(){ var vh = window.innerHeight;" +
       " function box(id) {" +
@@ -461,12 +463,17 @@ scenario("tabs.composer_topology_playback_visible_at_1280x900", async (ctx) => {
       "  viewportHeight: vh," +
       "  composer: box('msg-form')," +
       "  topology: box('cv-topology-container')," +
-      "  playbackPanel: box('prop-panel')," +
+      "  playbackBar: box('prop-controls-bar')," +
+      "  playbackPresentations: box('prop-presentation-propagation')," +
+      "  playbackDetailed: box('prop-presentation-detailed')," +
       "  playbackModes: box('prop-mode-follow')," +
+      "  playbackReplay: box('prop-mode-replay')," +
       "  playbackTransport: box('prop-play')," +
+      "  playbackRestart: box('prop-restart')," +
       "  playbackSpeed: box('prop-speed')" +
       " }; })()");
-    const KEYS = ["composer", "topology", "playbackPanel", "playbackModes", "playbackTransport", "playbackSpeed"];
+    const KEYS = ["composer", "topology", "playbackBar", "playbackPresentations", "playbackDetailed",
+      "playbackModes", "playbackReplay", "playbackTransport", "playbackRestart", "playbackSpeed"];
     const check = (g, when) => {
       for (const key of KEYS) {
         const b = g[key];
@@ -668,31 +675,20 @@ scenario("tabs.draft_text_selections_filters_survive_tab_changes", async (ctx) =
   // playback mode and speed through the actual controls.
   await realClickSelector(ctx, "#tab-btn-live");
   await ctx.waitFor("(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-live'; })()", 5000, "Live tab");
-  // Real mouse click on the replica node. Re-entering Live re-arms the
-  // coordinated polling loop, whose cluster-view refresh re-renders the
-  // topology once; under load that re-render can land between a pointer
-  // press and release — the browser then fires NO click (the pressed node
-  // element was replaced, so press and release share no target), which is
-  // correct browser behavior, not an application defect. Retry with further
-  // REAL pointer input until the selection lands; the assertion is unchanged.
-  let replicaSelected = false;
-  let replicaDetail = "";
-  for (let attempt = 1; attempt <= 5 && !replicaSelected; attempt++) {
-    if (attempt > 1) await sleep(250);
-    await ctx.realClick("gossipgrid-1");
-    try {
-      await ctx.waitFor(
-        "(document.getElementById('cv-detail').textContent || '').indexOf('gossipgrid-1') >= 0",
-        2000, "replica selected (attempt " + attempt + ")");
-      replicaSelected = true;
-    } catch (e) {
-      replicaDetail = await ctx.detailText();
-    }
-  }
-  if (!replicaSelected) {
-    throw new Error("real mouse click did not select gossipgrid-1 after 5 attempts; detail=" +
-      JSON.stringify(replicaDetail.slice(0, 160)));
-  }
+  // Real mouse click on the replica node — ONE press/release pair. Stage
+  // 3C.2: re-entering Live re-arms the coordinated polling loop, whose
+  // cluster-view refresh re-renders the topology once; that refresh can land
+  // between a pointer press and release. The former retry workaround masked
+  // this, but the application defect is fixed: node elements are now retained
+  // and updated in place when membership is unchanged, so the refresh can no
+  // longer replace the pressed element and swallow the click. The
+  // deterministic race regression
+  // (cv.single_press_release_selects_node_across_topology_refresh) pins the
+  // guarantee directly; a failure here now fails honestly.
+  await ctx.realClick("gossipgrid-1");
+  await ctx.waitFor(
+    "(document.getElementById('cv-detail').textContent || '').indexOf('gossipgrid-1') >= 0",
+    3000, "replica selected");
   await ctx.eval("document.getElementById('prop-mode-replay').click()");
   await sleep(100);
   await ctx.eval(
@@ -823,6 +819,17 @@ scenario("tabs.tab_changes_do_not_create_duplicate_polling", async (ctx) => {
   await ctx.goto("/");
   await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard loads");
   await selWaitTelReady(ctx);
+  // Stage 3C.2: this scenario is about the TAB LIFECYCLE and the deferred
+  // presentation of QUEUED observations. The default Propagation view
+  // summarizes routine events (attempts/acks/duplicates) instead of
+  // presenting them, which would make the deferred-work assertions vacuous —
+  // so switch to Detailed traffic first, where every recorded event consumes
+  // one presentation step. The click happens HERE, while Live is still
+  // visible (a hidden tab's controls have no rendered box to click), and the
+  // preference is a USER SETTING: it survives the tab cycles below and the
+  // later selection (propSessionReset never resets the presentation).
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
 
   // --- (1) Full tab cycles stay bounded: no duplicate polling loops --------
   const c0 = await ctx.counters();
@@ -1375,6 +1382,128 @@ scenario("cv.real_mouse_click_selects_node_through_full_pointer_sequence", async
   // Keyboard accessibility is retained: the real-clicked node keeps focus.
   const focused = await ctx.eval("(document.activeElement.getAttribute && document.activeElement.getAttribute('data-identity')) || ''");
   if (focused !== "gossipgrid-1") throw new Error("focus not on the real-clicked node, activeElement identity = " + JSON.stringify(focused));
+});
+
+scenario("cv.single_press_release_selects_node_across_topology_refresh", async (ctx) => {
+  // Stage 3C.2 §4 deterministic click-race regression: ONE real CDP pointer
+  // press/release pair must select the intended node even when a topology
+  // refresh re-renders BETWEEN the press and the release. The Stage 3C.1
+  // harness retried the click; the underlying defect had TWO parts, both
+  // fixed: (1) every refresh replaced the whole node layer (innerHTML
+  // rebuild), and (2) even with keyed element retention, the order-
+  // enforcement appendChild loop removed and re-inserted every retained
+  // node — and the browser fires NO click when the pressed element's
+  // ancestor chain is detached between press and release (verified directly:
+  // a remove+reinsert of the pressed group swallows the click; moving a
+  // DIFFERENT node does not). The fix retains node elements AND moves only
+  // genuinely reordered ones, so a normal refresh never detaches the pressed
+  // element. This scenario reproduces the race DETERMINISTICALLY (the
+  // refresh render is waited for while the button is still held) and asserts
+  // retention directly: an expando marker on the pressed element must
+  // survive. The completed selection is the end-to-end proof — a marker
+  // survives a remove+reinsert too, so only the delivered click proves the
+  // press target was never detached. No retry — a failure here is the race
+  // being back.
+  await ctx.ctl({ cluster: healthy3() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "3 nodes");
+
+  // Mark the element about to be pressed: replaced -> marker gone;
+  // retained (the fix) -> marker survives.
+  const marked = await ctx.eval(
+    "(function(){ var el = document.querySelector('#cv-nodes [data-identity=\"gossipgrid-1\"]');" +
+    " if (!el) return false; el.__raceMarker = 42; return true; })()");
+  if (!marked) throw new Error("could not mark the gossipgrid-1 node element");
+
+  // REAL pointer press on gossipgrid-1 — the button stays held.
+  const pt = await ctx.nodeCenter("gossipgrid-1");
+  await ctx.page.dispatchMouse("mousePressed", pt.x, pt.y);
+
+  // The race: a coordinated refresh re-renders the topology WHILE the press
+  // is held. Make the refresh observably land (gossipgrid-2 turns DEGRADED)
+  // and wait until that render has actually happened before releasing.
+  //
+  // The fixture change is deliberately MINIMAL (lifecycle state only): a
+  // partial-aggregation warning strip would appear in the summary above the
+  // topology, shift it down, and move the node out from under the held press
+  // — the release would then miss LEGITIMATELY (a layout change, not the
+  // race defect). With the layout stable, the release position still hits
+  // the pressed node, and only the retention fix can complete the click.
+  await ctx.ctl({ cluster: cvFixture([
+    localReplica(),
+    remoteReplica("gossipgrid-1"),
+    remoteReplica("gossipgrid-2", { lifecycle_state: "DEGRADED", ready: false }),
+  ]) });
+  await ctx.eval("document.getElementById('cv-refresh').click()");
+  await ctx.waitFor(
+    "(function(){ var g = document.querySelector('#cv-nodes [data-identity=\"gossipgrid-2\"]');" +
+    " if (!g) return false;" +
+    " var texts = g.querySelectorAll('text');" +
+    " return texts.length > 0 && texts[texts.length - 1].textContent === 'DEGRADED'; })()",
+    8000, "refresh render landed while the press was held");
+
+  // Element retention: membership unchanged -> the pressed element must
+  // still be the marked one, never replaced.
+  const markerSurvived = await ctx.eval(
+    "(function(){ var el = document.querySelector('#cv-nodes [data-identity=\"gossipgrid-1\"]');" +
+    " return !!el && el.__raceMarker === 42; })()");
+  if (!markerSurvived) {
+    throw new Error("the pressed node element was replaced by the refresh — element retention regressed");
+  }
+  if (await ctx.eval("document.querySelectorAll('#cv-nodes .cv-node').length") !== 3) {
+    throw new Error("membership changed unexpectedly during the race");
+  }
+
+  // REAL pointer release at the SAME position: the single press/release
+  // pair completes as one click and selects gossipgrid-1.
+  await ctx.page.dispatchMouse("mouseReleased", pt.x, pt.y);
+  await ctx.waitFor(
+    "(document.getElementById('cv-detail').textContent || '').indexOf('gossipgrid-1') >= 0",
+    5000, "single press/release selected the node across the refresh");
+});
+
+scenario("cv.replaced_node_swallows_click_negative_control", async (ctx) => {
+  // NEGATIVE CONTROL for the click-race fix (Stage 3C.2 §4): this scenario
+  // reproduces the ORIGINAL defect mechanism to prove the positive
+  // regression is meaningful. The node element is REPLACED between a real
+  // pointer press and release — exactly what the pre-fix wholesale rebuild
+  // did. The browser fires click on the nearest common ancestor of the
+  // press and release targets; a replacement leaves that ancestor without a
+  // node click handler, so NO selection happens. If this scenario ever
+  // starts selecting, the harness pointer input stopped being real (or the
+  // browser semantics changed) and the positive regression loses meaning;
+  // if the positive scenario fails while this one passes, the race is back.
+  await ctx.ctl({ cluster: healthy3() });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "3 nodes");
+
+  const pt = await ctx.nodeCenter("gossipgrid-1");
+  await ctx.page.dispatchMouse("mousePressed", pt.x, pt.y);
+
+  // Replace the pressed element between press and release. The point is the
+  // TARGET REPLACEMENT, not listener loss: even a fully wired replacement
+  // element is no longer the press target, so the click fires on the common
+  // ancestor — which has no node handler.
+  const replaced = await ctx.eval(
+    "(function(){ var el = document.querySelector('#cv-nodes [data-identity=\"gossipgrid-1\"]');" +
+    " if (!el || !el.parentNode) return false;" +
+    " el.parentNode.replaceChild(el.cloneNode(true), el); return true; })()");
+  if (!replaced) throw new Error("could not replace the pressed node element");
+
+  await ctx.page.dispatchMouse("mouseReleased", pt.x, pt.y);
+  await sleep(250); // beyond any plausible click delivery
+
+  const detail = await ctx.detailText();
+  if (detail.indexOf("gossipgrid-1") >= 0) {
+    throw new Error("negative control failed: a replaced element still selected the node — the harness " +
+      "pointer input or the browser click semantics no longer reproduce the race");
+  }
+  if (detail.indexOf("Select a node") < 0) {
+    throw new Error("negative control left an unexpected detail state: " + detail.slice(0, 160));
+  }
+  if (await ctx.eval("document.querySelectorAll('#cv-nodes .cv-node').length") !== 3) {
+    throw new Error("the replacement changed the rendered membership");
+  }
 });
 
 scenario("cv.real_mouse_drag_pans_without_selecting_node", async (ctx) => {
@@ -5609,6 +5738,14 @@ scenario("prop.follow_presents_recorded_events_with_correct_representations", as
     throw new Error("caption must explain the existing polling delay honestly");
   }
 
+  // Stage 3C.2: this scenario pins the representation of EVERY recorded
+  // event (including the routine attempt/ack/duplicate), so it runs under
+  // Detailed traffic — switched with a REAL click on the actual control.
+  // The default Propagation view's summarization is pinned separately by
+  // prop.propagation_is_the_default_view_and_detailed_traffic_is_available.
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
+
   // Deliver the recorded story.
   await ctx.ctl({ telemetry: propStoryViews() });
   await ctx.eval("window.GossipGridTelemetry.reload()");
@@ -5753,6 +5890,12 @@ scenario("prop.descriptions_distinguish_attempt_ack_insertion_duplicate_failure"
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+  // Stage 3C.2: the description of EVERY recorded outcome is pinned here,
+  // including the routine ones — run under Detailed traffic (REAL click on
+  // the actual control); the default Propagation view summarizes routine
+  // events instead of stepping them.
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
   await ctx.ctl({ telemetry: propStoryViews() });
   await ctx.eval("window.GossipGridTelemetry.reload()");
   await ctx.waitFor("window.GossipGridPropagation.state().presentedCount === 6", 15000, "6 presentations");
@@ -5870,6 +6013,12 @@ scenario("prop.unresolved_ambiguous_and_inherited_identities_draw_no_paths", asy
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+  // Stage 3C.2: three of the five events here are delivery ATTEMPTS — the
+  // default Propagation view would summarize exactly the events this
+  // scenario is about. Run under Detailed traffic (REAL click on the actual
+  // control) so every unresolvable-endpoint event is presented and recorded.
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
   await ctx.ctl({ telemetry: telView([
     telReplica("gossipgrid-0", telPage(SEL_STREAM, [
       telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "gossip_inbound", outcome: "inserted", message_id: PROP_MSG, peer: ambiguousAlias }),
@@ -5937,6 +6086,12 @@ scenario("prop.authority_unknown_and_historical_remain_distinguishable", async (
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+  // Stage 3C.2: the third event (an attempt) is routine and would be
+  // summarized by the default Propagation view — but it is the LAST event
+  // this scenario inspects (its unknown-authority description is the
+  // current one). Run under Detailed traffic (REAL click on the control).
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
   await ctx.ctl({ telemetry: telView([
     telReplica("gossipgrid-0", telPage(SEL_STREAM, [
       telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: PROP_MSG, cluster_id: "cluster-1", epoch_id: "epoch-1" }),
@@ -6035,7 +6190,17 @@ scenario("prop.replay_pause_restart_and_speed_controls", async (ctx) => {
     ], { first_seq: 1, last_seq: 1, count: 1 })),
   ]) });
   await ctx.eval("window.GossipGridTelemetry.reload()");
-  await ctx.waitFor("window.GossipGridPropagation.state().presentedCount === 3", 15000, "3 presented in follow");
+  // Stage 3C.2 default (Propagation): this scenario keeps the DEFAULT
+  // presentation. The routine attempt does NOT consume a presentation step —
+  // it is summarized — so follow presents the two story events (stored,
+  // inserted) and summarizes exactly one routine event. The replay snapshot
+  // below still covers ALL THREE retained events: summarization is
+  // presentation-only, never a change to collection, retention, or the
+  // bounded snapshot.
+  await ctx.waitFor(
+    "(function(){ var s = window.GossipGridPropagation.state();" +
+    " return s.presentedCount === 2 && s.summarizedCount === 1; })()",
+    15000, "2 presented + 1 summarized in follow");
 
   // The speed vocabulary includes the slow educational setting.
   const speeds = JSON.parse(await ctx.eval(
@@ -6107,7 +6272,10 @@ scenario("prop.replay_pause_restart_and_speed_controls", async (ctx) => {
     restartDisabled: false, progress: "Replay",
   });
   // Let the 3-event snapshot run to completion on its own (no step(), no
-  // explicit end): the dwell chain presents all three and then settles.
+  // explicit end): the dwell chain consumes all three — presenting the two
+  // story events and summarizing the routine one — then settles. Completion
+  // requires the cursor to reach the END of the snapshot, so a routine event
+  // can never stall replay settlement.
   await ctx.waitFor("window.GossipGridPropagation.state().pauseReason === 'replay-complete'",
     15000, "natural replay completion");
   const done = await propExpectControls(ctx, "natural replay completion", {
@@ -6250,6 +6418,13 @@ scenario("prop.presentation_order_is_deterministic_and_arrival_independent", asy
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
 
+  // Stage 3C.2: the deterministic order here includes a duplicate and an
+  // attempt — routine events the default Propagation view would summarize
+  // out of the picture. Run under Detailed traffic (REAL click on the
+  // actual control) so every event participates in the ordering.
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
+
   // gossipgrid-1's page arrives FIRST, carrying the EARLIER timestamps: the
   // deterministic order must still interleave by timestamp, not arrival.
   await ctx.ctl({ telemetry: telView([
@@ -6361,6 +6536,12 @@ scenario("prop.selection_change_deselection_and_visibility_cancel_playback", asy
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+  // Stage 3C.2: this scenario cancels an IN-FLIGHT presentation of an
+  // attempt — the default Propagation view would summarize it instead of
+  // animating it. Run under Detailed traffic (REAL click on the actual
+  // control) so the cancelled work is the real thing.
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
   await ctx.ctl({ telemetry: telView([
     telReplica("gossipgrid-0", telPage(SEL_STREAM, [
       telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "gossip_delivery", outcome: "attempted", message_id: PROP_MSG, peer: "gossipgrid-1" }),
@@ -6459,6 +6640,12 @@ scenario("prop.topology_change_reconciles_marks", async (ctx) => {
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+  // Stage 3C.2: the reconciled-away mark is an ATTEMPT toward the departed
+  // peer — the default Propagation view would summarize it instead of
+  // drawing (and then reconciling) it. Run under Detailed traffic (REAL
+  // click on the actual control).
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
   await ctx.ctl({ telemetry: telView([
     telReplica("gossipgrid-0", telPage(SEL_STREAM, [
       telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: PROP_MSG }),
@@ -6512,6 +6699,13 @@ scenario("prop.reduced_motion_presents_without_moving_dot", async (ctx) => {
     if (st0.reducedMotion !== true) throw new Error("the reduced-motion preference must be tracked: " + JSON.stringify(st0));
     await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
     await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+    // Stage 3C.2: the only event here is an attempt — the default
+    // Propagation view would summarize it and present nothing at all, which
+    // would make this reduced-motion check vacuous. Run under Detailed
+    // traffic (REAL click on the actual control): the SAME observation must
+    // be presented step by step, without a moving dot.
+    await realClickSelector(ctx, "#prop-presentation-detailed");
+    await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
     await ctx.ctl({ telemetry: telView([
       telReplica("gossipgrid-0", telPage(SEL_STREAM, [
         telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "gossip_delivery", outcome: "attempted", message_id: PROP_MSG, peer: "gossipgrid-1" }),
@@ -6562,6 +6756,12 @@ scenario("prop.ordering_handles_variable_rfc3339_fractional_precision", async (c
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "propagation panel prepared");
+  // Stage 3C.2: the merge order includes a duplicate and an attempt —
+  // routine events the default Propagation view would summarize out of the
+  // ordering entirely. Run under Detailed traffic (REAL click on the actual
+  // control) so every event participates in the chronological merge.
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
   await ctx.ctl({ telemetry: telView([
     telReplica("gossipgrid-0", telPage(SEL_STREAM, [
       telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:00Z", kind: "message_local", outcome: "stored", message_id: PROP_MSG }),
@@ -6611,6 +6811,12 @@ scenario("prop.ordering_preserves_stream_sequence_under_clock_regression", async
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "propagation panel prepared");
+  // Stage 3C.2: the regressed stream's second record is an attempt and the
+  // other stream carries a duplicate — routine events the default
+  // Propagation view would summarize out of the ordering. Run under Detailed
+  // traffic (REAL click on the actual control).
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
   await ctx.ctl({ telemetry: telView([
     telReplica("gossipgrid-0", telPage(SEL_STREAM, [
       // The recorder clock REGRESSED by one second between these records:
@@ -6665,6 +6871,14 @@ scenario("prop.follow_late_sequence_presented_honestly", async (ctx) => {
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "propagation panel prepared");
+
+  // Stage 3C.2: every event in this scenario is an attempt — the default
+  // Propagation view would summarize all of them and present nothing, which
+  // would make the late-arrival contract vacuous. Run under Detailed traffic
+  // (REAL click on the actual control): the late below-watermark sequences
+  // must still be PRESENTED, honestly.
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
 
   // First round: only sequence 5 (a collection round that jumped ahead).
   await ctx.ctl({ telemetry: telView([
@@ -6739,6 +6953,12 @@ scenario("prop.authority_change_reconciles_marks_and_description", async (ctx) =
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+  // Stage 3C.2: the middle event is an attempt — under the default
+  // Propagation view it would be summarized out of the mark set this
+  // scenario indexes positionally. Run under Detailed traffic (REAL click on
+  // the actual control) so all three recorded events are presented.
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
   await ctx.ctl({ telemetry: telView([
     telReplica("gossipgrid-0", telPage(SEL_STREAM, events, { first_seq: 1, last_seq: 3, count: 3 }), { is_local: true, discovery_state: "local" }),
   ], { authority: auth1 }) });
@@ -6811,6 +7031,12 @@ scenario("prop.motion_change_during_playback_never_stalls", async (ctx) => {
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+  // Stage 3C.2: every event here is an attempt — the default Propagation
+  // view would summarize them and there would be no in-flight animation or
+  // pending queue to stall. Run under Detailed traffic (REAL click on the
+  // actual control).
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
   await ctx.ctl({ telemetry: telView([
     telReplica("gossipgrid-0", telPage(SEL_STREAM, [
       telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "gossip_delivery", outcome: "attempted", message_id: PROP_MSG, peer: "gossipgrid-1", attempt: 1 }),
@@ -6860,6 +7086,11 @@ scenario("prop.departure_during_animation_cancels_dot_and_continues", async (ctx
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+  // Stage 3C.2: both events are attempts — the default Propagation view
+  // would summarize them and there would be no in-flight animation to
+  // cancel. Run under Detailed traffic (REAL click on the actual control).
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
   await ctx.ctl({ telemetry: telView([
     telReplica("gossipgrid-0", telPage(SEL_STREAM, [
       telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "gossip_delivery", outcome: "attempted", message_id: PROP_MSG, peer: "gossipgrid-1", attempt: 1 }),
@@ -6911,6 +7142,11 @@ scenario("prop.coordinate_change_during_animation_reconciles_path", async (ctx) 
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+  // Stage 3C.2: both events are attempts — the default Propagation view
+  // would summarize them and there would be no in-flight animation to
+  // reconcile. Run under Detailed traffic (REAL click on the actual control).
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
   await ctx.ctl({ telemetry: telView([
     telReplica("gossipgrid-0", telPage(SEL_STREAM, [
       telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "gossip_delivery", outcome: "attempted", message_id: PROP_MSG, peer: "gossipgrid-1", attempt: 1 }),
@@ -6975,6 +7211,13 @@ scenario("prop.dense_fixture_emphasizes_current_and_separates_labels", async (ct
   await selWaitTelReady(ctx);
   await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
   await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+  // Stage 3C.2: the dense legibility case is about ALL recorded events on
+  // the shared edges — the default Propagation view would summarize six of
+  // the nine away. Run under Detailed traffic (REAL click on the actual
+  // control); the default view's clutter reduction is pinned by
+  // prop.propagation_is_the_default_view_and_detailed_traffic_is_available.
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed traffic presentation active");
   await ctx.ctl({ telemetry: telView([
     telReplica("gossipgrid-0", telPage(SEL_STREAM, [
       telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: PROP_MSG }),
@@ -7041,6 +7284,677 @@ scenario("prop.dense_fixture_emphasizes_current_and_separates_labels", async (ct
   const stats = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.stats())"));
   if (stats.marksCount !== 9 || stats.marksEvicted !== 0 || stats.bounds.marks !== 24) {
     throw new Error("bounded-mark policy changed: " + JSON.stringify(stats));
+  }
+});
+
+// --- Stage 3C.2: presentation modes, propagation summary, live dashboard ----
+
+scenario("prop.propagation_is_the_default_view_and_detailed_traffic_is_available", async (ctx) => {
+  // Stage 3C.2 §1/§2: Propagation is the DEFAULT presentation; Detailed
+  // traffic is available as an explicit user choice. Under the default,
+  // routine events (attempts/acks/duplicates) do NOT consume animation
+  // steps — but they remain fully accounted: collected history, the summary
+  // counts, and an explicit progress line. Switching the presentation (a
+  // REAL click on the actual control) steps every recorded event from the
+  // SAME retained history. Nothing is fabricated; the switch never mutates
+  // collection, retention, or retrieval state.
+  await propHooks(ctx, 30, 10);
+  await ctx.ctl({ cluster: healthy3(), telemetry: disabledTelView() });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+
+  // The default is Propagation — before any selection.
+  let st = await propState(ctx);
+  if (st.presentation !== "propagation") {
+    throw new Error("Propagation must be the default presentation: " + JSON.stringify(st));
+  }
+  const pressed0 = JSON.parse(await ctx.eval(
+    "JSON.stringify({p: document.getElementById('prop-presentation-propagation').getAttribute('aria-pressed')," +
+    " d: document.getElementById('prop-presentation-detailed').getAttribute('aria-pressed')})"));
+  if (pressed0.p !== "true" || pressed0.d !== "false") {
+    throw new Error("controls must show Propagation as the default: " + JSON.stringify(pressed0));
+  }
+
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
+  await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+  st = await propState(ctx);
+  if (st.presentation !== "propagation") {
+    throw new Error("selection must not change the user's presentation preference: " + JSON.stringify(st));
+  }
+
+  // Deliver the full recorded story: stored, attempted, inserted,
+  // acknowledged, duplicate, failed.
+  await ctx.ctl({ telemetry: propStoryViews() });
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor(
+    "(function(){ var s = window.GossipGridPropagation.state();" +
+    " return s.presentedCount === 3 && s.summarizedCount === 3; })()",
+    15000, "story events presented/summarized under the default");
+
+  // The presented marks are exactly the propagation story: origin storage,
+  // the confirmed new insertion, and the failed delivery. Routine events
+  // draw NOTHING — an attempt is never a delivery, and an ack or a duplicate
+  // is never a new insertion.
+  const dom = await propDomMarks(ctx);
+  const byRep = {};
+  dom.forEach((m) => { byRep[m.rep] = m; });
+  if (dom.length !== 3 || !byRep.stored || !byRep.inserted || !byRep.failed) {
+    throw new Error("Propagation view must present only storage/insertion/failure: " + JSON.stringify(dom));
+  }
+  if (byRep.attempt || byRep.acknowledged || byRep.duplicate) {
+    throw new Error("routine events must not consume steps under the default: " + JSON.stringify(dom));
+  }
+  // Rings (the storage indicators) come ONLY from the recorded storage and
+  // insertion events: the origin ring plus the receiver's insertion ring —
+  // routine events can never imply storage.
+  const rings = dom.filter((m) => m.ring);
+  if (rings.length !== 2) {
+    throw new Error("unexpected ring count (routine events implied storage?): " + JSON.stringify(rings));
+  }
+
+  // Routine events remain fully accounted — never silently dropped.
+  const progress = await ctx.eval("document.getElementById('prop-progress').textContent");
+  if (progress.indexOf("3 routine event(s) summarized") < 0) {
+    throw new Error("the progress line must state the summarized routine events: " + progress);
+  }
+  const sum = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.summary())"));
+  if (sum.events !== 6 || sum.attempts !== 1 || sum.acknowledged !== 1 || sum.duplicates !== 1 || sum.failed !== 1) {
+    throw new Error("summary must account for every recorded event: " + JSON.stringify(sum));
+  }
+  // With no authority context published (the honest zero value), the two
+  // storage replicas stay UNKNOWN — never upgraded to a current-epoch claim.
+  if (sum.storageReplicas !== 2 || sum.unknownReplicas !== 2 ||
+      sum.currentReplicas !== 0 || sum.historicalReplicas !== 0) {
+    throw new Error("summary replica buckets wrong without authority context: " + JSON.stringify(sum));
+  }
+  // Filtering for presentation never mutates the retained history.
+  const histLen = await ctx.eval("window.GossipGridSelectedHistory.history().length");
+  if (histLen !== 6) throw new Error("presentation filtering changed the retained history: " + histLen);
+
+  // Switch to Detailed traffic with a REAL click: every recorded event is
+  // stepped, from the SAME retained history.
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed active");
+  const pressed1 = JSON.parse(await ctx.eval(
+    "JSON.stringify({p: document.getElementById('prop-presentation-propagation').getAttribute('aria-pressed')," +
+    " d: document.getElementById('prop-presentation-detailed').getAttribute('aria-pressed')})"));
+  if (pressed1.p !== "false" || pressed1.d !== "true") {
+    throw new Error("controls must agree with the active presentation: " + JSON.stringify(pressed1));
+  }
+  await realClickSelector(ctx, "#prop-mode-replay");
+  await ctx.waitFor("window.GossipGridPropagation.state().pauseReason === 'replay-complete'", 15000, "detailed replay completes");
+  const marks = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.marks())"));
+  const reps = marks.map((m) => m.rep).sort();
+  // Sorted order, exactly as the comparison above sorts them.
+  const wantReps = ["acknowledged", "attempt", "duplicate", "failed", "inserted", "stored"];
+  if (JSON.stringify(reps) !== JSON.stringify(wantReps)) {
+    throw new Error("Detailed traffic must step every recorded event: " + JSON.stringify(reps));
+  }
+  const dom2 = await propDomMarks(ctx);
+  if (dom2.length !== 6) throw new Error("expected 6 drawn marks under Detailed traffic: " + dom2.length);
+  const histLen2 = await ctx.eval("window.GossipGridSelectedHistory.history().length");
+  if (histLen2 !== 6) throw new Error("the mode switch changed the retained history: " + histLen2);
+  const badge = await ctx.eval("document.getElementById('prop-mode-badge').textContent");
+  if (badge.indexOf("DETAILED TRAFFIC") < 0 || badge.indexOf("REPLAY") < 0) {
+    throw new Error("the badge must name the presentation and the driver: " + badge);
+  }
+});
+
+scenario("prop.presentation_switch_preserves_history_and_never_strands_work", async (ctx) => {
+  // Stage 3C.2 §2: a presentation switch must not strand timers, lose
+  // pending work, or leave the controls inconsistent. The switch cancels
+  // transient animation work, PRESERVES the follow queue, marks, dedup
+  // state, collection, histories, and cursors, reschedules a playing
+  // session under the new presentation, and never changes the paused state.
+  await propHooks(ctx, 60, 2000); // a LONG dwell: the first dot is in flight and the next two events still wait in the queue while the switch is exercised
+  await ctx.ctl({ cluster: healthy3(), telemetry: disabledTelView() });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
+  await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+
+  // A three-event NON-routine story (inserted, failed, inserted) — presented
+  // identically under both presentations. The chronologically FIRST event
+  // has an animation path, so its long dot deterministically stalls the
+  // chain while the other two events wait in the follow queue; the queue
+  // snapshot below therefore cannot race a pathless event that the chain
+  // advances through in one dwell step instead of one animation.
+  await ctx.ctl({ telemetry: telView([
+    telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+      telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:02Z", kind: "gossip_delivery", outcome: "failed", message_id: PROP_MSG, peer: "gossipgrid-2", attempt: 1, reason: "peer unreachable" }),
+    ], { first_seq: 1, last_seq: 1, count: 1 }), { is_local: true, discovery_state: "local" }),
+    telReplica("gossipgrid-1", telPage(PROP_STREAM_B, [
+      telEvent({ stream_id: PROP_STREAM_B, seq: 1, timestamp: "2026-12-04T12:00:01Z", node_id: "gossipgrid-1", kind: "gossip_inbound", outcome: "inserted", message_id: PROP_MSG, peer: "gossipgrid-0" }),
+    ], { first_seq: 1, last_seq: 1, count: 1 })),
+    telReplica("gossipgrid-2", telPage(PROP_STREAM_C, [
+      telEvent({ stream_id: PROP_STREAM_C, seq: 1, timestamp: "2026-12-04T12:00:03Z", node_id: "gossipgrid-2", kind: "gossip_inbound", outcome: "inserted", message_id: PROP_MSG, peer: "gossipgrid-0" }),
+    ], { first_seq: 1, last_seq: 1, count: 1 })),
+  ]) });
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentedCount === 1", 15000, "first event presented");
+  await ctx.waitFor("document.querySelectorAll('#cv-prop-dots .cv-prop-dot').length === 1", 2000, "dot in flight at the switch");
+
+  // Snapshot the presentation-INDEPENDENT state before the switch.
+  const histBefore = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())");
+  const cursorsBefore = await ctx.eval("JSON.stringify(window.GossipGridTelemetry.cursors())");
+  const marksBefore = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.marks())"));
+  const queueBefore = (await propState(ctx)).queueCount;
+  if (queueBefore !== 2) throw new Error("two events must wait in the follow queue: " + queueBefore);
+
+  // Switch presentation with a REAL click WHILE the chain is playing.
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+
+  // Nothing is stranded: the playing session reschedules and the pending
+  // work presents under the new presentation.
+  await ctx.waitFor("window.GossipGridPropagation.state().presentedCount === 3", 15000, "chain continued after the switch");
+  await ctx.waitFor("document.querySelectorAll('#cv-prop-dots .cv-prop-dot').length === 0", 5000, "final animation settled");
+
+  // Collection, histories, and cursors are untouched by the switch; the
+  // already-presented marks are preserved (never re-presented, never erased).
+  const histAfter = await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())");
+  if (histAfter !== histBefore) throw new Error("the presentation switch changed the retained history");
+  const cursorsAfter = await ctx.eval("JSON.stringify(window.GossipGridTelemetry.cursors())");
+  if (cursorsAfter !== cursorsBefore) throw new Error("the presentation switch changed retrieval cursors");
+  const marksAfter = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.marks())"));
+  if (marksAfter.length !== 3 || JSON.stringify(marksAfter[0]) !== JSON.stringify(marksBefore[0])) {
+    throw new Error("marks must be preserved across the switch: " + JSON.stringify(marksAfter));
+  }
+
+  // A PAUSED session stays paused across a switch — a presentation change
+  // never silently resumes playback, and nothing advances while paused.
+  await ctx.eval("window.GossipGridPropagation.pause()");
+  await realClickSelector(ctx, "#prop-presentation-propagation");
+  await sleep(400); // a wrongly rescheduled (stranded) session would act immediately; nothing may advance
+  const st = await propState(ctx);
+  if (st.playing) throw new Error("a presentation switch must not resume a paused session: " + JSON.stringify(st));
+  if (st.presentedCount !== 3) throw new Error("a paused session advanced across a switch: " + st.presentedCount);
+  if (st.presentation !== "propagation") throw new Error("switch back to Propagation failed: " + JSON.stringify(st));
+  // The controls agree with the state they report.
+  await propExpectControls(ctx, "paused after the switch-back", {
+    playing: false, text: "Play", aria: "Play playback", disabled: false,
+    restartDisabled: true, progress: "paused",
+  });
+});
+
+scenario("prop.summary_is_deduplicated_and_authority_aware", async (ctx) => {
+  // Stage 3C.2 §3: the compact summary deduplicates replica observations
+  // through the ESTABLISHED identity resolution (a replica recorded under
+  // its DNS alias is the SAME replica), buckets storage/insertion replicas
+  // by authority (current vs historical vs unknown — a historical
+  // observation is NEVER combined into apparent current-epoch coverage),
+  // surfaces unresolved recording identities, and never claims verified
+  // current storage (that remains Stage 3D scope). Counts come from the
+  // retained selected-message history — independent of the presentation.
+  const auth = { lifecycle_enabled: true, cluster_id: "cluster-1", epoch_id: "epoch-1" };
+  const alias = "gossipgrid-1." + CV_IDENTITY_SUFFIX; // established DNS alias of gossipgrid-1
+  const aliasStream = "e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0";
+  const unresolvedStream = "f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1";
+  await propHooks(ctx, 30, 10);
+  await ctx.ctl({ cluster: healthy3(), telemetry: disabledTelView() });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
+  await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+  await ctx.ctl({ telemetry: telView([
+    telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+      telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: PROP_MSG, cluster_id: "cluster-1", epoch_id: "epoch-1" }),
+      telEvent({ stream_id: SEL_STREAM, seq: 2, timestamp: "2026-12-04T12:00:02Z", kind: "gossip_delivery", outcome: "attempted", message_id: PROP_MSG, peer: "gossipgrid-1", attempt: 1 }),
+      telEvent({ stream_id: SEL_STREAM, seq: 3, timestamp: "2026-12-04T12:00:03Z", kind: "gossip_delivery", outcome: "acknowledged", message_id: PROP_MSG, peer: "gossipgrid-1" }),
+      telEvent({ stream_id: SEL_STREAM, seq: 4, timestamp: "2026-12-04T12:00:04Z", kind: "gossip_delivery", outcome: "failed", message_id: PROP_MSG, peer: "gossipgrid-2", attempt: 1, reason: "peer unreachable" }),
+    ], { first_seq: 1, last_seq: 4, count: 4 }), { is_local: true, discovery_state: "local" }),
+    telReplica("gossipgrid-1", telPage(PROP_STREAM_B, [
+      telEvent({ stream_id: PROP_STREAM_B, seq: 1, timestamp: "2026-12-04T12:00:05Z", node_id: "gossipgrid-1", kind: "gossip_inbound", outcome: "inserted", message_id: PROP_MSG, peer: "gossipgrid-0", cluster_id: "cluster-1", epoch_id: "epoch-1" }),
+      telEvent({ stream_id: PROP_STREAM_B, seq: 2, timestamp: "2026-12-04T12:00:06Z", node_id: "gossipgrid-1", kind: "gossip_inbound", outcome: "duplicate", message_id: PROP_MSG, peer: "gossipgrid-0", cluster_id: "cluster-1", epoch_id: "epoch-1" }),
+    ], { first_seq: 1, last_seq: 2, count: 2 })),
+    // The SAME replica recorded under its established DNS alias: a distinct
+    // event, but NOT a distinct replica.
+    telReplica(alias, telPage(aliasStream, [
+      telEvent({ stream_id: aliasStream, seq: 1, timestamp: "2026-12-04T12:00:07Z", node_id: alias, kind: "gossip_inbound", outcome: "inserted", message_id: PROP_MSG, peer: "gossipgrid-0", cluster_id: "cluster-1", epoch_id: "epoch-1" }),
+    ], { first_seq: 1, last_seq: 1, count: 1 })),
+    telReplica("gossipgrid-2", telPage(PROP_STREAM_C, [
+      // Recorded under an EARLIER epoch: historical — never combined into
+      // apparent current-epoch coverage.
+      telEvent({ stream_id: PROP_STREAM_C, seq: 1, timestamp: "2026-12-04T12:00:08Z", node_id: "gossipgrid-2", kind: "gossip_inbound", outcome: "inserted", message_id: PROP_MSG, peer: "gossipgrid-0", cluster_id: "cluster-1", epoch_id: "epoch-0" }),
+    ], { first_seq: 1, last_seq: 1, count: 1 })),
+    // A recording identity that does not resolve to any rendered member:
+    // surfaced as unresolved, never silently shaped into a count.
+    telReplica("gossipgrid-99", telPage(unresolvedStream, [
+      telEvent({ stream_id: unresolvedStream, seq: 1, timestamp: "2026-12-04T12:00:09Z", node_id: "gossipgrid-99", kind: "gossip_inbound", outcome: "inserted", message_id: PROP_MSG, peer: "gossipgrid-0" }),
+    ], { first_seq: 1, last_seq: 1, count: 1 })),
+  ], { authority: auth }) });
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor("window.GossipGridSelectedHistory.history().length === 9", 15000, "all events collected");
+
+  const sum = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.summary())"));
+  if (!sum.available || sum.events !== 9) throw new Error("summary must cover all recorded events: " + JSON.stringify(sum));
+  if (sum.attempts !== 1 || sum.acknowledged !== 1 || sum.duplicates !== 1 || sum.failed !== 1) {
+    throw new Error("routine counts wrong: " + JSON.stringify(sum));
+  }
+  // Identity-resolution dedup: gossipgrid-1 recorded under its DNS alias is
+  // the SAME replica. The storage replicas are gossipgrid-0 (stored),
+  // gossipgrid-1 (inserted — the direct observation and the alias dedup into
+  // ONE canonical replica), and gossipgrid-2 (the historical insertion): 3,
+  // never 4. An unresolved alias would be counted as unresolved instead of
+  // deduped — the unresolved === 1 check below pins that down.
+  if (sum.storageReplicas !== 3) throw new Error("alias dedup failed: " + JSON.stringify(sum));
+  // Authority buckets: the epoch-1 storage/insertion observations are
+  // current; the epoch-0 observation is historical — NEVER part of the
+  // current-epoch result.
+  if (sum.currentReplicas !== 2 || sum.historicalReplicas !== 1 || sum.unknownReplicas !== 0) {
+    throw new Error("authority buckets wrong: " + JSON.stringify(sum));
+  }
+  // The unresolved recording identity is surfaced, never silently counted.
+  if (sum.unresolved !== 1) throw new Error("unresolved identity not surfaced: " + JSON.stringify(sum));
+
+  // The RENDERED summary says the same thing, in words, near the topology.
+  if (await ctx.eval("document.getElementById('prop-summary').hidden")) {
+    throw new Error("summary must be visible for the selected message");
+  }
+  const text = await ctx.eval("document.getElementById('prop-summary').textContent");
+  for (const phrase of ["2 current", "1 historical", "NOT verified current storage coverage",
+      "Delivery attempts: 1", "Acknowledgments: 1", "Duplicate receptions: 1", "Failed deliveries: 1",
+      "incl. 1 unresolved"]) {
+    if (text.indexOf(phrase) < 0) {
+      throw new Error("rendered summary missing " + JSON.stringify(phrase) + ": " + text);
+    }
+  }
+
+  // The counts are independent of the presentation mode: switching to
+  // Detailed traffic steps the routine events but changes NOTHING in the
+  // summary or the retained history.
+  await ctx.eval("window.GossipGridPropagation.setPresentation('detailed')");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed active");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentedCount === 6", 15000, "all non-routine events presented under detailed");
+  const sum2 = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.summary())"));
+  if (JSON.stringify(sum2) !== JSON.stringify(sum)) {
+    throw new Error("the presentation mode changed the summary: " + JSON.stringify(sum2));
+  }
+  const histLen = await ctx.eval("window.GossipGridSelectedHistory.history().length");
+  if (histLen !== 9) throw new Error("the presentation mode changed the retained history: " + histLen);
+});
+
+scenario("prop.summary_incomplete_history_remains_explicit", async (ctx) => {
+  // Stage 3C.2 §3: when the available history is incomplete, the summary
+  // says so — unavailable sources remain visible instead of silently
+  // shaping the counts. The fixture mirrors the real producer: an
+  // unreachable source is reported as a replica row with NO telemetry page
+  // (internal/web/telemetry.go), and the aggregation counts it unavailable.
+  await propHooks(ctx, 30, 10);
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: telView([
+      telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+        telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: PROP_MSG }),
+      ], { first_seq: 1, last_seq: 1, count: 1 }), { is_local: true, discovery_state: "local" }),
+      telReplica("gossipgrid-2", null,
+        Object.assign({ observation_outcome: "unreachable" },
+          { diagnostic_reason: "dial tcp 10.98.12.34:8443: connect: connection refused" })),
+    ]),
+  });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+  // No message selected: the summary is hidden (nothing to summarize).
+  if (!await ctx.eval("document.getElementById('prop-summary').hidden")) {
+    throw new Error("the summary must be hidden when no message is selected");
+  }
+  const sum0 = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.summary())"));
+  if (sum0.available) throw new Error("summary must report unavailable when nothing is selected: " + JSON.stringify(sum0));
+
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
+  await ctx.waitFor("!document.getElementById('prop-summary').hidden", 5000, "summary visible after selection");
+  const sum = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.summary())"));
+  if (sum.unavailableSources !== 1 || sum.missingSources !== 0) {
+    throw new Error("the unavailable source must be accounted: " + JSON.stringify(sum));
+  }
+  const text = await ctx.eval("document.getElementById('prop-summary').textContent");
+  for (const phrase of ["History incomplete", "1 unavailable and 0 missing source(s)",
+      "their histories are not included", "NOT verified current storage coverage"]) {
+    if (text.indexOf(phrase) < 0) {
+      throw new Error("rendered summary missing " + JSON.stringify(phrase) + ": " + text);
+    }
+  }
+});
+
+scenario("prop.routine_snapshot_replay_settles_naturally_and_syncs_controls", async (ctx) => {
+  // Stage 3C.2 final-acceptance correction (reproduced defect 1):
+  // propPresentNext consumes summarized routine events until the source is
+  // exhausted. When that exhaustion happened INSIDE the presentation loop —
+  // an entirely routine snapshot, or a snapshot whose final entries are
+  // routine — the old code returned without scheduling anything: playback
+  // remained playing=true with no timer and no animation frame, and the
+  // controls kept offering "Pause" for a playback that had nothing left to
+  // pause. Natural completion must settle the state AND keep the visible
+  // and accessible controls synchronized with it.
+  await propHooks(ctx, 30, 10);
+  await ctx.ctl({ cluster: healthy3(), telemetry: disabledTelView() });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
+  await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared");
+
+  // --- Case A: an ENTIRELY routine snapshot -----------------------------
+  // Both retained events are routine (attempt + ack): the Propagation view
+  // summarizes them without stepping, so the replay consumes the whole
+  // snapshot inside one presentation call with nothing to animate and no
+  // frame or timer left to settle it.
+  await ctx.ctl({ telemetry: telView([
+    telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+      telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "gossip_delivery", outcome: "attempted", message_id: PROP_MSG, peer: "gossipgrid-1", attempt: 1 }),
+      telEvent({ stream_id: SEL_STREAM, seq: 2, timestamp: "2026-12-04T12:00:02Z", kind: "gossip_delivery", outcome: "acknowledged", message_id: PROP_MSG, peer: "gossipgrid-1" }),
+    ], { first_seq: 1, last_seq: 2, count: 2 }), { is_local: true, discovery_state: "local" }),
+  ]) });
+  await ctx.eval("window.GossipGridTelemetry.reload()");
+  await ctx.waitFor("window.GossipGridSelectedHistory.history().length === 2", 15000, "routine events collected");
+
+  // Switch to REPLAY through the actual visible control. Settlement must
+  // happen (the old code stranded playing=true here with nothing running),
+  // and the settled state must be the honest completed state with the
+  // controls agreeing with it.
+  await realClickSelector(ctx, "#prop-mode-replay");
+  await ctx.waitFor("window.GossipGridPropagation.state().pauseReason === 'replay-complete'",
+    5000, "entirely routine replay settles naturally");
+  const done = await propExpectControls(ctx, "entirely routine replay completion", {
+    playing: false, text: "Play", aria: "Play playback", disabled: false,
+    restartDisabled: false, progress: "replay complete",
+  });
+  if (done.st.snapshotCount !== 2 || done.st.cursor !== done.st.snapshotCount) {
+    throw new Error("completion must mean the whole routine snapshot was consumed: " + JSON.stringify(done.st));
+  }
+  if (done.st.summarizedCount !== 2 || done.st.presentedCount !== 0) {
+    throw new Error("routine events must be accounted as summaries, never silently dropped: " + JSON.stringify(done.st));
+  }
+  if (await ctx.eval("document.querySelectorAll('#cv-propagation .cv-prop-mark').length") !== 0) {
+    throw new Error("routine events must draw no marks");
+  }
+  // Nothing is stranded: well past the dwell, a settled replay stays
+  // settled — a stray timer or animation frame would have changed it.
+  await sleep(300);
+  const after = await propState(ctx);
+  if (after.playing || after.pauseReason !== "replay-complete" ||
+      after.summarizedCount !== 2 || after.presentedCount !== 0) {
+    throw new Error("a settled routine replay must stay settled: " + JSON.stringify(after));
+  }
+  // The settled control stays operable: Play re-runs the same snapshot and
+  // settles again instead of stranding playing=true.
+  await ctx.eval("document.getElementById('prop-play').click()");
+  await sleep(300);
+  const restarted = await propState(ctx);
+  if (restarted.playing || restarted.pauseReason !== "replay-complete") {
+    throw new Error("restart on a routine-only snapshot must settle, not strand: " + JSON.stringify(restarted));
+  }
+  if (restarted.summarizedCount !== 2 || restarted.cursor !== restarted.snapshotCount) {
+    throw new Error("the restarted routine replay must re-consume and re-account the snapshot: " + JSON.stringify(restarted));
+  }
+
+  // --- Case B: a snapshot whose FINAL entry is routine ---------------------
+  // stored (story event) then attempted (routine): the last event is
+  // consumed as a summary inside the dwell chain, so exhaustion happens
+  // with no animation frame and no further presentation call to settle it.
+  // A FRESH page isolates this case: the same stream:seq keys would be
+  // deduplicated against Case A's history otherwise.
+  await ctx.ctl({ cluster: healthy3(), telemetry: telView([
+    telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+      telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: PROP_MSG }),
+      telEvent({ stream_id: SEL_STREAM, seq: 2, timestamp: "2026-12-04T12:00:02Z", kind: "gossip_delivery", outcome: "attempted", message_id: PROP_MSG, peer: "gossipgrid-1", attempt: 1 }),
+    ], { first_seq: 1, last_seq: 2, count: 2 }), { is_local: true, discovery_state: "local" }),
+  ]) });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
+  await ctx.waitFor("!document.getElementById('prop-panel').hidden", 5000, "panel prepared for routine ending");
+  await realClickSelector(ctx, "#prop-mode-replay");
+  await ctx.waitFor("window.GossipGridPropagation.state().pauseReason === 'replay-complete'",
+    15000, "routine-ending replay settles after the dwell chain");
+  const doneB = await propExpectControls(ctx, "routine-ending replay completion", {
+    playing: false, text: "Play", aria: "Play playback", disabled: false,
+    restartDisabled: false, progress: "replay complete",
+  });
+  if (doneB.st.snapshotCount !== 2 || doneB.st.cursor !== doneB.st.snapshotCount) {
+    throw new Error("completion must mean the whole snapshot was consumed: " + JSON.stringify(doneB.st));
+  }
+  if (doneB.st.presentedCount !== 1 || doneB.st.summarizedCount !== 1) {
+    throw new Error("the story event must be presented and the routine ending summarized: " + JSON.stringify(doneB.st));
+  }
+  // The presented story event is still accounted as a mark record (the
+  // routine ending draws nothing and is only summarized).
+  const marks = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.marks())"));
+  if (marks.length !== 1 || marks[0].rep !== "stored") {
+    throw new Error("only the stored event must carry a mark: " + JSON.stringify(marks));
+  }
+});
+
+scenario("prop.summary_discloses_unretrieved_history_and_recorder_loss", async (ctx) => {
+  // Stage 3C.2 final-acceptance correction (reproduced defect 2): the Live
+  // summary must explicitly disclose unretrieved or incomplete history.
+  // The old propComputeSummary reported retrievalIncomplete=false whenever
+  // NO historical retrieval session existed — implying the collected
+  // history was all there was. Recorder loss (events the server-side
+  // recorders evicted or dropped before retention) is disclosed too,
+  // aggregated from the same per-replica counters the telemetry panel uses.
+  await propHooks(ctx, 30, 10);
+  await ctx.ctl({ cluster: healthy3(), telemetry: telView([
+    telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+      telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: PROP_MSG }),
+    ], { first_seq: 1, last_seq: 1, count: 1 }), { is_local: true, discovery_state: "local" }),
+  ]) });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
+  await ctx.waitFor("!document.getElementById('prop-summary').hidden", 5000, "summary visible after selection");
+
+  // No retrieval session exists: the summary must say so explicitly instead
+  // of implying the collected history is complete.
+  const sum = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.summary())"));
+  if (!sum.retrievalIncomplete || !sum.historyNotRetrieved) {
+    throw new Error("an unretrieved history must be disclosed as incomplete, never implied complete: " + JSON.stringify(sum));
+  }
+  if (sum.recorderLoss !== 0) {
+    throw new Error("this fixture records no recorder loss: " + JSON.stringify(sum));
+  }
+  const text = await ctx.eval("document.getElementById('prop-summary').textContent");
+  for (const phrase of ["History incomplete", "has not been retrieved from server", "NOT complete history"]) {
+    if (text.indexOf(phrase) < 0) {
+      throw new Error("rendered summary missing " + JSON.stringify(phrase) + ": " + text);
+    }
+  }
+
+  // Recorder loss: the replica's recorder evicted 2 and dropped 1 events —
+  // history that was never retained. The summary must disclose the total
+  // instead of silently narrowing the counts to what survived.
+  await ctx.ctl({ telemetry: telView([
+    telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+      telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: PROP_MSG }),
+    ], { first_seq: 1, last_seq: 1, count: 1,
+      counters: { recorded: 1, evicted_capacity: 2, evicted_age: 0, dropped_contention: 1, dropped_invalid: 0, by_kind: {} } }),
+      { is_local: true, discovery_state: "local" }),
+  ]) });
+  await ctx.goto("/");
+  await selWaitTelReady(ctx);
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
+  await ctx.waitFor("!document.getElementById('prop-summary').hidden", 5000, "summary visible after the loss fixture");
+  const sum2 = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.summary())"));
+  if (sum2.recorderLoss !== 3) {
+    throw new Error("recorder loss must be aggregated from the replica counters, got " + JSON.stringify(sum2));
+  }
+  if (!sum2.retrievalIncomplete || !sum2.historyNotRetrieved) {
+    throw new Error("the unretrieved-history disclosure must survive the loss fixture: " + JSON.stringify(sum2));
+  }
+  const text2 = await ctx.eval("document.getElementById('prop-summary').textContent");
+  if (text2.indexOf("3 event(s) were lost by server-side recorders") < 0) {
+    throw new Error("rendered summary must disclose recorder loss: " + text2);
+  }
+});
+
+scenario("prop.summary_discloses_session_membership_gaps_and_source_issues", async (ctx) => {
+  // Stage 3C.2 final-acceptance correction (reproduced defect 2, session
+  // side): once a retrieval session EXISTS, the Live summary must reuse the
+  // session's OWN accounting — creation-time membership gaps and per-source
+  // terminal issues — instead of a single generic line. This fixture has a
+  // member the aggregation cannot observe (gossipgrid-2 unreachable), so
+  // the session's fixed source set can NEVER account for every member and
+  // the summary must disclose exactly that. Mirrors the gap-scenario
+  // pattern: cluster "error:500" keeps the topology piggyback from
+  // consuming the scripted pages, so they are served only to the explicit
+  // initial load and retrieve() calls, strictly in order.
+  const snapshot = telView([
+    telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+      telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", kind: "message_local", outcome: "stored", message_id: PROP_MSG }),
+    ], { first_seq: 1, last_seq: 1, count: 1 }), { is_local: true, discovery_state: "local" }),
+    telReplica("gossipgrid-2", null,
+      Object.assign({ observation_outcome: "unreachable" },
+        { diagnostic_reason: "dial tcp 10.98.12.34:8443: connect: connection refused" })),
+  ]);
+  // No propHooks here: this scenario presents NO playback marks or dots — it
+  // exercises only the summary API and rendered text — and the error:500
+  // cluster renders no topology nodes at all, so propArm's baseline wait
+  // could never be satisfied. The mirrored gap scenarios likewise skip it.
+  await ctx.ctl({ cluster: "error:500", telemetry: { mode: "script", views: [snapshot, snapshot] } });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 1", 8000, "initial snapshot");
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(PROP_MSG) + ")");
+  await ctx.waitFor("!document.getElementById('prop-summary').hidden", 5000, "summary visible after selection");
+
+  // Before retrieval: the not-retrieved disclosure is what applies — no
+  // session exists, so no session accounting applies yet.
+  const before = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.summary())"));
+  if (!before.historyNotRetrieved || before.retrievalIncomplete !== true) {
+    throw new Error("pre-retrieval state must disclose unretrieved history: " + JSON.stringify(before));
+  }
+  if (before.membershipGaps.length !== 0 || before.retrievalIssues.length !== 0) {
+    throw new Error("no session exists yet, so no session accounting applies: " + JSON.stringify(before));
+  }
+
+  // Retrieve through the EXISTING control: the session captures the
+  // creation-time membership observation (one member unobservable) and the
+  // fixed source set; gossipgrid-0 completes against its pinned target.
+  await ctx.eval("document.getElementById('selmsg-retrieve').click()");
+  await ctx.waitFor("!window.GossipGridSelectedHistory.stats().retrieving", 15000, "retrieval done");
+
+  const sum = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridPropagation.summary())"));
+  if (sum.historyNotRetrieved) {
+    throw new Error("a session now exists — the not-retrieved disclosure must give way to the session accounting: " + JSON.stringify(sum));
+  }
+  if (!sum.retrievalIncomplete) {
+    throw new Error("a session with an unobservable member must NOT be reported complete: " + JSON.stringify(sum));
+  }
+  if (sum.membershipGaps.length < 1) {
+    throw new Error("the creation-time membership gap must be disclosed: " + JSON.stringify(sum));
+  }
+  let sawSourceIssue = false;
+  for (const issue of sum.retrievalIssues) {
+    if (issue.indexOf("gossipgrid-2") >= 0) sawSourceIssue = true;
+  }
+  if (!sawSourceIssue) {
+    throw new Error("the unobservable source must be disclosed per-source: " + JSON.stringify(sum));
+  }
+  // The rendered summary carries the SAME accounting the API reports —
+  // re-rendered when retrieval completes, never lagging behind the session.
+  const text = await ctx.eval("document.getElementById('prop-summary').textContent");
+  for (const phrase of ["membership coverage", "could not be observed", "gossipgrid-2"]) {
+    if (text.indexOf(phrase) < 0) {
+      throw new Error("rendered summary missing " + JSON.stringify(phrase) + ": " + text);
+    }
+  }
+});
+
+scenario("selmsg.live_selected_panel_shows_real_records_and_honest_unavailable", async (ctx) => {
+  // Stage 3C.2 §5: the Live selected-message panel shows the message BODY,
+  // origin replica, timestamp, and a compact confirmation status from the
+  // EXISTING authenticated message data — safely rendered as text (no HTML
+  // injection), bounded and scrollable for long bodies — plus the message ID
+  // kept compact so it never dominates. When the record is not available
+  // client-side, the panel says so honestly instead of guessing.
+  const msgId = "01a24d12-2127-76aa-a29c-ca3787a14011";
+  const submittedId = "01a24d12-2127-76aa-a29c-ca3787a14012";
+  const unknownId = "01a24d12-2127-76aa-a29c-ca3787a140ff";
+  // A body that is BOTH hostile markup and long enough to exceed the
+  // bounded box — one fixture, both hazards.
+  const hostileBody = "<b>bold?</b> <img src=x onerror=alert(1)> " + "L".repeat(4000);
+  await ctx.ctl({
+    cluster: healthy3(),
+    telemetry: disabledTelView(),
+    messages: { total: 1, messages: [
+      { id: msgId, body: hostileBody, origin: "gossipgrid-1", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    msgPost: { mode: "ok", id: submittedId, body: "submitted detail fixture", origin: "gossipgrid-0", created_at: "2026-12-04T12:01:00Z" },
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "dashboard loads");
+  await ctx.waitFor("document.querySelectorAll('#msg-list li').length === 1", 8000, "message list rendered");
+
+  // A message from the server list: body, origin, timestamp, confirmation
+  // status, and the compact ID — all from the existing authenticated data.
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(msgId) + ")");
+  await ctx.waitFor("!document.getElementById('live-selected-body').hidden", 5000, "body visible");
+  const rendered = JSON.parse(await ctx.eval(
+    "JSON.stringify({" +
+    " body: document.getElementById('live-selected-body').textContent," +
+    " bodyOverflowY: getComputedStyle(document.getElementById('live-selected-body')).overflowY," +
+    " bodyScrolls: document.getElementById('live-selected-body').scrollHeight > document.getElementById('live-selected-body').clientHeight," +
+    " innerElements: document.getElementById('live-selected-body').querySelectorAll('img, script, b, iframe').length," +
+    " meta: document.getElementById('live-selected-meta').textContent," +
+    " id: document.getElementById('live-selected-id').textContent," +
+    " idFont: parseFloat(getComputedStyle(document.getElementById('live-selected-id')).fontSize)," +
+    " bodyFont: parseFloat(getComputedStyle(document.getElementById('live-selected-body')).fontSize)," +
+    " noteHidden: document.getElementById('live-selected-note').hidden })"));
+  if (rendered.body !== hostileBody) {
+    throw new Error("the body must render as EXACT text: " + JSON.stringify(rendered.body.slice(0, 80)));
+  }
+  if (rendered.innerElements !== 0) {
+    throw new Error("message markup was parsed into real elements: " + rendered.innerElements);
+  }
+  // Long bodies stay bounded and scrollable inside the panel.
+  if (rendered.bodyOverflowY !== "auto" || !rendered.bodyScrolls) {
+    throw new Error("a long body must scroll inside a bounded box: " + JSON.stringify(rendered));
+  }
+  if (rendered.meta.indexOf("from gossipgrid-1") < 0) {
+    throw new Error("meta must name the origin replica: " + rendered.meta);
+  }
+  if (rendered.meta.indexOf("in server list") < 0) {
+    throw new Error("meta must carry the compact confirmation status: " + rendered.meta);
+  }
+  if (rendered.meta.indexOf("unknown timestamp") >= 0) {
+    throw new Error("the record has a timestamp — meta must show it: " + rendered.meta);
+  }
+  if (rendered.id !== msgId) throw new Error("the full message ID must stay inspectable: " + rendered.id);
+  if (!(rendered.idFont < rendered.bodyFont)) {
+    throw new Error("the message ID must not dominate the panel: id " + rendered.idFont + " vs body " + rendered.bodyFont);
+  }
+  if (!rendered.noteHidden) throw new Error("the unavailable note must stay hidden for a known record");
+
+  // An unknown message: honest unavailable state — the ID and recorded
+  // history are still tracked; only the details are not available.
+  await ctx.eval("window.GossipGridSelectedHistory.select(" + JSON.stringify(unknownId) + ")");
+  await ctx.waitFor("!document.getElementById('live-selected-note').hidden", 5000, "unavailable note visible");
+  const unknown = JSON.parse(await ctx.eval(
+    "JSON.stringify({" +
+    " note: document.getElementById('live-selected-note').textContent," +
+    " bodyHidden: document.getElementById('live-selected-body').hidden," +
+    " metaHidden: document.getElementById('live-selected-meta').hidden," +
+    " id: document.getElementById('live-selected-id').textContent })"));
+  if (unknown.note.indexOf("Message details unavailable") < 0) {
+    throw new Error("the note must state the honest unavailable state: " + unknown.note);
+  }
+  if (!unknown.bodyHidden || !unknown.metaHidden) {
+    throw new Error("body/meta must stay hidden for an unknown record: " + JSON.stringify(unknown));
+  }
+  if (unknown.id !== unknownId) throw new Error("the ID must still be tracked: " + unknown.id);
+
+  // A freshly submitted message: the confirmation status reflects the
+  // VALIDATED acknowledgment (existing authenticated data, never a
+  // propagation claim).
+  await ctx.eval(
+    "(function(){ var ta = document.getElementById('msg-body');" +
+    " ta.value = 'submitted detail fixture';" +
+    " document.getElementById('msg-form').requestSubmit(); })()");
+  await ctx.waitFor("window.GossipGridSelectedHistory.selected() === " + JSON.stringify(submittedId), 8000, "submission selected");
+  await ctx.waitFor("document.getElementById('live-selected-body').textContent === 'submitted detail fixture'", 5000, "submitted body visible");
+  const submitted = await ctx.eval("document.getElementById('live-selected-meta').textContent");
+  if (submitted.indexOf("server-confirmed") < 0) {
+    throw new Error("a validated submission must show the server-confirmed status: " + submitted);
+  }
+  if (submitted.indexOf("from gossipgrid-0") < 0) {
+    throw new Error("the submitted origin must be shown: " + submitted);
   }
 });
 

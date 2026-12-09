@@ -54,6 +54,40 @@
                 <button type="button" id="cv-fit" class="btn btn-secondary" title="Fit the diagram to the current membership">Fit view</button>
               </div>
             </div>
+            <!-- Primary propagation playback controls (Stage 3C.2): moved up
+                 next to the topology header so speed and presentation mode can
+                 be configured before submitting a message, without scrolling.
+                 Presentation mode is a user preference (operable before any
+                 selection, like speed); mode/play/restart require a selected
+                 message and stay disabled until then. -->
+            <div class="prop-controls prop-controls-bar" id="prop-controls-bar" role="group" aria-label="Propagation playback controls">
+              <div class="prop-presentations" role="group" aria-label="Presentation mode">
+                <button type="button" class="btn btn-secondary" id="prop-presentation-propagation" aria-pressed="true"
+                        title="Propagation view (default): steps the recorded propagation story — origin storage, confirmed new insertions, failures, and other recorded outcomes. Routine attempts, acknowledgments, and duplicate receptions are summarized, not individually animated, and remain in the history and summary counts.">Propagation</button>
+                <button type="button" class="btn btn-secondary" id="prop-presentation-detailed" aria-pressed="false"
+                        title="Detailed traffic view: every recorded event — delivery attempts, acknowledgments, insertions, duplicate receptions, failures, conflicts, and expirations — is animated individually. Same recorded telemetry as the Propagation view.">Detailed traffic</button>
+              </div>
+              <div class="prop-modes" role="group" aria-label="Playback mode">
+                <button type="button" class="btn btn-secondary" id="prop-mode-follow" aria-pressed="true"
+                        title="Present newly collected observations of the selected message as they are captured">Follow</button>
+                <button type="button" class="btn btn-secondary" id="prop-mode-replay" aria-pressed="false"
+                        title="Replay the retained selected-message history as a bounded snapshot">Replay</button>
+              </div>
+              <div class="prop-transport" role="group" aria-label="Playback transport controls">
+                <button type="button" class="btn btn-secondary" id="prop-play" aria-pressed="true" disabled>Pause</button>
+                <button type="button" class="btn btn-secondary" id="prop-restart" disabled
+                        title="Restart the replay from the beginning of the same bounded snapshot">Restart</button>
+                <label class="prop-speed-label" for="prop-speed">Speed</label>
+                <select id="prop-speed" class="prop-speed-select"
+                        title="Changes presentation pacing only — never collection, recording, or observed timestamps">
+                  <option value="0.25">0.25× study</option>
+                  <option value="0.5">0.5×</option>
+                  <option value="1" selected>1×</option>
+                  <option value="2">2×</option>
+                  <option value="4">4×</option>
+                </select>
+              </div>
+            </div>
             <div class="cluster-view-summary" id="cv-summary">
               <span class="cv-summary-item" id="cv-observer">Observer: …</span>
               <span class="cv-summary-item" id="cv-epoch">Epoch: …</span>
@@ -88,6 +122,13 @@
                 <span id="cv-overlay-text">Loading…</span>
               </div>
             </div>
+            <!-- Compact propagation summary (Stage 3C.2): observed-event
+                 counts for the selected message, derived from the available
+                 selected-message history — independent of the presentation
+                 mode and of every presentation filter. Recorded observations
+                 only: never a claim of current storage coverage. Hidden
+                 until a message is selected. -->
+            <div class="prop-summary" id="prop-summary" aria-label="Propagation summary" hidden></div>
             <!-- Lengthy explanation and legend moved into an accessible expandable
                  section (Stage 3C.1 correction). The information is preserved in
                  full; native <details>/<summary> keeps it keyboard- and
@@ -126,28 +167,6 @@
               <div class="prop-header">
                 <h3 class="prop-title" id="prop-title">Propagation playback</h3>
                 <span class="prop-mode-badge" id="prop-mode-badge"></span>
-              </div>
-              <div class="prop-controls">
-                <div class="prop-modes" role="group" aria-label="Playback mode">
-                  <button type="button" class="btn btn-secondary" id="prop-mode-follow" aria-pressed="true"
-                          title="Present newly collected observations of the selected message as they are captured">Follow</button>
-                  <button type="button" class="btn btn-secondary" id="prop-mode-replay" aria-pressed="false"
-                          title="Replay the retained selected-message history as a bounded snapshot">Replay</button>
-                </div>
-                <div class="prop-transport" role="group" aria-label="Playback transport controls">
-                  <button type="button" class="btn btn-secondary" id="prop-play" aria-pressed="true" disabled>Pause</button>
-                  <button type="button" class="btn btn-secondary" id="prop-restart" disabled
-                          title="Restart the replay from the beginning of the same bounded snapshot">Restart</button>
-                  <label class="prop-speed-label" for="prop-speed">Speed</label>
-                  <select id="prop-speed" class="prop-speed-select"
-                          title="Changes presentation pacing only — never collection, recording, or observed timestamps">
-                    <option value="0.25">0.25× study</option>
-                    <option value="0.5">0.5×</option>
-                    <option value="1" selected>1×</option>
-                    <option value="2">2×</option>
-                    <option value="4">4×</option>
-                  </select>
-                </div>
               </div>
               <div class="prop-progress" id="prop-progress"></div>
               <p class="prop-current" id="prop-current" aria-live="polite"></p>
@@ -205,10 +224,17 @@
             </form>
           </div>
 
-          <!-- Selected-message summary (compact). Shows the currently selected message and
-               provides quick navigation to its detailed telemetry in the Telemetry tab. -->
+          <!-- Selected-message summary (compact). Shows the selected message's
+               body, origin replica, timestamp, and compact confirmation status
+               (reused from the existing authenticated message data), plus the
+               message ID kept small and subdued. Unavailable details are
+               reported honestly. Provides quick navigation to the detailed
+               telemetry in the Telemetry tab. -->
           <div class="panel live-selected-panel" id="live-selected-panel" hidden>
             <h2>Selected Message</h2>
+            <div id="live-selected-body" class="live-selected-body" hidden></div>
+            <div id="live-selected-meta" class="live-selected-meta" hidden></div>
+            <div id="live-selected-note" class="live-selected-note" hidden></div>
             <div id="live-selected-id" class="live-selected-id"></div>
             <div class="live-selected-actions">
               <button type="button" id="live-view-telemetry" class="btn btn-secondary" title="View detailed telemetry for this message">View Telemetry</button>

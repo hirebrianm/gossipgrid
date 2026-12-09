@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // GossipGrid frontend visual-acceptance screenshot tool (Milestone 6B Stage 1,
-// extended for Stage 3B).
+// extended for Stage 3B and Stage 3C/3C.2).
 //
 // Captures the acceptance scenarios of real headless Chrome rendering the
 // REAL static assets (internal/web/static) against SYNTHETIC fixture data.
@@ -363,26 +363,49 @@ async function shot(page, name, description, opts = {}) {
   console.error("captured " + name);
 }
 
+// setPresentationMode selects the Stage 3C.2 presentation mode through its
+// ACTUAL control button — the same control a real user operates — and waits
+// for the playback state to reflect the selection.
+async function setPresentationMode(page, presentation) {
+  const btnId = presentation === "detailed" ?
+    "prop-presentation-detailed" : "prop-presentation-propagation";
+  await page.evalJs("document.getElementById('" + btnId + "').click()");
+  await waitFor(page,
+    "window.GossipGridPropagation.state().presentation === '" + presentation + "'",
+    5000, presentation + " presentation mode");
+}
+
 // drivePropagationReplay selects the story message and drives the bounded
 // replay to completion DETERMINISTICALLY (the step() presentation seam, no
-// wall-clock timing): every recorded event is presented and its mark drawn
-// against the current topology, so the capture shows the full animation
-// output — origin storage ring, attempt/insertion/duplicate/ack/failed paths
-// and rings, and their text labels.
-async function drivePropagationReplay(page) {
+// wall-clock timing) in the given presentation mode, then waits for the
+// expected number of drawn marks: "detailed" steps and draws EVERY recorded
+// event (origin storage ring, attempt/insertion/duplicate/ack/failed paths
+// and rings, and their text labels); "propagation" (the Stage 3C.2 default)
+// steps only the substantive observations and summarizes the routine
+// attempt/acknowledgment/duplicate events. The caller passes the mark count
+// the fixture's story produces in that mode.
+async function drivePropagationReplay(page, presentation, expectedMarks) {
   // Deterministic presentation pacing for the capture (never the real
-  // 2400ms/900ms defaults): the frame content is timing-independent.
+  // 700ms/600ms defaults): the frame content is timing-independent.
   await page.evalJs("window.GossipGridTestHooks = { propStepMs: 1, propAnimMs: 1 };");
   await page.evalJs("window.GossipGridSelectedHistory.select(" + JSON.stringify(TEL_MSG) + ")");
   await waitFor(page, "!document.getElementById('prop-panel').hidden", 5000, "propagation panel");
+  // The presentation MUST be selected BEFORE the replay starts: setMode
+  // ("replay") auto-plays the snapshot under the ACTIVE presentation, and
+  // setMode clears the marks. A routine event consumed as summarized under
+  // the default Propagation view stays consumed — the presentation switch
+  // preserves consumption by contract (already-presented observations are
+  // never erased or re-presented) — so switching AFTER the replay starts
+  // would leave a Detailed-traffic capture permanently missing that event.
+  await setPresentationMode(page, presentation);
   await page.evalJs("window.GossipGridPropagation.setMode('replay')");
   await waitFor(page, "window.GossipGridPropagation.state().mode === 'replay'", 5000, "replay mode");
   await page.evalJs(
     "(function(){ window.GossipGridPropagation.pause();" +
     " for (var i = 0; i < 60; i++) { if (window.GossipGridPropagation.step() === null) break; } })()");
   await waitFor(page,
-    "document.querySelectorAll('#cv-propagation .cv-prop-mark').length === 6",
-    5000, "six propagation marks drawn");
+    "document.querySelectorAll('#cv-propagation .cv-prop-mark').length === " + expectedMarks,
+    5000, expectedMarks + " propagation marks drawn");
 }
 
 // --- Main --------------------------------------------------------------------
@@ -476,6 +499,12 @@ try {
       await page.evalJs("window.GossipGridSelectedHistory.select(" + JSON.stringify(opts.selectMessage) + ")");
       await waitFor(page, "!document.getElementById('selmsg-container').hidden", 5000, "selected-message panel");
       await waitFor(page, "document.querySelectorAll('#selmsg-history tr').length > 0", 5000, "selected-message rows");
+    }
+    if (opts.replay) {
+      // Stage 3C.2: drive the bounded replay deterministically in the given
+      // presentation mode (selected through its actual control button) and
+      // wait for the expected drawn marks before the capture.
+      await drivePropagationReplay(page, opts.replay.presentation, opts.replay.expectedMarks);
     }
     if (opts.categoryOff) {
       // A REAL click on the rendered category chip: the capture must show
@@ -621,66 +650,58 @@ try {
       fullPage: true,
     });
 
-  // 15. Propagation playback (Stage 3C), LIGHT mode: the full recorded story
-  // drawn on the topology — origin storage ring, outbound delivery attempt,
-  // confirmed insertion, duplicate reception, validated acknowledgment, and
-  // failed delivery — with the playback controls, mode badge, progress,
-  // current-event description, and the compact animation legend. Captured by
-  // driving the bounded replay deterministically (the step() seam), so the
-  // frame content is timing-independent.
+  // 15. Propagation playback (Stage 3C), LIGHT mode, DETAILED TRAFFIC
+  // presentation (Stage 3C.2): the full recorded story drawn on the topology
+  // — origin storage ring, outbound delivery attempt, confirmed insertion,
+  // duplicate reception, validated acknowledgment, and failed delivery —
+  // with the playback controls, mode badge, progress, current-event
+  // description, and the compact animation legend. Captured by driving the
+  // bounded replay deterministically (the step() seam), so the frame content
+  // is timing-independent. This capture documents the DETAILED TRAFFIC mode
+  // explicitly: the default Propagation view summarizes the routine
+  // attempt/acknowledgment/duplicate events instead of drawing them.
   currentFixture = healthy3();
   currentTelemetry = telPropagationFixture();
   await page.navigate(serverUrl + "/");
   await waitFor(page, "document.querySelectorAll('#cv-nodes .cv-node').length === 3", 10000, "3 nodes");
-  await drivePropagationReplay(page);
+  await drivePropagationReplay(page, "detailed", 6);
   await injectBadge(page);
   await shot(page, "15-propagation-full-story.png",
-    "Propagation playback (Stage 3C), light mode: the complete recorded story of one message drawn on the topology — the origin replica's storage ring (gossipgrid-0), an outbound delivery attempt toward gossipgrid-1, a confirmed insertion (sender to receiver, solid ring), a duplicate reception (hollow dashed ring — already present, no new storage), a validated acknowledgment, and a failed delivery toward gossipgrid-2 — together with the playback controls (Follow/Replay, Play/Pause, Restart, speed), the FOLLOW/REPLAY mode badge, the playback progress and current-event description, and the compact animation legend. Every representation is colour PLUS a text label and a distinct shape/dash pattern. SYNTHETIC FIXTURE DATA.",
+    "Propagation playback (Stage 3C) in DETAILED TRAFFIC presentation mode (Stage 3C.2), light mode: the complete recorded story of one message drawn on the topology — the origin replica's storage ring (gossipgrid-0), an outbound delivery attempt toward gossipgrid-1, a confirmed insertion (sender to receiver, solid ring), a duplicate reception (hollow dashed ring — already present, no new storage), a validated acknowledgment, and a failed delivery toward gossipgrid-2 — together with the playback controls (presentation-mode group, Follow/Replay, Play/Pause, Restart, speed), the DETAILED TRAFFIC · REPLAY mode badge, the playback progress and current-event description, and the compact animation legend. Every representation is colour PLUS a text label and a distinct shape/dash pattern. SYNTHETIC FIXTURE DATA.",
     { fullPage: true });
 
-  // 16. Propagation playback, DARK mode: the same full story in the dark
-  // palette. The two dimmest mark colours (duplicate slate, expired stone)
-  // are lightened for dark-canvas contrast; shapes, dashes, and labels keep
-  // every distinction.
+  // 16. Propagation playback, DARK mode, DETAILED TRAFFIC presentation
+  // (Stage 3C.2): the same full story in the dark palette. The two dimmest
+  // mark colours (duplicate slate, expired stone) are lightened for
+  // dark-canvas contrast; shapes, dashes, and labels keep every distinction.
   await cdp.send("Emulation.setEmulatedMedia", { features: DARK }, page.sessionId);
   currentFixture = healthy3();
   currentTelemetry = telPropagationFixture();
   await page.navigate(serverUrl + "/");
   await waitFor(page, "document.querySelectorAll('#cv-nodes .cv-node').length === 3", 10000, "3 nodes");
-  await drivePropagationReplay(page);
+  await drivePropagationReplay(page, "detailed", 6);
   await injectBadge(page);
   await shot(page, "16-propagation-dark.png",
-    "Propagation playback (Stage 3C), dark mode: the same complete recorded story and playback interface in the dark palette — the topology marks, controls, mode badge, progress, current-event description, and legend remain legible, with the duplicate/expired mark colours lightened for the dark canvas while shapes, dashes, and labels keep every distinction. SYNTHETIC FIXTURE DATA.",
+    "Propagation playback (Stage 3C) in DETAILED TRAFFIC presentation mode (Stage 3C.2), dark mode: the same complete recorded story and playback interface in the dark palette — the topology marks, controls, DETAILED TRAFFIC · REPLAY mode badge, progress, current-event description, and legend remain legible, with the duplicate/expired mark colours lightened for the dark canvas while shapes, dashes, and labels keep every distinction. SYNTHETIC FIXTURE DATA.",
     { fullPage: true });
   await cdp.send("Emulation.setEmulatedMedia", { features: LIGHT }, page.sessionId);
 
-  // 17. Propagation playback DENSITY acceptance (Stage 3C): the dense
-  // five-replica fixture — four marks on EACH shared edge (two deliveries
-  // toward gossipgrid-1 and gossipgrid-2, each with its insertion and
-  // duplicate) — the exact dense case whose overlapping attempt/insertion and
-  // acknowledgment/duplicate labels the visual review reported. The capture
-  // must show the label staggering (fan arcs bowed apart) and the current-
-  // event emphasis (the presented mark at full opacity, accumulated marks
-  // receded). Fractional timestamps exercise the numeric chronological merge.
-  currentFixture = healthy5();
-  currentTelemetry = telPropagationDenseFixture();
-  await page.navigate(serverUrl + "/");
-  await waitFor(page, "document.querySelectorAll('#cv-nodes .cv-node').length === 5", 10000, "5 nodes");
-  await page.evalJs("window.GossipGridTestHooks = { propStepMs: 1, propAnimMs: 1 };");
-  await page.evalJs("window.GossipGridSelectedHistory.select(" + JSON.stringify(TEL_MSG) + ")");
-  await waitFor(page, "!document.getElementById('prop-panel').hidden", 5000, "propagation panel");
-  await page.evalJs("window.GossipGridPropagation.setMode('replay')");
-  await waitFor(page, "window.GossipGridPropagation.state().mode === 'replay'", 5000, "replay mode");
-  await page.evalJs(
-    "(function(){ window.GossipGridPropagation.pause();" +
-    " for (var i = 0; i < 60; i++) { if (window.GossipGridPropagation.step() === null) break; } })()");
-  await waitFor(page,
-    "document.querySelectorAll('#cv-propagation .cv-prop-mark').length === 9",
-    5000, "nine propagation marks drawn");
-  await injectBadge(page);
-  await shot(page, "17-propagation-dense-5replica.png",
-    "Propagation playback (Stage 3C), dense five-replica acceptance capture: the complete recorded story of one message on the healthy 5-replica topology — the origin replica's storage ring (gossipgrid-0), two outbound delivery attempts (toward gossipgrid-1 and gossipgrid-2), each with its confirmed insertion and duplicate reception (four marks on each shared edge), plus two validated acknowledgments — with the playback controls, mode badge, progress, current-event description, and legend. The last presented mark is emphasized at full opacity while accumulated marks recede, and the shared-edge labels are staggered along their fan arcs so the dense case remains readable. SYNTHETIC FIXTURE DATA.",
-    { fullPage: true });
+  // 17. Propagation playback DENSITY acceptance (Stage 3C), DETAILED TRAFFIC
+  // presentation (Stage 3C.2): the dense five-replica fixture — four marks on
+  // EACH shared edge (two deliveries toward gossipgrid-1 and gossipgrid-2,
+  // each with its insertion and duplicate) — the exact dense case whose
+  // overlapping attempt/insertion and acknowledgment/duplicate labels the
+  // visual review reported. The capture must show the label staggering (fan
+  // arcs bowed apart) and the current-event emphasis (the presented mark at
+  // full opacity, accumulated marks receded). Fractional timestamps exercise
+  // the numeric chronological merge.
+  await dashboard("17-propagation-dense-5replica.png",
+    "Propagation playback (Stage 3C) in DETAILED TRAFFIC presentation mode (Stage 3C.2), dense five-replica acceptance capture: the complete recorded story of one message on the healthy 5-replica topology — every recorded observation stepped and drawn: the origin replica's storage ring (gossipgrid-0), two outbound delivery attempts (toward gossipgrid-1 and gossipgrid-2), each with its confirmed insertion and duplicate reception (four marks on each shared edge), plus two validated acknowledgments — with the playback controls (including the presentation-mode group), the DETAILED TRAFFIC · REPLAY mode badge, progress, current-event description, and legend. The last presented mark is emphasized at full opacity while accumulated marks recede, and the shared-edge labels are staggered along their fan arcs so the dense case remains readable. SYNTHETIC FIXTURE DATA.",
+    healthy5(), 5, {
+      telemetry: telPropagationDenseFixture(),
+      replay: { presentation: "detailed", expectedMarks: 9 },
+      fullPage: true,
+    });
 
   // --- Stage 3C.1 tabbed-interface acceptance captures ---------------------
   // The four tabs (Live, Messages, Telemetry, Diagnostics) in the light
@@ -743,6 +764,64 @@ try {
       select: "gossipgrid-2",
       selectMessage: TEL_MSG,
       telemetry: telHealthyFixture(),
+      fullPage: true,
+    });
+
+  // --- Stage 3C.2 presentation-mode acceptance captures ---------------------
+  // Both visualization modes on the realistic five-replica fixture with
+  // numerous recorded observations, in light, dark, and narrow-screen
+  // layouts. The dense fixture records nine observations for the selected
+  // message (origin storage, two delivery attempts, two confirmed
+  // insertions, two duplicate receptions, two acknowledgments); Propagation
+  // (the default) summarizes the six routine ones, Detailed traffic steps
+  // all nine. Capture 17 above covers Detailed traffic in light.
+
+  // 24. Propagation mode (the DEFAULT), light appearance.
+  await dashboard("24-propagation-mode-dense-light.png",
+    "Propagation presentation mode (Stage 3C.2 DEFAULT), light appearance, dense five-replica fixture: of the nine recorded observations for the selected message, the six routine events (two delivery attempts, two acknowledgments, two duplicate receptions) are summarized — not stepped — while the three substantive observations draw their marks: the origin storage ring (gossipgrid-0) and the confirmed insertions at gossipgrid-1 and gossipgrid-2. The compact propagation summary reports identity-resolved, authority-aware recorded observations — 3 replicas with recorded storage/insertion, all classified unknown/no-context (the recorded gossip observations carry no authority context; unknown stays unknown, never relabeled) — plus the attempt/acknowledgment/duplicate/failed counts, explicitly noting that recorded observations are NOT verified current storage coverage. The progress line reports the bounded snapshot position, the six summarized routine events, and 3 presented; the badge names PROPAGATION · REPLAY. SYNTHETIC FIXTURE DATA.",
+    healthy5(), 5, {
+      telemetry: telPropagationDenseFixture(),
+      replay: { presentation: "propagation", expectedMarks: 3 },
+      fullPage: true,
+    });
+
+  // 25. Propagation mode (the DEFAULT), dark appearance.
+  await dashboard("25-propagation-mode-dense-dark.png",
+    "Propagation presentation mode (Stage 3C.2 DEFAULT), DARK appearance, dense five-replica fixture: the same summarized propagation view in the dark palette — the substantive marks, the playback controls (including the presentation-mode group), the PROPAGATION · REPLAY mode badge, the progress line with the summarized-event count, and the compact propagation summary remain legible. SYNTHETIC FIXTURE DATA.",
+    healthy5(), 5, {
+      telemetry: telPropagationDenseFixture(),
+      replay: { presentation: "propagation", expectedMarks: 3 },
+      media: DARK,
+      fullPage: true,
+    });
+
+  // 26. Propagation mode (the DEFAULT), narrow screen.
+  await dashboard("26-propagation-mode-dense-narrow.png",
+    "Propagation presentation mode (Stage 3C.2 DEFAULT), narrow 390px viewport, dense five-replica fixture: the single-column stacked layout keeps the topology, the playback controls (including the presentation-mode group), the progress line, and the compact propagation summary reachable with no page-level horizontal overflow. SYNTHETIC FIXTURE DATA.",
+    healthy5(), 5, {
+      telemetry: telPropagationDenseFixture(),
+      replay: { presentation: "propagation", expectedMarks: 3 },
+      metrics: NARROW,
+      fullPage: true,
+    });
+
+  // 27. Detailed traffic mode, dark appearance.
+  await dashboard("27-detailed-traffic-dense-dark.png",
+    "Detailed traffic presentation mode (Stage 3C.2), DARK appearance, dense five-replica fixture: every recorded observation is stepped and drawn — origin storage ring, both delivery attempts, both confirmed insertions, both duplicate receptions (hollow dashed rings — already present, no new storage), and both validated acknowledgments — in the dark palette, with the DETAILED TRAFFIC · REPLAY mode badge, playback controls, progress line, and compact propagation summary. SYNTHETIC FIXTURE DATA.",
+    healthy5(), 5, {
+      telemetry: telPropagationDenseFixture(),
+      replay: { presentation: "detailed", expectedMarks: 9 },
+      media: DARK,
+      fullPage: true,
+    });
+
+  // 28. Detailed traffic mode, narrow screen.
+  await dashboard("28-detailed-traffic-dense-narrow.png",
+    "Detailed traffic presentation mode (Stage 3C.2), narrow 390px viewport, dense five-replica fixture: all nine recorded observations stepped and drawn in the single-column stacked layout — topology, playback controls (including the presentation-mode group), progress line, and compact propagation summary reachable with no page-level horizontal overflow. SYNTHETIC FIXTURE DATA.",
+    healthy5(), 5, {
+      telemetry: telPropagationDenseFixture(),
+      replay: { presentation: "detailed", expectedMarks: 9 },
+      metrics: NARROW,
       fullPage: true,
     });
 } finally {

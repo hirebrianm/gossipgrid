@@ -113,16 +113,43 @@ html, body {
 .live-selected-panel {
   margin-bottom: 0;
 }
-.live-selected-id {
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+/* Stage 3C.2: the message BODY is the primary content now — compact but
+   readable, safely rendered as text, with long bodies scrollable inside a
+   bounded box instead of dominating the panel. */
+.live-selected-body {
   font-size: 13px;
-  font-weight: 600;
   color: var(--text);
-  word-break: break-all;
-  margin-bottom: 12px;
-  padding: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 6.5em;
+  overflow-y: auto;
+  margin-bottom: 6px;
+  padding: 6px 8px;
   background: var(--code-bg);
   border-radius: 6px;
+}
+.live-selected-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.live-selected-note {
+  font-size: 12px;
+  color: var(--warn);
+  margin-bottom: 6px;
+}
+/* The message ID stays fully inspectable but small and subdued — it never
+   dominates the interface. */
+.live-selected-id {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
+  margin-bottom: 12px;
 }
 .live-selected-actions {
   display: flex;
@@ -1122,12 +1149,54 @@ form .form-row { margin-bottom: 12px; }
   color: #92400e;
   border-color: rgba(217, 119, 6, 0.4);
 }
+/* Stage 3C.2: the Detailed traffic presentation badge is tinted distinctly
+   (violet) from the default Propagation badge — text carries the
+   distinction, the color reinforces it (never the only cue). */
+.prop-mode-badge.detailed {
+  background: rgba(124, 58, 237, 0.08);
+  color: #5b21b6;
+  border-color: rgba(124, 58, 237, 0.4);
+}
 .prop-controls {
   display: flex;
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
   margin-bottom: 6px;
+}
+/* Stage 3C.2: the primary playback controls live in a compact bar directly
+   under the topology header (moved from inside the playback panel) so speed
+   and presentation mode can be configured before submitting a message. */
+.prop-controls-bar {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--code-bg);
+}
+/* Compact bar buttons: at the 1280x900 desktop target the bar must stay on
+   ONE row (full-size buttons wrap it to three and push the topology panel
+   below the fold). The groups keep wrapping internally on narrow viewports —
+   this only reduces each button's footprint, never its accessible name. */
+.prop-controls-bar .btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.prop-presentations {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+/* The pressed (active) toggle is distinguished by fill AND weight — color
+   is never the only distinction (the accessible name and aria-pressed state
+   carry the semantics). */
+.prop-presentations .btn[aria-pressed="true"],
+.prop-modes .btn[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent-dark);
+  color: #ffffff;
+  font-weight: 600;
 }
 .prop-modes,
 .prop-transport {
@@ -1153,6 +1222,44 @@ form .form-row { margin-bottom: 12px; }
   font-size: 12px;
   color: var(--muted);
   margin-bottom: 2px;
+}
+/* Compact propagation summary (Stage 3C.2): observed-event counts for the
+   selected message, near the topology. Recorded observations only — the
+   wording and the "NOT verified current storage coverage" note are part of
+   the design, not decoration. */
+.prop-summary {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--code-bg);
+  font-size: 12px;
+  color: var(--text);
+}
+.prop-summary-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.prop-summary-row {
+  margin: 2px 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.prop-summary-row strong {
+  color: var(--text);
+}
+.prop-summary-note {
+  font-size: 11px;
+}
+.prop-summary-auth {
+  font-weight: 600;
+}
+.prop-summary-current { color: var(--ok); }
+.prop-summary-historical { color: var(--warn); }
+.prop-summary-unknown { color: var(--muted); }
+.prop-summary-warning {
+  color: var(--warn);
+  font-weight: 500;
 }
 /* The current-event description is the authoritative plain-language account
    of what is being presented; min-height avoids layout shift between events. */
@@ -1336,5 +1443,13 @@ form .form-row { margin-bottom: 12px; }
     background: rgba(217, 119, 6, 0.15);
     color: #fcd34d;
     border-color: rgba(217, 119, 6, 0.5);
+  }
+  /* Stage 3C.2: the Detailed traffic presentation badge is tinted distinctly
+     (violet) from the default Propagation badge — text carries the
+     distinction, the color reinforces it. */
+  .prop-mode-badge.detailed {
+    background: rgba(124, 58, 237, 0.15);
+    color: #c4b5fd;
+    border-color: rgba(124, 58, 237, 0.5);
   }
 }

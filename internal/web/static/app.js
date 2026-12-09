@@ -302,6 +302,9 @@
     rows.forEach(function (r) {
       list.appendChild(renderMessageRow(r.msg, r.state));
     });
+    // A newly loaded list may carry the record for the currently selected
+    // message — refresh the Live summary from the real message data.
+    updateLiveSelectedPanel();
   }
 
   function renderMessageRow(m, state) {
@@ -1065,6 +1068,134 @@
     return { nodes: nodes, observer: observer, radius: layout.radius };
   }
 
+  // cvReplicaByIdentity resolves the CURRENT replica record for a rendered
+  // node's data-identity. Node event handlers use it at event time instead
+  // of closing over the record captured at element creation, so a REUSED
+  // element (surviving a topology refresh) always acts on current data.
+  function cvReplicaByIdentity(id) {
+    var data = cvState.data;
+    if (!data || !data.replicas) return null;
+    for (var i = 0; i < data.replicas.length; i++) {
+      if (String(data.replicas[i].identity || "") === id) return data.replicas[i];
+    }
+    return null;
+  }
+
+  // cvApplyNodeCommon updates the identity-level attributes every node
+  // element carries — shared by creation and in-place refresh so a reused
+  // element can never keep a stale class, state, selection, or accessible
+  // label.
+  function cvApplyNodeCommon(g, n) {
+    g.setAttribute("class", "cv-node" + (n.isObserver ? " cv-node-observer" : ""));
+    g.setAttribute("data-identity", n.identity);
+    g.setAttribute("data-state", n.stateKey);
+    g.setAttribute("aria-pressed", n.selected ? "true" : "false");
+    g.setAttribute("aria-label", "Replica " + (n.identity || "unknown") +
+      " (" + (n.outcome || "unknown") +
+      (n.lifecycleState ? ", " + n.lifecycleState : "") + ")" +
+      (n.isObserver ? ", observer serving this page" : ""));
+  }
+
+  // cvCreateNodeElement builds one node <g> for a model node: title, circle,
+  // identity label, and in-circle state label, plus the click/keydown
+  // handlers (which resolve the replica at event time — safe under reuse).
+  function cvCreateNodeElement(n) {
+    var NS = "http://www.w3.org/2000/svg";
+    var rv = n.rv;
+    var g = document.createElementNS(NS, "g");
+    g.setAttribute("tabindex", "0");
+    g.setAttribute("role", "button");
+    g.style.cursor = "pointer";
+    cvApplyNodeCommon(g, n);
+
+    // <title> exposes the full identity on hover (long identities are
+    // truncated in the visible label but remain inspectable).
+    var titleEl = document.createElementNS(NS, "title");
+    g.appendChild(titleEl);
+
+    var circle = document.createElementNS(NS, "circle");
+    circle.setAttribute("r", String(n.radius));
+    circle.setAttribute("fill-opacity", "0.15");
+    circle.setAttribute("stroke-width", "2");
+    g.appendChild(circle);
+
+    // Identity label. Fill and weight come from styles.css so the label
+    // stays legible in both appearances (a hardcoded gray does not).
+    var text = document.createElementNS(NS, "text");
+    text.setAttribute("class", "cv-node-label");
+    text.setAttribute("text-anchor", "middle");
+    text.setAttribute("font-size", "11");
+    text.setAttribute("font-family", "ui-monospace, 'SF Mono', Menlo, Consolas, monospace");
+    g.appendChild(text);
+
+    // State label inside the circle (explicit "UNKNOWN" when the state
+    // is not reported — never silently blank). It reports the replica's
+    // own state even for the observer.
+    var stateText = document.createElementNS(NS, "text");
+    stateText.setAttribute("class", "cv-node-state");
+    stateText.setAttribute("text-anchor", "middle");
+    stateText.setAttribute("font-size", "10");
+    stateText.setAttribute("font-weight", "600");
+    g.appendChild(stateText);
+
+    cvUpdateNodeElement(g, n);
+
+    // Click handler (suppressed immediately after a pan drag so dragging
+    // across a node does not select it). The replica is resolved from the
+    // element's data-identity AT EVENT TIME — never from a stale closure —
+    // so a reused element always selects the current record.
+    g.addEventListener("click", function () {
+      if (cvState.dragMoved) return;
+      var live = cvReplicaByIdentity(g.getAttribute("data-identity"));
+      if (live) cvSelectNode(live);
+    });
+    // Keyboard: Enter or Space selects.
+    g.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        var live = cvReplicaByIdentity(g.getAttribute("data-identity"));
+        if (live) cvSelectNode(live);
+      }
+    });
+    return g;
+  }
+
+  // cvUpdateNodeElement refreshes a node element's attributes and content IN
+  // PLACE (position, color, labels, title, selection) — the element itself
+  // is retained, which is what keeps a real pointer press/release pair
+  // targeting the same element across topology refreshes.
+  function cvUpdateNodeElement(g, n) {
+    var rv = n.rv;
+    cvApplyNodeCommon(g, n);
+    var titleEl = g.querySelector("title");
+    if (titleEl) {
+      titleEl.textContent = (rv.identity || "unknown") +
+        (n.isObserver ? " — observer serving this page" : "");
+    }
+    var circle = g.querySelector("circle");
+    if (circle) {
+      circle.setAttribute("cx", String(n.x));
+      circle.setAttribute("cy", String(n.y));
+      circle.setAttribute("fill", n.color);
+      circle.setAttribute("stroke", n.color);
+      circle.setAttribute("stroke-width", n.selected ? "3.5" : "2");
+    }
+    var text = g.querySelector("text.cv-node-label");
+    if (text) {
+      text.setAttribute("class", "cv-node-label" + (n.isObserver ? " cv-node-observer-label" : ""));
+      text.setAttribute("x", String(n.x));
+      text.setAttribute("y", String(n.y + 40));
+      text.textContent = cvNodeLabel(rv);
+    }
+    var stateText = g.querySelector("text.cv-node-state");
+    if (stateText) {
+      stateText.setAttribute("x", String(n.x));
+      stateText.setAttribute("y", String(n.y + 4));
+      stateText.setAttribute("fill", n.color);
+      stateText.textContent = cvStateLabel(rv);
+    }
+  }
+
   function cvRenderTopology() {
     var svg = document.getElementById("cv-topology");
     var nodesG = document.getElementById("cv-nodes");
@@ -1078,16 +1209,20 @@
     if (active && active.getAttribute) {
       focusedIdentity = active.getAttribute("data-identity");
     }
-    nodesG.innerHTML = "";
     if (edgesG) edgesG.innerHTML = "";
     if (marksG) marksG.innerHTML = "";
     if (!cvState.data) {
       // Stage 3C: with no topology data every mark identity fails to
-      // resolve — reconcile the propagation layer to empty rather than
-      // leaving a stale drawing behind.
+      // resolve — reconcile the node and propagation layers to empty rather
+      // than leaving a stale drawing behind.
+      nodesG.innerHTML = "";
       propRenderMarks();
       return;
     }
+    // Stage 3C.2: the NODE layer is deliberately NOT cleared on a normal
+    // refresh — node elements are reused in place below (the click-race
+    // correction). Only the non-interactive edge/observer layers are rebuilt;
+    // they are never hit targets, so replacing them cannot swallow input.
 
     var NS = "http://www.w3.org/2000/svg";
     var model = cvTopologyModel();
@@ -1137,83 +1272,65 @@
       marksG.appendChild(ring);
     }
 
-    // Draw nodes — exactly the model's nodes, at the model's coordinates.
-    nodes.forEach(function (n) {
-      var rv = n.rv;
-      var g = document.createElementNS(NS, "g");
-      g.setAttribute("class", "cv-node" + (n.isObserver ? " cv-node-observer" : ""));
-      g.setAttribute("data-identity", rv.identity);
-      g.setAttribute("data-state", n.stateKey);
-      g.setAttribute("tabindex", "0");
-      g.setAttribute("role", "button");
-      g.setAttribute("aria-pressed", n.selected ? "true" : "false");
-      g.setAttribute("aria-label", "Replica " + (rv.identity || "unknown") +
-        " (" + (n.outcome || "unknown") +
-        (n.lifecycleState ? ", " + n.lifecycleState : "") + ")" +
-        (n.isObserver ? ", observer serving this page" : ""));
-      g.style.cursor = "pointer";
-
-      // <title> exposes the full identity on hover (long identities are
-      // truncated in the visible label but remain inspectable).
-      var titleEl = document.createElementNS(NS, "title");
-      titleEl.textContent = (rv.identity || "unknown") +
-        (n.isObserver ? " — observer serving this page" : "");
-      g.appendChild(titleEl);
-
-      var circle = document.createElementNS(NS, "circle");
-      circle.setAttribute("cx", String(n.x));
-      circle.setAttribute("cy", String(n.y));
-      circle.setAttribute("r", String(n.radius));
-      circle.setAttribute("fill", n.color);
-      circle.setAttribute("fill-opacity", "0.15");
-      circle.setAttribute("stroke", n.color);
-      circle.setAttribute("stroke-width", "2");
-      if (n.selected) {
-        circle.setAttribute("stroke-width", "3.5");
+    // Draw nodes — the model's nodes, at the model's coordinates, REUSING
+    // existing <g> elements when membership is unchanged.
+    //
+    // Stage 3C.2 click-race correction: every refresh used to replace the
+    // whole node layer (innerHTML = "" + rebuild). A topology refresh that
+    // landed between a pointer press and release replaced the pressed
+    // element, so press and release shared no target and the browser fired
+    // NO click — the user's selection was swallowed. Elements are now keyed
+    // by data-identity and UPDATED IN PLACE (attributes, labels, title,
+    // state); only genuinely new or departed members are created or removed.
+    // This is keyed reuse of the existing elements — deliberately NOT a
+    // virtual DOM or rendering framework. Keyboard focus survives reuse
+    // naturally, and the click/keydown handlers resolve the replica from the
+    // element's data-identity at event time (never from a stale closure), so
+    // a reused element always acts on current data.
+    var existing = Object.create(null);
+    for (var e0 = 0; e0 < nodesG.childNodes.length; e0++) {
+      var oldEl = nodesG.childNodes[e0];
+      if (oldEl.getAttribute) {
+        var oldId = oldEl.getAttribute("data-identity");
+        if (oldId !== null && !(oldId in existing)) existing[oldId] = oldEl;
       }
-      g.appendChild(circle);
-
-      // Identity label. Fill and weight come from styles.css so the label
-      // stays legible in both appearances (a hardcoded gray does not).
-      var text = document.createElementNS(NS, "text");
-      text.setAttribute("class", "cv-node-label" + (n.isObserver ? " cv-node-observer-label" : ""));
-      text.setAttribute("x", String(n.x));
-      text.setAttribute("y", String(n.y + 40));
-      text.setAttribute("text-anchor", "middle");
-      text.setAttribute("font-size", "11");
-      text.setAttribute("font-family", "ui-monospace, 'SF Mono', Menlo, Consolas, monospace");
-      text.textContent = cvNodeLabel(rv);
-      g.appendChild(text);
-
-      // State label inside the circle (explicit "UNKNOWN" when the state
-      // is not reported — never silently blank). It reports the replica's
-      // own state even for the observer.
-      var stateText = document.createElementNS(NS, "text");
-      stateText.setAttribute("class", "cv-node-state");
-      stateText.setAttribute("x", String(n.x));
-      stateText.setAttribute("y", String(n.y + 4));
-      stateText.setAttribute("text-anchor", "middle");
-      stateText.setAttribute("font-size", "10");
-      stateText.setAttribute("font-weight", "600");
-      stateText.setAttribute("fill", n.color);
-      stateText.textContent = cvStateLabel(rv);
-      g.appendChild(stateText);
-
-      // Click handler (suppressed immediately after a pan drag so dragging
-      // across a node does not select it).
-      g.addEventListener("click", function () {
-        if (cvState.dragMoved) return;
-        cvSelectNode(rv);
-      });
-      // Keyboard: Enter or Space selects.
-      g.addEventListener("keydown", function (e) {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          cvSelectNode(rv);
-        }
-      });
-      nodesG.appendChild(g);
+    }
+    var wanted = [];
+    var claimed = Object.create(null);
+    nodes.forEach(function (n) {
+      var g = null;
+      if (!claimed[n.identity] && existing[n.identity]) {
+        g = existing[n.identity];
+        claimed[n.identity] = true; // duplicates: only the first is reused
+        cvUpdateNodeElement(g, n);
+      }
+      if (!g) g = cvCreateNodeElement(n);
+      wanted.push(g);
     });
+    // Remove elements that are no longer model members (departed replicas,
+    // and any duplicate-identity leftovers), then enforce model order with
+    // MINIMAL moves: an element already at its model position is never
+    // touched.
+    //
+    // This is not a micro-optimization: appendChild on an ALREADY-CONNECTED
+    // child removes and re-inserts it, and a remove+reinsert of the pressed
+    // node between a pointer press and release makes the browser fire NO
+    // click — the exact input-swallowing defect this correction fixes (an
+    // in-flight press survives only while its element is never detached).
+    // When membership is unchanged the DOM order already matches the model,
+    // so a normal refresh moves NOTHING and cannot swallow input; only
+    // genuinely reordered, inserted, or leftover elements are moved.
+    var stale = [];
+    for (var e1 = 0; e1 < nodesG.childNodes.length; e1++) {
+      var child = nodesG.childNodes[e1];
+      if (wanted.indexOf(child) < 0) stale.push(child);
+    }
+    stale.forEach(function (el) { nodesG.removeChild(el); });
+    for (var w = 0; w < wanted.length; w++) {
+      var current = nodesG.childNodes[w];
+      if (current === wanted[w]) continue; // already at its model position
+      nodesG.insertBefore(wanted[w], current || null);
+    }
 
     // Restore keyboard focus to the same node after the re-render.
     if (focusedIdentity) {
@@ -2864,6 +2981,10 @@
         selMsgState.browserEvicted++;
       }
     }
+    // The compact propagation summary is derived from the selected-message
+    // history — recompute it whenever the history grows (seeding, live
+    // capture, or retrieval merge all flow through this single helper).
+    propRenderSummary();
     return true;
   }
 
@@ -2903,21 +3024,101 @@
     releaseTelRequestOwnership("history");
   }
 
+  // msgFindRecord looks up the client-side message record for one message ID
+  // from the EXISTING authenticated message data the app already holds: the
+  // last successfully loaded server list, then the bounded recently-confirmed
+  // records (validated 201 acknowledgments). It never issues a new request
+  // and never fabricates a record — null means the details are simply not
+  // available in this view (handled honestly by the Live summary).
+  function msgFindRecord(id) {
+    if (!id) return null;
+    var d = msgState.lastServerData;
+    if (d && d.messages) {
+      for (var i = 0; i < d.messages.length; i++) {
+        if (d.messages[i] && d.messages[i].id === id) return d.messages[i];
+      }
+    }
+    for (var j = 0; j < msgState.recentConfirmed.length; j++) {
+      var m = msgState.recentConfirmed[j].msg;
+      if (m && m.id === id) return m;
+    }
+    return null;
+  }
+
   // updateLiveSelectedPanel updates the Live view's compact selected-message
-  // panel (Stage 3C.1). Shows the selected message ID and provides quick
-  // navigation to the detailed telemetry in the Telemetry tab. Hidden when
-  // no message is selected.
+  // panel (Stage 3C.1; Stage 3C.2 enrichment). It shows the message body,
+  // origin replica, timestamp, and a compact confirmation status reused from
+  // the existing authenticated message data — plus the message ID kept
+  // compact (small, subdued) so it never dominates the interface. When the
+  // record is not available client-side, the panel says so honestly instead
+  // of guessing. Hidden when no message is selected.
   function updateLiveSelectedPanel() {
     var panel = document.getElementById("live-selected-panel");
     var idEl = document.getElementById("live-selected-id");
+    var bodyEl = document.getElementById("live-selected-body");
+    var metaEl = document.getElementById("live-selected-meta");
+    var noteEl = document.getElementById("live-selected-note");
     if (!panel || !idEl) return;
     if (!selMsgState.messageId) {
       panel.hidden = true;
       idEl.textContent = "";
+      if (bodyEl) { bodyEl.textContent = ""; bodyEl.hidden = true; }
+      if (metaEl) { metaEl.textContent = ""; metaEl.hidden = true; }
+      if (noteEl) { noteEl.textContent = ""; noteEl.hidden = true; }
+      propRenderSummary();
       return;
     }
     panel.hidden = false;
+    // The message ID stays fully inspectable (word-break handles long IDs)
+    // but renders small and subdued — it does not dominate the panel.
     idEl.textContent = selMsgState.messageId;
+    idEl.title = selMsgState.messageId;
+    var record = msgFindRecord(selMsgState.messageId);
+    if (!record) {
+      // Honest unavailable state: the ID and recorded history are still
+      // tracked; only the message details are not available in this view.
+      if (bodyEl) { bodyEl.textContent = ""; bodyEl.hidden = true; }
+      if (metaEl) { metaEl.textContent = ""; metaEl.hidden = true; }
+      if (noteEl) {
+        noteEl.textContent = "Message details unavailable in this view — the message ID and recorded history are still tracked.";
+        noteEl.hidden = false;
+      }
+      propRenderSummary();
+      return;
+    }
+    if (noteEl) { noteEl.textContent = ""; noteEl.hidden = true; }
+    if (bodyEl) {
+      var body = record.body == null ? "" : String(record.body);
+      bodyEl.textContent = body === "" ? "(empty message body)" : body;
+      bodyEl.hidden = false;
+    }
+    if (metaEl) {
+      metaEl.textContent = "";
+      var origin = document.createElement("span");
+      origin.className = "live-selected-origin";
+      origin.textContent = "from " + (record.origin || "unknown origin");
+      metaEl.appendChild(origin);
+      var stamp = document.createElement("span");
+      stamp.className = "live-selected-time";
+      stamp.textContent = " · " + (record.created_at ? formatTime(record.created_at) : "unknown timestamp");
+      metaEl.appendChild(stamp);
+      var pill = document.createElement("span");
+      var confirmed = isRecentConfirmed(selMsgState.messageId);
+      var inList = !!(msgState.lastServerData && msgState.lastServerData.messages &&
+        msgState.lastServerData.messages.some(function (m) { return m && m.id === selMsgState.messageId; }));
+      pill.className = "msg-pill" + (confirmed ? "" : " msg-pill-pending");
+      // Compact confirmation status — what the client actually observed,
+      // never a propagation claim.
+      pill.textContent = confirmed ? "server-confirmed" :
+        (inList ? "in server list" : "seen");
+      pill.title = confirmed ?
+        "Validated 201 acknowledgment received for this message." :
+        (inList ? "Present in the loaded server message list." :
+          "Recorded from client-side message state.");
+      metaEl.appendChild(pill);
+      metaEl.hidden = false;
+    }
+    propRenderSummary();
   }
 
   // selMsgNewSession creates a FRESH bounded retrieval session: a fixed
@@ -3209,6 +3410,10 @@
       releaseTelRequestOwnership("history");
       telRenderSelectedMessage();
       telRenderEvents();
+      // The session's state changed materially (retrieval finished), and the
+      // compact propagation summary discloses exactly that state — re-render
+      // it so the Live disclosure never lags behind the session accounting.
+      propRenderSummary();
     });
   }
 
@@ -3604,8 +3809,30 @@
   var PROP_MAX_QUEUE = 50;      // bounded follow presentation queue
   var PROP_MAX_MARKS = 24;      // bounded accumulated rendered marks
   var PROP_MAX_DEDUP = 256;     // bounded presented-key dedup state
-  var PROP_BASE_STEP_MS = 2400; // default dwell per presented event
-  var PROP_BASE_ANIM_MS = 900;  // default moving-dot animation duration
+  // Stage 3C.2 pacing: the defaults were tuned so a TYPICAL five-replica
+  // propagation in the default Propagation presentation (stored + the
+  // confirmed insertions; routine attempts/acks/duplicates are summarized,
+  // not stepped) reads within several seconds — about 1.3s per stepped
+  // event at 1× (dot animation + dwell), so five steps take roughly six
+  // seconds. Speed remains user-adjustable (0.25× study … 4×); the pacing
+  // changes presentation only, never collection, recording, or observed
+  // timestamps. The behavioral suite uses the documented propStepMs /
+  // propAnimMs seams instead of these defaults.
+  var PROP_BASE_STEP_MS = 700;  // default dwell per presented event
+  var PROP_BASE_ANIM_MS = 600;  // default moving-dot animation duration
+
+  // Stage 3C.2 presentation modes. "propagation" (the DEFAULT) steps only
+  // the recorded propagation story — origin storage, confirmed new
+  // insertions, sender-observed failures, and the other non-routine
+  // recorded outcomes (conflict, expired) plus non-animated observations.
+  // ROUTINE representations (outbound attempts, validated acknowledgments,
+  // duplicate receptions) are SUMMARIZED, never individually stepped: they
+  // stay in the underlying history and in the numerical summary, they just
+  // do not consume animation steps. "detailed" preserves the Stage 3C
+  // behavior — EVERY recorded event with a representation is stepped
+  // individually. Both presentation modes present the SAME actual recorded
+  // telemetry; nothing is fabricated and no causal relationship is inferred.
+  var PROP_ROUTINE_REPS = { attempt: true, acknowledged: true, duplicate: true };
 
   // Animation colors — a DISTINCT vocabulary from the lifecycle/observation
   // palette (CV_COLORS) and from the dashed slate observation edges. Every
@@ -3655,7 +3882,12 @@
 
   var propState = {
     active: false,        // the panel is prepared (a message is selected)
-    mode: "follow",       // "follow" | "replay"
+    mode: "follow",       // "follow" | "replay" (what drives presentation)
+    // Stage 3C.2 presentation mode: "propagation" (default — routine
+    // attempts/acks/duplicates are summarized, not stepped) | "detailed"
+    // (every recorded event is stepped individually). A user preference
+    // like speed: it persists across selection changes.
+    presentation: "propagation",
     playing: false,
     speed: 1,
     snapshot: [],         // bounded replay snapshot: ordered [{identity, ev, key}]
@@ -3667,6 +3899,10 @@
     marksEvicted: 0,      // marks evicted under the rendered-marks bound
     presentedKeys: [],    // bounded FIFO of presented "stream:seq" keys (dedup)
     presentedCount: 0,
+    // Stage 3C.2: routine events consumed WITHOUT an individual animation
+    // step in the default Propagation presentation. Explicitly accounted —
+    // never silently dropped; the propagation summary carries the breakdown.
+    summarizedCount: 0,
     currentText: "",      // the current event description
     currentEntry: null,   // the last presented entry (description re-derivation seam)
     timer: null,          // dwell timer handle
@@ -4473,28 +4709,85 @@
     return propState.queue.splice(idx < 0 ? 0 : idx, 1)[0];
   }
 
+  // propIsRoutineUnderPropagation reports whether one pending entry is
+  // consumed as a SUMMARY under the CURRENT presentation: only the default
+  // Propagation presentation summarizes, and only the ROUTINE
+  // representations (outbound delivery attempts, validated acknowledgments,
+  // duplicate receptions). The Detailed traffic presentation never
+  // summarizes — every recorded event with a representation is stepped
+  // individually, exactly as Stage 3C presented them.
+  function propIsRoutineUnderPropagation(entry) {
+    if (propState.presentation !== "propagation") return false;
+    var rep = propRepresent((entry && entry.ev) || {});
+    return rep !== null && PROP_ROUTINE_REPS[rep] === true;
+  }
+
+  // propSummarizeEntry consumes one pending entry WITHOUT an individual
+  // animation step (Stage 3C.2 Propagation presentation): it is explicitly
+  // counted (summarizedCount — never silently dropped), its follow dedup key
+  // is recorded so the late-arrival watermark stays honest, and it remains
+  // in the underlying history and in the propagation summary. No mark is
+  // drawn: an attempt is never a delivery, an acknowledgment or a duplicate
+  // is never a new insertion. Presentation only — collection, retained
+  // histories, retrieval cursors, authority information, and message state
+  // are never touched.
+  function propSummarizeEntry(entry) {
+    if (propState.mode === "follow" &&
+        propState.presentedKeys.indexOf(entry.key) >= 0) {
+      return; // duplicate presentation suppressed (same gate as propPresent)
+    }
+    if (propState.mode === "follow") propRecordKey(entry.key);
+    propState.summarizedCount++;
+    propRenderProgress();
+  }
+
   // propPresentNext presents the next pending event. With animated=true
   // (automatic playback) it starts the moving-dot animation and chains to
   // the next event after the dwell; with animated=false (the deterministic
   // step() seam) it presents the final state synchronously and schedules
-  // nothing.
+  // nothing. Under the Propagation presentation, routine pending entries
+  // are consumed as summaries (counted, never stepped) inside the same
+  // call, so every return value is a REAL presented event — the step()
+  // contract ("what a user would see") holds in both presentation modes.
   function propPresentNext(animated) {
     // Stage 3C.1: AUTOMATIC (animated) presentation requires a visible Live
     // view — it never runs where the user cannot see it. The deterministic
     // step() seam (animated=false) is an explicit presentation contract and
     // is unaffected.
     if (animated && !propLiveVisible()) return null;
-    var entry = propTakeNext();
-    if (!entry) return null;
-    if (!propPresent(entry)) {
-      // Follow-mode dedup suppressed this event; keep the chain alive if a
-      // later queued event remains.
-      if (animated && propState.playing) propScheduleNext();
-      return null;
+    for (;;) {
+      var entry = propTakeNext();
+      if (!entry) {
+        // Natural completion (Stage 3C.2 final-acceptance correction): the
+        // presentation source is exhausted. In replay mode that means the
+        // WHOLE bounded snapshot was consumed — possibly with its final
+        // entries consumed as routine summaries that draw nothing — so no
+        // playback is happening anymore. Settle through propScheduleNext,
+        // which records the honest completion reason and synchronizes the
+        // VISIBLE and ACCESSIBLE controls (Play/Pause text and aria-label)
+        // with the completed state. Follow-mode exhaustion is NOT
+        // completion: playback stays armed for the next collected
+        // observation, exactly as before.
+        if (animated && propState.mode === "replay" &&
+            propState.cursor >= propState.snapshot.length) {
+          propScheduleNext();
+        }
+        return null;
+      }
+      if (propIsRoutineUnderPropagation(entry)) {
+        propSummarizeEntry(entry);
+        continue; // consumed without an animation step; chain stays alive
+      }
+      if (!propPresent(entry)) {
+        // Follow-mode dedup suppressed this event; keep the chain alive if a
+        // later queued event remains.
+        if (animated && propState.playing) propScheduleNext();
+        return null;
+      }
+      if (animated && propAnimateDot(entry)) return entry; // chains on completion
+      if (animated) propScheduleNext();
+      return entry;
     }
-    if (animated && propAnimateDot(entry)) return entry; // chains on completion
-    if (animated) propScheduleNext();
-    return entry;
   }
 
   // propDotGeometry re-resolves one animating entry's path against the
@@ -4654,6 +4947,19 @@
     var playBtn = document.getElementById("prop-play");
     var restartBtn = document.getElementById("prop-restart");
     var speedSel = document.getElementById("prop-speed");
+    // Stage 3C.2: the presentation-mode toggles are USER PREFERENCES (like
+    // speed) — they stay operable even before a message is selected, so the
+    // view can be configured before submission.
+    var propBtn = document.getElementById("prop-presentation-propagation");
+    var detailedBtn = document.getElementById("prop-presentation-detailed");
+    if (propBtn) {
+      propBtn.setAttribute("aria-pressed",
+        propState.presentation === "propagation" ? "true" : "false");
+    }
+    if (detailedBtn) {
+      detailedBtn.setAttribute("aria-pressed",
+        propState.presentation === "detailed" ? "true" : "false");
+    }
     // Stage 3C.1: mode, play, and restart all require a selected message —
     // they are DISABLED (not hidden) until one is selected. The speed control
     // stays enabled: playback speed can be configured before submission.
@@ -4696,6 +5002,11 @@
       } else {
         parts.push("Follow — observation-driven playback of newly collected events");
       }
+      if (propState.active && propState.summarizedCount > 0 &&
+          propState.presentation === "propagation") {
+        parts.push(propState.summarizedCount +
+          " routine event(s) summarized (attempts/acks/duplicates do not consume steps in Propagation view)");
+      }
       if (propState.active) parts.push(propState.presentedCount + " presented");
       if (propState.mode === "follow" && propState.active && propState.queue.length > 0) {
         parts.push(propState.queue.length + " queued");
@@ -4729,6 +5040,198 @@
     }
   }
 
+  // --- compact propagation summary (Stage 3C.2) ------------------------------
+  //
+  // The summary counts OBSERVED EVENTS from the available selected-message
+  // history (selMsgState.history) — derived independently of the presentation
+  // mode and of every presentation filter. Routine events skipped as steps
+  // are exactly the events these counts account for.
+  //
+  // HONESTY RULES (all enforced here):
+  //   - "Replicas with recorded storage/insertion" counts DISTINCT replicas
+  //     with a recorded message_local/stored or gossip_inbound/inserted
+  //     observation, deduplicated through the ESTABLISHED identity resolver
+  //     (canonical membership identity; aliases merge, ambiguous/unresolved
+  //     spellings are counted separately and stay visible — never merged into
+  //     a guessed member).
+  //   - Authority buckets are classified per event with the established
+  //     telClassifyAuthority rules: a replica with a historical observation
+  //     is NEVER combined into an apparent current-epoch coverage result —
+  //     current, historical, and unknown (including lifecycle-disabled, i.e.
+  //     no authority context) are reported as separate buckets.
+  //   - Nothing here claims CURRENT storage presence: a recorded insertion,
+  //     even under current authority, is a recorded observation. Independently
+  //     verified per-replica storage coverage is explicitly later scope.
+  //   - Incomplete history stays visible: browser-side eviction, unseeded or
+  //     incomplete retrieval, and unavailable/missing sources are reported.
+  function propComputeSummary() {
+    var sum = {
+      available: selMsgState.messageId !== "",
+      events: 0,
+      attempts: 0,
+      acknowledged: 0,
+      duplicates: 0,
+      failed: 0,
+      storageReps: {},   // canonical identity -> true (union across authorities)
+      currentReps: {},   // canonical identity -> true (current-authority storage/insertion)
+      historicalReps: {},
+      unknownReps: {},   // unknown OR lifecycle-disabled (no authority context)
+      unresolved: 0,     // storage/insertion events whose identity does not resolve
+      evicted: selMsgState.browserEvicted,
+      seeded: selMsgState.seeded,
+      retrieving: selMsgState.retrieving,
+      // History-accounting disclosure (Stage 3C.2 final-acceptance
+      // correction): the summary must NEVER imply that the collected
+      // history is complete. NO retrieval session means the server-retained
+      // history was never retrieved (the same honest rule the
+      // selected-message panel applies); an existing session is accounted
+      // through the SAME session logic that panel uses — completeness,
+      // per-source issues, and creation-time membership gaps. Server-side
+      // recorder loss reuses the telemetry panel's per-replica counters.
+      retrievalIncomplete: false,
+      historyNotRetrieved: false,
+      retrievalIssues: [],   // selMsgSessionIssueSummary(session) output
+      membershipGaps: [],    // selMsgSessionMembershipGaps(session) output
+      recorderLoss: 0,       // evicted + dropped events recorded by server recorders
+      unavailableSources: 0,
+      missingSources: 0,
+      sourcesKnown: !!telState.data
+    };
+    var session = selMsgState.retrieveSession;
+    if (!session) {
+      // No historical retrieval session exists: observed events are NOT
+      // complete history. A retrieval in flight necessarily created its
+      // session already, so the only in-between state is this one.
+      if (!selMsgState.retrieving) {
+        sum.historyNotRetrieved = true;
+        sum.retrievalIncomplete = true;
+      }
+    } else {
+      if (!selMsgSessionComplete(session)) sum.retrievalIncomplete = true;
+      sum.retrievalIssues = selMsgSessionIssueSummary(session);
+      sum.membershipGaps = selMsgSessionMembershipGaps(session);
+    }
+    if (telState.data) {
+      sum.unavailableSources = telState.data.unavailable_count || 0;
+      sum.missingSources = telState.data.missing_count || 0;
+      // Recorder loss: events the server-side bounded recorders EVICTED or
+      // DROPPED are history that was never retained — aggregated with the
+      // same per-replica counters the telemetry panel reports, so the
+      // compact summary discloses the loss instead of silently narrowing
+      // the counts to what happened to survive.
+      (telState.data.replicas || []).forEach(function (rv) {
+        var p = rv && rv.telemetry;
+        if (!p) return;
+        var c = p.counters || {};
+        sum.recorderLoss += (c.evicted_capacity || 0) + (c.evicted_age || 0) +
+          (c.dropped_contention || 0) + (c.dropped_invalid || 0);
+      });
+    }
+    for (var i = 0; i < selMsgState.history.length; i++) {
+      var entry = selMsgState.history[i];
+      var ev = (entry && entry.ev) || {};
+      sum.events++;
+      var rep = propRepresent(ev);
+      if (rep === "attempt") sum.attempts++;
+      else if (rep === "acknowledged") sum.acknowledged++;
+      else if (rep === "duplicate") sum.duplicates++;
+      else if (rep === "failed") sum.failed++;
+      if (rep !== "stored" && rep !== "inserted") continue;
+      // Storage or insertion observation: deduplicate the recording replica
+      // through the established identity resolver and bucket it by the
+      // event's authority classification (evaluated against the CURRENT
+      // authority context — the same rules as every authority column).
+      var rec = resolveIdentity(entry.identity);
+      if (rec.status !== "exact" && rec.status !== "dns_alias") {
+        sum.unresolved++;
+        continue;
+      }
+      sum.storageReps[rec.canonical] = true;
+      var auth = telClassifyAuthority(ev, telState.data && telState.data.authority);
+      if (auth === "current") sum.currentReps[rec.canonical] = true;
+      else if (auth === "historical") sum.historicalReps[rec.canonical] = true;
+      else sum.unknownReps[rec.canonical] = true;
+    }
+    sum.storageCount = Object.keys(sum.storageReps).length;
+    sum.currentCount = Object.keys(sum.currentReps).length;
+    sum.historicalCount = Object.keys(sum.historicalReps).length;
+    sum.unknownCount = Object.keys(sum.unknownReps).length;
+    return sum;
+  }
+
+  // propRenderSummary renders the compact observed-event summary near the
+  // topology. All dynamic values are escaped; nothing is implied beyond what
+  // was recorded. Hidden when no message is selected.
+  function propRenderSummary() {
+    var el = document.getElementById("prop-summary");
+    if (!el) return;
+    var sum = propComputeSummary();
+    if (!sum.available) {
+      el.hidden = true;
+      el.innerHTML = "";
+      return;
+    }
+    var issues = [];
+    if (!sum.seeded) issues.push("history not yet seeded from collected activity");
+    if (sum.evicted > 0) {
+      issues.push("browser-side history evicted " + sum.evicted +
+        " event(s) under its bound");
+    }
+    if (sum.retrieving) issues.push("historical retrieval in progress");
+    if (sum.historyNotRetrieved) {
+      // The reproduced defect: with NO retrieval session the summary used to
+      // report retrievalIncomplete=false — implying the collected history
+      // was all there was. Unretrieved history is disclosed explicitly.
+      issues.push("history has not been retrieved from server — observed events are NOT complete history (use Retrieve history)");
+    } else if (sum.retrievalIncomplete) {
+      issues.push("historical retrieval incomplete — counts cover collected history only");
+      // Reuse the session's OWN accounting (the same logic the
+      // selected-message panel renders): known membership-coverage gaps and
+      // per-source terminal issues are disclosed, never swallowed.
+      if (sum.membershipGaps.length > 0) {
+        issues.push("membership coverage: " + sum.membershipGaps.join("; ") +
+          " — the session's fixed source set cannot account for every member");
+      }
+      if (sum.retrievalIssues.length > 0) {
+        issues.push(sum.retrievalIssues.join("; "));
+      }
+    }
+    if (sum.recorderLoss > 0) {
+      // Recorder loss: events the server-side recorders evicted or dropped
+      // were never retained — the counts below cover what survived, never
+      // what was lost before collection.
+      issues.push(sum.recorderLoss + " event(s) were lost by server-side recorders (evicted or dropped) and are not in the counts");
+    }
+    if (sum.sourcesKnown && (sum.unavailableSources > 0 || sum.missingSources > 0)) {
+      issues.push(sum.unavailableSources + " unavailable and " + sum.missingSources +
+        " missing source(s) — their histories are not included");
+    }
+    var html = "";
+    html += '<div class="prop-summary-title">Propagation summary — recorded observations' +
+      ' for the selected message' +
+      (sum.unresolved > 0 ? " (incl. " + sum.unresolved + " unresolved identity/identities)" : "") +
+      '</div>';
+    html += '<div class="prop-summary-row">' +
+      '<strong>' + sum.storageCount + '</strong> replica(s) with recorded storage/insertion: ' +
+      '<span class="prop-summary-auth prop-summary-current">' + sum.currentCount + ' current</span> · ' +
+      '<span class="prop-summary-auth prop-summary-historical">' + sum.historicalCount + ' historical</span> · ' +
+      '<span class="prop-summary-auth prop-summary-unknown">' + sum.unknownCount +
+      ' unknown/no-context</span> — recorded observations, NOT verified current storage coverage' +
+      '</div>';
+    html += '<div class="prop-summary-row">Delivery attempts: <strong>' + sum.attempts +
+      '</strong> · Acknowledgments: <strong>' + sum.acknowledged +
+      '</strong> · Duplicate receptions: <strong>' + sum.duplicates +
+      '</strong> · Failed deliveries: <strong>' + sum.failed + '</strong>' +
+      ' <span class="prop-summary-note">(routine events are summarized, never implied as new insertions)</span>' +
+      '</div>';
+    if (issues.length > 0) {
+      html += '<div class="prop-summary-row prop-summary-warning">⚠ History incomplete: ' +
+        escapeHTML(issues.join("; ")) + '.</div>';
+    }
+    el.innerHTML = html;
+    el.hidden = false;
+  }
+
   function propRender() {
     var panel = document.getElementById("prop-panel");
     if (!panel) return;
@@ -4758,9 +5261,15 @@
       titleEl.title = selMsgState.messageId;
     }
     if (badge) {
-      badge.textContent = propState.mode === "replay" ?
-        "REPLAY — historical snapshot" : "FOLLOW — new observations";
-      badge.className = "prop-mode-badge" + (propState.mode === "replay" ? " replay" : "");
+      // Stage 3C.2: the badge names BOTH the presentation mode and the
+      // playback driver, so the two orthogonal modes are never confused.
+      var presText = propState.presentation === "propagation" ?
+        "PROPAGATION" : "DETAILED TRAFFIC";
+      badge.textContent = presText + " · " + (propState.mode === "replay" ?
+        "REPLAY — historical snapshot" : "FOLLOW — new observations");
+      badge.className = "prop-mode-badge" +
+        (propState.mode === "replay" ? " replay" : "") +
+        (propState.presentation === "detailed" ? " detailed" : "");
     }
     propRenderControls();
     propRenderProgress();
@@ -4786,6 +5295,7 @@
     propState.cursor = 0;
     propState.currentText = "";
     propState.currentEntry = null;
+    propState.summarizedCount = 0;
     propState.pauseReason = "";
     propState.playing = true;
     if (mode === "replay") {
@@ -4803,6 +5313,31 @@
     }
     propRender();
     propRenderMarks();
+  }
+
+  // propSetPresentation switches the PRESENTATION mode (Propagation default
+  // vs Detailed traffic). The switch is presentation-only:
+  //   - transient animation work is cancelled first (no stranded dwell
+  //     timer or moving dot can outlive the switch, and the controls settle
+  //     with the new presentation instead of an inconsistent state);
+  //   - event collection, retained histories, retrieval cursors, authority
+  //     information, and message state are never touched;
+  //   - the follow queue, replay snapshot, cursor, dedup state, and rendered
+  //     marks are PRESERVED — already-presented observations are not erased
+  //     and pending observations are not lost by a presentation change;
+  //   - a playing session reschedules its pending chain under the new
+  //     presentation; a paused session stays paused with its reason visible.
+  function propSetPresentation(presentation) {
+    if (presentation !== "propagation" && presentation !== "detailed") return;
+    if (presentation === propState.presentation) return;
+    propState.presentation = presentation;
+    propCancelTransient();
+    propRender();
+    propRenderSummary();
+    if (propState.active && propState.playing &&
+        propState.timer === null && propState.raf === null) {
+      propScheduleNext();
+    }
   }
 
   function propPlay() {
@@ -4853,6 +5388,7 @@
     propState.marksEvicted = 0;
     propState.currentText = "";
     propState.currentEntry = null;
+    propState.summarizedCount = 0;
     propState.pauseReason = "";
     propState.playing = true;
     propRenderMarks();
@@ -4939,6 +5475,9 @@
     }
     propRenderMarks();
     propRenderProgress();
+    // Authority buckets in the compact summary are evaluated against the
+    // CURRENT authority context — reclassify them when the context changes.
+    propRenderSummary();
   }
 
   // propSessionReset cancels everything and clears all bounded playback
@@ -4957,6 +5496,7 @@
     propState.marksEvicted = 0;
     propState.presentedKeys = [];
     propState.presentedCount = 0;
+    propState.summarizedCount = 0;
     propState.currentText = "";
     propState.currentEntry = null;
     propState.pauseReason = "";
@@ -5043,6 +5583,16 @@
     var panel = document.getElementById("prop-panel");
     if (!panel) return;
     propInitMotion();
+    // Stage 3C.2: presentation-mode toggles (Propagation default vs Detailed
+    // traffic). User preferences — operable before any selection, like speed.
+    var propBtn = document.getElementById("prop-presentation-propagation");
+    if (propBtn) {
+      propBtn.addEventListener("click", function () { propSetPresentation("propagation"); });
+    }
+    var detailedBtn = document.getElementById("prop-presentation-detailed");
+    if (detailedBtn) {
+      detailedBtn.addEventListener("click", function () { propSetPresentation("detailed"); });
+    }
     var followBtn = document.getElementById("prop-mode-follow");
     if (followBtn) followBtn.addEventListener("click", function () { propSetMode("follow"); });
     var replayBtn = document.getElementById("prop-mode-replay");
@@ -5311,6 +5861,9 @@
       return {
         active: propState.active,
         mode: propState.mode,
+        // Stage 3C.2: the presentation mode ("propagation" default |
+        // "detailed") — orthogonal to the follow/replay playback driver.
+        presentation: propState.presentation,
         playing: propState.playing,
         speed: propState.speed,
         reducedMotion: propState.reducedMotion,
@@ -5321,6 +5874,7 @@
         queueCount: propState.queue.length,
         queueSkipped: propState.queueSkipped,
         presentedCount: propState.presentedCount,
+        summarizedCount: propState.summarizedCount,
         currentText: propState.currentText || "",
         pauseReason: propState.pauseReason
       };
@@ -5343,7 +5897,8 @@
         marksCount: propState.marks.length,
         marksEvicted: propState.marksEvicted,
         dedupKeyCount: propState.presentedKeys.length,
-        presentedCount: propState.presentedCount
+        presentedCount: propState.presentedCount,
+        summarizedCount: propState.summarizedCount
       };
     },
     // marks returns an independent snapshot of the bounded mark records —
@@ -5366,6 +5921,45 @@
       });
     },
     setMode: function (mode) { propSetMode(mode); },
+    // setPresentation switches the presentation mode (Stage 3C.2):
+    // "propagation" (default) summarizes routine attempts/acks/duplicates
+    // instead of stepping them; "detailed" steps every recorded event.
+    // Presentation-only — collection, histories, cursors, authority, and
+    // message state are never modified.
+    setPresentation: function (presentation) { propSetPresentation(presentation); },
+    // summary returns an independent snapshot of the compact propagation
+    // summary: observed-event counts derived from the selected-message
+    // history, independent of presentation filters, with authority-aware
+    // replica deduplication. available=false when no message is selected.
+    summary: function () {
+      var s = propComputeSummary();
+      return {
+        available: s.available,
+        events: s.events,
+        storageReplicas: s.storageCount,
+        currentReplicas: s.currentCount,
+        historicalReplicas: s.historicalCount,
+        unknownReplicas: s.unknownCount,
+        unresolved: s.unresolved,
+        attempts: s.attempts,
+        acknowledged: s.acknowledged,
+        duplicates: s.duplicates,
+        failed: s.failed,
+        evicted: s.evicted,
+        seeded: s.seeded,
+        retrieving: s.retrieving,
+        retrievalIncomplete: s.retrievalIncomplete,
+        // History-accounting disclosure fields (Stage 3C.2 final-acceptance
+        // correction): unretrieved history, the session's own membership-gap
+        // and per-source issue accounting, and server-side recorder loss.
+        historyNotRetrieved: s.historyNotRetrieved,
+        retrievalIssues: s.retrievalIssues,
+        membershipGaps: s.membershipGaps,
+        recorderLoss: s.recorderLoss,
+        unavailableSources: s.unavailableSources,
+        missingSources: s.missingSources
+      };
+    },
     play: function () { propPlay(); },
     pause: function () { propPause("paused by user"); },
     restart: function () { propRestart(); },
