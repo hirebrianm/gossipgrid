@@ -98,10 +98,11 @@ type ctlState struct {
 	// request; the LAST view repeats) so the browser-side incremental
 	// cursor mechanism can be exercised end-to-end. telScriptIdx/telAfter*
 	// are guarded by mu.
-	telScript     []json.RawMessage
-	telScriptIdx  int
-	telAfterCount int64
-	telLastAfter  string
+	telScript      []json.RawMessage
+	telScriptIdx   int
+	telScriptDelay time.Duration // optional per-request delay for script mode
+	telAfterCount  int64
+	telLastAfter   string
 
 	cvRequests      atomic.Int64
 	cvInFlight      atomic.Int64
@@ -196,6 +197,9 @@ func (s *ctlState) snapshotMsgList() (string, json.RawMessage, int, time.Duratio
 func (s *ctlState) snapshotTel() (string, json.RawMessage, int, time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.telMode == "script" {
+		return s.telMode, s.telFixture, s.telCode, s.telScriptDelay
+	}
 	return s.telMode, s.telFixture, s.telCode, s.telDelay
 }
 
@@ -538,13 +542,16 @@ func (s *ctlState) applyTel(raw json.RawMessage) error {
 	case "script":
 		// A scripted sequence of telemetry views (one served per request,
 		// the last repeating) exercises the browser's incremental cursor
-		// and bounded-catch-up behavior end-to-end.
+		// and bounded-catch-up behavior end-to-end. An optional "ms" delay
+		// paces EVERY request, so a scenario can make bounded automatic
+		// continuation (action and elapsed-time budgets) deterministic.
 		if len(obj.Views) == 0 {
 			return fmt.Errorf("telemetry script mode requires views")
 		}
 		s.telMode = "script"
 		s.telScript = obj.Views
 		s.telScriptIdx = 0
+		s.telScriptDelay = time.Duration(obj.MS) * time.Millisecond
 		s.telAfterCount = 0
 		s.telLastAfter = ""
 	case "netfail":
@@ -734,6 +741,9 @@ func newFrontendStubServer(t *testing.T) (*httptest.Server, *ctlState) {
 			case "script":
 				if next := st.nextTelScript(); next != nil {
 					fixture = next
+				}
+				if delay > 0 {
+					time.Sleep(delay)
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write(fixture)
@@ -1037,7 +1047,7 @@ func TestBrowserTestPolicy(t *testing.T) {
 // scenarios must never pass. Update this constant together with the harness
 // scenario list (the focused regression
 // TestBrowserScenarioResultValidation pins the validation semantics).
-const expectedBrowserScenarioCount = 128
+const expectedBrowserScenarioCount = 148
 
 // browserScenarioResult is one harness scenario result.
 type browserScenarioResult struct {

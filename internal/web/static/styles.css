@@ -157,6 +157,40 @@ html, body {
   flex-wrap: wrap;
 }
 
+/* Automatic propagation-history retrieval (Live "View propagation"): compact
+   progress + honest outcome + contextual Retry/Continue inside the selected-
+   message panel. The status line is the single compact disclosure; the outcome
+   class tints it so complete / partial / budget-exhausted / unavailable / empty
+   are visually distinguishable without a second control surface. */
+.live-retrieval {
+  margin-bottom: 12px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--code-bg);
+}
+.live-retrieval-status {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+.live-retrieval-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.live-retrieval-status.live-retrieval-complete { color: var(--text); }
+.live-retrieval-status.live-retrieval-budget_exhausted,
+.live-retrieval-status.live-retrieval-partial,
+.live-retrieval-status.live-retrieval-unavailable,
+.live-retrieval-status.live-retrieval-cancelled { color: var(--warn); }
+.live-retrieval-status.live-retrieval-request_failed { color: var(--err); }
+.live-retrieval-status.live-retrieval-empty,
+.live-retrieval-status.live-retrieval-waiting,
+.live-retrieval-status.live-retrieval-retrieving,
+.live-retrieval-status.live-retrieval-not_retrieved { color: var(--muted); }
+
 /* Accessible expandable explanation sections (Stage 3C.1 correction): the
    topology guide and the playback legend/notes move into native
    <details>/<summary> disclosures so the Live left column stays compact

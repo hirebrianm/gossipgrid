@@ -353,22 +353,24 @@
     li.appendChild(idEl);
     li.appendChild(bodyEl);
     li.appendChild(metaEl);
-    // Stage 3C.1: selecting a message from the Messages tab gives VISIBLE
-    // feedback and convenient navigation — the selected row is highlighted
-    // and marked, and an explicit button jumps to the Live view's propagation
-    // playback (where the selected-message summary also appears).
+    // Automatic propagation-history retrieval: EVERY message row offers a
+    // "View propagation" action that selects the message, opens the Live
+    // view, and automatically retrieves its retained propagation history —
+    // no manual Telemetry visit or Continue click required (selMsgViewPropagation).
+    var viewBtn = document.createElement("button");
+    viewBtn.type = "button";
+    viewBtn.className = "btn btn-secondary msg-view-live";
+    viewBtn.textContent = "View propagation in Live";
+    viewBtn.title = "Select this message, open the Live view, and retrieve its retained propagation history";
+    viewBtn.addEventListener("click", function () { selMsgViewPropagation(m.id); });
+    // Stage 3C.1: selecting a message ALSO gives visible selection feedback —
+    // the selected row is highlighted and marked with aria-current.
     if (selMsgState.messageId && selMsgState.messageId === m.id) {
       li.classList.add("msg-selected-row");
       idEl.setAttribute("aria-current", "true");
       idEl.setAttribute("aria-label", "Selected message " + m.id + " for propagation history");
-      var viewBtn = document.createElement("button");
-      viewBtn.type = "button";
-      viewBtn.className = "btn btn-secondary msg-view-live";
-      viewBtn.textContent = "View propagation in Live";
-      viewBtn.title = "Show this message's propagation playback in the Live view";
-      viewBtn.addEventListener("click", function () { switchTab("live"); });
-      li.appendChild(viewBtn);
     }
+    li.appendChild(viewBtn);
     return li;
   }
 
@@ -1931,11 +1933,14 @@
   // (a normal telemetry poll) and "history" (a selected-message historical
   // retrieval). It is null when free. Live polling and historical retrieval
   // NEVER run simultaneously — whichever requests the slot first holds it
-  // until it completes, is cancelled, or errors; the other kind is skipped
-  // (not queued, not retried automatically) while the slot is held by the
-  // other. Every completion, cancellation, and error path MUST release the
-  // slot exactly once (releaseTelRequestOwnership), so a stuck owner can
-  // never permanently block the other kind of request.
+  // until it completes, is cancelled, or errors. A manual retrieval that
+  // finds the slot held is skipped (honest, never queued); the AUTOMATIC
+  // retrieval driver instead WAITS for the slot through the event-driven
+  // telWaitForSlotFree handoff (bounded by its own budget — no polling
+  // loop, no overlapping requests). Every completion, cancellation, and
+  // error path MUST release the slot exactly once
+  // (releaseTelRequestOwnership), so a stuck owner can never permanently
+  // block the other kind of request.
   var telActiveRequest = null;
 
   function acquireTelRequestOwnership(kind) {
@@ -1946,6 +1951,63 @@
 
   function releaseTelRequestOwnership(kind) {
     if (telActiveRequest === kind) telActiveRequest = null;
+    // Event-driven slot handoff (Final Acceptance Corrections, 2026-12-09):
+    // waiters registered through telWaitForSlotFree are woken the moment the
+    // slot becomes free — never by a polling loop. Every waiter settles
+    // exactly once (release, timeout, or pre-resolve), so a cancelled or
+    // timed-out waiter can never double-resolve or leak an open timer.
+    if (telActiveRequest === null && telSlotWaiters.length > 0) {
+      // The waiter wrappers clear their own timers and self-remove from the
+      // list (a no-op here — the list was already drained).
+      var waiters = telSlotWaiters.splice(0, telSlotWaiters.length);
+      for (var i = 0; i < waiters.length; i++) waiters[i].resolve(true);
+    }
+  }
+
+  // telSlotWaiters are the pending "wait until the shared request slot frees"
+  // registrations: {timer, resolve, cancel}. Bounded in practice — only the
+  // single automatic-retrieval driver ever waits, and every waiter settles
+  // exactly once (release, timeout, cancel, or pre-resolve).
+  var telSlotWaiters = [];
+
+  // telWaitForSlotFree returns {promise, cancel}. The promise resolves true
+  // when the shared request slot becomes free within timeoutMs, or false when
+  // the timeout elapses first. The cancel function removes THIS waiter
+  // IMMEDIATELY (clearing its timer and resolving the promise false) so a
+  // cancelled or superseded run's waiter never accumulates until its timeout
+  // (Boundary Condition 2 correction). It is EVENT-DRIVEN (the release path
+  // wakes waiters directly — no polling loop) and the timeout bounds the wait
+  // by the caller's remaining budget. The caller re-checks its own run
+  // generation after waking, so a cancelled run never proceeds on a stale wake.
+  function telWaitForSlotFree(timeoutMs) {
+    var waiter = null;
+    var settled = false;
+    var promise = new Promise(function (resolve) {
+      if (telActiveRequest === null) {
+        settled = true;
+        resolve(true);
+        return;
+      }
+      waiter = { timer: null, resolve: null, cancel: null };
+      waiter.resolve = function (v) {
+        if (settled) return;
+        settled = true;
+        if (waiter.timer !== null) {
+          clearTimeout(waiter.timer);
+          waiter.timer = null;
+        }
+        var idx = telSlotWaiters.indexOf(waiter);
+        if (idx >= 0) telSlotWaiters.splice(idx, 1);
+        resolve(v);
+      };
+      waiter.cancel = function () { waiter.resolve(false); };
+      waiter.timer = setTimeout(function () { waiter.resolve(false); }, timeoutMs);
+      telSlotWaiters.push(waiter);
+    });
+    var cancel = function () {
+      if (waiter && waiter.cancel) waiter.cancel();
+    };
+    return { promise: promise, cancel: cancel };
   }
 
   function telEventKey(ev) {
@@ -2860,6 +2922,32 @@
   var SELMSG_RETRIEVE_MAX_PAGES = 5;
   var SELMSG_RETRIEVE_MAX_REQUESTS = 8;
 
+  // Automatic-continuation bounds for the Live "View propagation" retrieval
+  // (selMsgAutoRetrieve). Each telHistRetrieve ACTION already carries its own
+  // per-action page/request budget (SELMSG_RETRIEVE_MAX_PAGES/REQUESTS); these
+  // are the OUTER bounds on how many actions ONE automatic run may take and
+  // how long it may run, so a single click can never loop without limit. They
+  // bound ONLY the automatic continuation — manual Retrieve/Continue in
+  // Telemetry keep their existing per-action semantics. Both are overridable
+  // through the documented GossipGridTestHooks seams (same pattern as
+  // propStepMs/msgRecentConfirmedTTLms) for deterministic testing.
+  var SELMSG_AUTO_MAX_ACTIONS = 4;
+  var SELMSG_AUTO_BUDGET_MS = 20000;
+  function selMsgAutoMaxActions() {
+    var hooks = window.GossipGridTestHooks;
+    if (hooks && typeof hooks.selMsgAutoMaxActions === "number" && hooks.selMsgAutoMaxActions > 0) {
+      return hooks.selMsgAutoMaxActions;
+    }
+    return SELMSG_AUTO_MAX_ACTIONS;
+  }
+  function selMsgAutoBudgetMs() {
+    var hooks = window.GossipGridTestHooks;
+    if (hooks && typeof hooks.selMsgAutoBudgetMs === "number" && hooks.selMsgAutoBudgetMs > 0) {
+      return hooks.selMsgAutoBudgetMs;
+    }
+    return SELMSG_AUTO_BUDGET_MS;
+  }
+
   var selMsgState = {
     messageId: "",          // the selected immutable message ID ("" = none)
     history: [],            // [{identity, ev}] — bounded, insertion-ordered
@@ -2904,6 +2992,10 @@
     }
     // Cancel any in-flight retrieval for the previous selection.
     selMsgCancelRetrieval();
+    // BC1 correction: reset the preserved stop reason when switching to a
+    // NEW message — the previous message's termination reason must not leak
+    // into the new message's outcome classification.
+    selMsgAutoStopReason = "";
     // Clear previous state coherently.
     selMsgState.messageId = id;
     selMsgState.history = [];
@@ -2926,6 +3018,7 @@
     // Stage 3C.1: update the Live view's selected-message panel and the
     // Messages tab's selected-row feedback.
     updateLiveSelectedPanel();
+    renderLiveRetrieval();
     renderMessageListFromState();
   }
 
@@ -2958,6 +3051,7 @@
     // Stage 3C.1: update the Live view's selected-message panel and the
     // Messages tab's selected-row feedback.
     updateLiveSelectedPanel();
+    renderLiveRetrieval();
     renderMessageListFromState();
   }
 
@@ -3014,6 +3108,9 @@
 
   // selMsgCancelRetrieval cancels any in-flight historical retrieval and
   // releases the shared request-ownership slot when this subsystem held it.
+  // It also stops any automatic continuation run (selMsgAutoActive), so a
+  // selection change, deselection, or document hide can never leave an
+  // automatic driver issuing further actions for the old selection.
   function selMsgCancelRetrieval() {
     selMsgState.retrieveGen++;
     if (selMsgState.retrieveAbortCtrl) {
@@ -3021,7 +3118,32 @@
       selMsgState.retrieveAbortCtrl = null;
     }
     selMsgState.retrieving = false;
+    selMsgAutoActive = false;
+    // Boundary Condition 1 correction: preserve the cancellation reason
+    // INDEPENDENTLY of whether a retrieval session exists, so the outcome
+    // classifier reports "cancelled" even when no session was created yet.
+    selMsgAutoStopReason = "cancelled";
+    // Boundary Condition 2 correction: cancel the slot waiter IMMEDIATELY
+    // so it never accumulates until its timeout or mutates a newer run's state.
+    if (selMsgAutoSlotWaitCancel) { selMsgAutoSlotWaitCancel(); selMsgAutoSlotWaitCancel = null; }
+    // Cancel also stops any automatic run's wait/timeout state: the run's
+    // generation guard (selMsgAutoGen) makes its pending continuations inert,
+    // and the budget timer is cleared so it can never abort a later run.
+    selMsgAutoWaiting = false;
+    selMsgAutoTimedOut = false;
+    selMsgAutoDeadline = 0;
+    selMsgAutoClearTimer();
+    // Classify the cancellation SYNCHRONOUSLY: the aborted fetch's rejection
+    // lands a task later, and the outcome classifier must report "cancelled"
+    // — not a transient budget stop — the moment the feedback refreshes.
+    if (selMsgState.retrieveSession) {
+      selMsgState.retrieveSession.lastActionOutcome = "cancelled";
+    }
     releaseTelRequestOwnership("history");
+    // Refresh the Live feedback: cancellation must never leave a stale
+    // "Retrieving…" / "Waiting…" line — the honest cancelled state renders
+    // immediately (including the hidden-document cancellation path).
+    renderLiveRetrieval();
   }
 
   // msgFindRecord looks up the client-side message record for one message ID
@@ -3159,6 +3281,12 @@
       actionPages: 0,      // per-ACTION budget counters (reset each invocation)
       actionRequests: 0,
       budgetExhausted: false,
+      // lastActionOutcome is the terminal reason of the MOST RECENT retrieval
+      // action ("completed" | "budget" | "request_error" | "network_error" |
+      // "cancelled" | "" = no action has run yet). The outcome classifier
+      // uses it to distinguish a genuine budget stop from an actual request
+      // failure or a cancellation — the three were previously conflated.
+      lastActionOutcome: "",
       errors: [],      // bounded, honest REQUEST-level error reporting only
       lastUpdate: 0
     };
@@ -3298,16 +3426,21 @@
   // stream up to a FINITE per-source target captured once at session
   // creation. Historical retrieval cursors are SEPARATE from live collection
   // cursors (live cursors are never read or written here beyond the initial
-  // session snapshot).
+  // session snapshot). It returns a Promise resolving to true when an action
+  // ran to normal completion, or false when it did not run / was cancelled —
+  // the automatic-continuation driver (selMsgAutoRetrieve) chains on this to
+  // resume the SAME session without any second retrieval implementation.
   function telHistRetrieve(resume) {
-    if (!selMsgState.messageId) return;
-    if (selMsgState.retrieving) return; // no overlapping retrieval requests
-    if (document.hidden) return;        // never retrieve in a hidden tab
+    if (!selMsgState.messageId) return Promise.resolve(false);
+    if (selMsgState.retrieving) return Promise.resolve(false); // no overlapping retrieval requests
+    if (document.hidden) return Promise.resolve(false);        // never retrieve in a hidden tab
     // Shared request ownership: never start while a live poll owns the slot
-    // (and vice versa — see telLoadTelemetry). A skipped request is honest
-    // and simple: it is never queued or retried automatically, and the
+    // (and vice versa — see telLoadTelemetry). The AUTOMATIC driver waits
+    // for the slot to free BEFORE invoking this function (telWaitForSlotFree
+    // handoff), so a skip reached here is the manual Retrieve/Continue path:
+    // honest and simple — never queued or retried automatically, and the
     // controls stay enabled so the user can act again once the slot frees.
-    if (!acquireTelRequestOwnership("history")) return;
+    if (!acquireTelRequestOwnership("history")) return Promise.resolve(false);
 
     var session = selMsgState.retrieveSession;
     if (!resume || !session) {
@@ -3330,7 +3463,8 @@
       // boolean from a fetchPage() whose caller invoked .then() on it).
       releaseTelRequestOwnership("history");
       telRenderSelectedMessage();
-      return;
+      renderLiveRetrieval();
+      return Promise.resolve(false);
     }
 
     selMsgState.retrieving = true;
@@ -3338,7 +3472,10 @@
     session.lastUpdate = Date.now();
 
     function fetchPage() {
-      if (gen !== selMsgState.retrieveGen) return Promise.resolve(false);
+      if (gen !== selMsgState.retrieveGen) {
+        session.lastActionOutcome = "cancelled";
+        return Promise.resolve(false);
+      }
       // Determine which sources still need work THIS round. The source set
       // is the session's FIXED set — never rebuilt from telState.identityOrder
       // again, so membership churn during the session cannot add or remove
@@ -3348,7 +3485,10 @@
         var src = session.sources[session.order[i]];
         if (src && !src.done) pending.push(session.order[i]);
       }
-      if (pending.length === 0) return Promise.resolve(false); // every source terminal
+      if (pending.length === 0) {
+        session.lastActionOutcome = "completed";
+        return Promise.resolve(false); // every source terminal
+      }
       if (session.actionRequests >= SELMSG_RETRIEVE_MAX_REQUESTS ||
         session.actionPages >= SELMSG_RETRIEVE_MAX_PAGES) {
         // Only flagged when there IS genuinely pending work the budget
@@ -3357,6 +3497,19 @@
         // invocation), so an exhausted action leaves pending work that a
         // later Continue can genuinely resume.
         session.budgetExhausted = true;
+        session.lastActionOutcome = "budget";
+        return Promise.resolve(false);
+      }
+      // ELAPSED-TIME budget enforcement (Final Acceptance Corrections,
+      // 2026-12-09): the deadline is checked before EVERY page request —
+      // not only between retrieval actions — using a monotonic clock, and
+      // the automatic run's one-shot timer cancels whatever request is
+      // in flight when the budget elapses (see selMsgAutoRetrieve). This
+      // is set ONLY by the automatic driver; manual Retrieve/Continue keep
+      // their existing per-action semantics and are never time-bounded.
+      if (selMsgAutoDeadline > 0 && selMsgNow() >= selMsgAutoDeadline) {
+        session.budgetExhausted = true;
+        session.lastActionOutcome = "budget";
         return Promise.resolve(false);
       }
       // Build the retrieval query: ONLY the still-pending sources, each with
@@ -3373,26 +3526,65 @@
       session.requestsDone++;
       session.actionRequests++;
       return apiFetch("/api/telemetry?" + qs, opts).then(function (res) {
-        if (gen !== selMsgState.retrieveGen) return false;
+        if (gen !== selMsgState.retrieveGen) {
+          session.lastActionOutcome = "cancelled";
+          return false;
+        }
         if (res.status === 401) return false;
         if (!res.ok) {
+          // A REQUEST failure (e.g. HTTP 503) is accounted distinctly from
+          // unavailable sources, cancellation, and genuine budget
+          // exhaustion: the sources stay PENDING (retriable — the failure
+          // says nothing about them), and the outcome classifier reports
+          // the failure instead of a budget stop.
+          session.lastActionOutcome = "request_error";
           if (session.errors.length < 10) {
             session.errors.push("Retrieval request failed (HTTP " + res.status + ").");
           }
           return false;
         }
         return res.json().then(function (data) {
-          if (gen !== selMsgState.retrieveGen) return false;
-          if (!data) return false;
+          if (gen !== selMsgState.retrieveGen) {
+            session.lastActionOutcome = "cancelled";
+            return false;
+          }
+          if (!data) {
+            session.lastActionOutcome = "request_error";
+            return false;
+          }
           session.pagesDone++;
           session.actionPages++;
           session.lastUpdate = Date.now();
           selMsgProcessRetrievedPage(data, session);
+          // Compact Live progress updates as each bounded page lands (the
+          // same session accounting the Telemetry panel reads).
+          renderLiveRetrieval();
           return fetchPage();
         });
       }).catch(function (e) {
-        if (gen !== selMsgState.retrieveGen) return false;
-        if (e && e.name === "AbortError") return false;
+        if (gen !== selMsgState.retrieveGen) {
+          session.lastActionOutcome = "cancelled";
+          return false;
+        }
+        if (e && e.name === "AbortError") {
+          // An abort is classified by WHO cancelled: the automatic run's
+          // elapsed-time budget (its one-shot timer aborts the in-flight
+          // request) is a budget stop; any other abort (selection change,
+          // deselection, document hide) is a cancellation.
+          if (selMsgAutoTimedOut) {
+            // The budget elapsed while this request was in flight. The
+            // abort happened BEFORE the per-request deadline check could
+            // run, so the stop is accounted HERE: the budget flag is set
+            // exactly like the check's stop, and the pending work stays
+            // pending for a later Continue.
+            session.budgetExhausted = true;
+            session.lastActionOutcome = "budget";
+          } else {
+            session.lastActionOutcome = "cancelled";
+          }
+          return false;
+        }
+        session.lastActionOutcome = "network_error";
         if (session.errors.length < 10) {
           session.errors.push("Retrieval network error: " + ((e && e.message) || "unknown"));
         }
@@ -3401,19 +3593,24 @@
     }
 
     // Every path — completion, cancellation, error, and the empty-source
-    // case handled above — releases request ownership exactly once.
-    fetchPage().then(function () {
-      if (gen !== selMsgState.retrieveGen) return;
+    // case handled above — releases request ownership exactly once. The
+    // returned promise resolves true only when this action ran to normal
+    // completion; a cancelled generation resolves false so the automatic
+    // continuation driver stops instead of resuming a superseded run.
+    return fetchPage().then(function () {
+      if (gen !== selMsgState.retrieveGen) return false;
       selMsgState.retrieving = false;
       selMsgState.retrieveAbortCtrl = null;
       session.lastUpdate = Date.now();
       releaseTelRequestOwnership("history");
       telRenderSelectedMessage();
       telRenderEvents();
+      renderLiveRetrieval();
       // The session's state changed materially (retrieval finished), and the
       // compact propagation summary discloses exactly that state — re-render
       // it so the Live disclosure never lags behind the session accounting.
       propRenderSummary();
+      return true;
     });
   }
 
@@ -3725,6 +3922,459 @@
       }
       if (deselectBtn) deselectBtn.disabled = selMsgState.retrieving;
     }
+  }
+
+  // --- Automatic propagation-history retrieval (Live "View propagation") -----
+  //
+  // Clicking "View propagation" on a Messages row must select the message,
+  // open the Live view, and retrieve its available RETAINED propagation
+  // history automatically — no manual Telemetry visit and no manual Continue
+  // click. This layer adds NO second retrieval implementation, NO new
+  // endpoint, and NO polling loop: it drives the SINGLE existing
+  // telHistRetrieve session machinery (sessions, cursors, membership
+  // accounting, the shared request-ownership slot, and generation/abort
+  // cancellation) with an explicit bounded auto-continuation, then renders
+  // compact progress + an honest outcome in Live and prepares replay.
+
+  // selMsgAutoActive guards against overlapping automatic runs: a second
+  // View-propagation / Retry / Continue while one is driving is ignored
+  // (the active run keeps working). Reset on finish, stop, or retrieval
+  // cancellation (selection change / deselect / document hide).
+  var selMsgAutoActive = false;
+
+  // selMsgAutoGen is the per-RUN identity of the automatic driver
+  // (Final Acceptance Corrections, 2026-12-09). Every run captures its
+  // generation at start; every continuation point (action resolution, slot
+  // handoff wake) verifies it is STILL the current run. Cancellation bumps
+  // the generation, so an obsolete continuation of a cancelled run — even
+  // for the SAME message restarted afterwards — can never stop or advance
+  // the newer run.
+  var selMsgAutoGen = 0;
+
+  // selMsgAutoDeadline is the monotonic elapsed-time deadline of the CURRENT
+  // automatic run (0 when no run is active). fetchPage checks it before
+  // EVERY page request (not only between actions), and the run's one-shot
+  // timer aborts whatever request is in flight when it elapses — the budget
+  // bounds in-flight work through the EXISTING cancellation mechanism
+  // (retrieveAbortCtrl), never a second implementation.
+  var selMsgAutoDeadline = 0;
+  var selMsgAutoTimer = null;
+  var selMsgAutoTimedOut = false;
+
+  // selMsgAutoStopReason preserves the ACTUAL run termination reason
+  // independently of whether a retrieval session exists (Boundary Condition 1
+  // correction). When the automatic budget expires or the run is cancelled
+  // before the first retrieval session is created, the outcome classifier
+  // reads this reason instead of falling through to the default "not_retrieved"
+  // state. Reset at the start of every run; consumed by selMsgRetrievalOutcome.
+  var selMsgAutoStopReason = "";
+
+  // selMsgAutoSlotWaitCancel is the cancel function of the current run's
+  // slot-wait registration (Boundary Condition 2 correction). Cancellation
+  // and stop call it to REMOVE the obsolete waiter IMMEDIATELY instead of
+  // letting it accumulate until its timeout fires — preventing a stale
+  // continuation from mutating a newer run's shared state.
+  var selMsgAutoSlotWaitCancel = null;
+
+  // selMsgAutoWaiting is true while the automatic run is waiting for a live
+  // telemetry poll to release the shared request slot (event-driven handoff
+  // via telWaitForSlotFree — never a polling loop, never overlapping
+  // requests). The waiting state renders honest feedback in Live; the run
+  // stays cancellable through the existing cancellation paths (selection
+  // change / deselect / document hide) and its wake-up is generation-guarded.
+  var selMsgAutoWaiting = false;
+
+  // selMsgNow is the MONOTONIC elapsed-time source for the automatic budget
+  // (performance.now never runs backwards; the Date.now fallback keeps the
+  // monotonic property in environments without performance).
+  function selMsgNow() {
+    return (typeof performance !== "undefined" && typeof performance.now === "function")
+      ? performance.now() : Date.now();
+  }
+
+  // selMsgCountUncoveredSources counts the session's sources that could not
+  // be observed at all (unavailable or missing) — the "unavailable sources"
+  // outcome is distinguished from ordinary partial history.
+  function selMsgCountUncoveredSources(session) {
+    var n = 0;
+    if (!session) return 0;
+    for (var i = 0; i < session.order.length; i++) {
+      var src = session.sources[session.order[i]];
+      if (src && (src.status === "unavailable" || src.status === "missing")) n++;
+    }
+    return n;
+  }
+
+  // selMsgRetrievalOutcome classifies the CURRENT retrieval state into ONE
+  // honest outcome for the Live disclosure. Every condition is distinguished
+  // and never conflated (Final Acceptance Corrections, 2026-12-09):
+  //   "complete"         — retained history retrieved from every observed source
+  //   "partial"          — partial history (early stops / gaps / membership gaps)
+  //   "budget_exhausted" — GENUINE budget stop with work still pending
+  //   "request_failed"   — an actual request failure (HTTP/network error);
+  //                        the sources stay pending and retriable
+  //   "cancelled"        — the run was cancelled (selection change / hide)
+  //   "unavailable"      — one or more sources could not be observed
+  //   "empty"            — no retained events match (NEVER "never propagated")
+  // plus the transitional "waiting", "retrieving", "not_retrieved", and
+  // "none" states. An empty matching-event history NEVER conceals unavailable
+  // sources or incomplete membership. It reads the SAME session accounting
+  // the Telemetry panel uses.
+  function selMsgRetrievalOutcome() {
+    var session = selMsgState.retrieveSession;
+    if (!selMsgState.messageId) {
+      return { state: "none", text: "", canContinue: false, detail: "" };
+    }
+    if (selMsgAutoWaiting) {
+      return {
+        state: "waiting",
+        text: "Waiting for the in-flight live telemetry request to release the shared request slot — automatic retrieval starts when it frees (bounded by the same budget).",
+        canContinue: false, detail: ""
+      };
+    }
+    if (selMsgState.retrieving) {
+      return {
+        state: "retrieving",
+        text: "Retrieving retained history… page " + (session ? session.actionPages : 0) +
+          "/" + SELMSG_RETRIEVE_MAX_PAGES + " (automatic, bounded)",
+        canContinue: false, detail: ""
+      };
+    }
+    // No session yet (or a session with no source set at all): check whether
+    // the automatic run stopped with a preserved reason BEFORE defaulting to
+    // "not_retrieved" (Boundary Condition 1 correction). When the budget
+    // expired or the run was cancelled before a session was created, the
+    // actual termination reason is reported honestly — never silently
+    // collapsed into the generic not-retrieved state.
+    if (!session || session.order.length === 0) {
+      if (selMsgAutoStopReason === "budget") {
+        return {
+          state: "budget_exhausted",
+          text: "Retrieval budget reached before any retrieval session was created — retained history has not been retrieved. Retry restarts the automatic run within a fresh budget.",
+          canContinue: false, detail: ""
+        };
+      }
+      if (selMsgAutoStopReason === "cancelled") {
+        return {
+          state: "cancelled",
+          text: "Retrieval was cancelled before a session was created — retained history has not been retrieved. Retry restarts the automatic run.",
+          canContinue: false, detail: ""
+        };
+      }
+      return {
+        state: "not_retrieved",
+        text: session
+          ? "No retrievable sources were observed for this message when the retrieval session was created — retained history has not been retrieved."
+          : "Server-side retained history has not been retrieved yet. Any events shown are only what live collection observed — not complete history.",
+        canContinue: false, detail: ""
+      };
+    }
+    // Pending work remains: distinguish WHY the run stopped.
+    if (selMsgSessionHasPending(session)) {
+      if (session.lastActionOutcome === "request_error" || session.lastActionOutcome === "network_error") {
+        return {
+          state: "request_failed",
+          text: "Retrieval request failed — the remaining sources were NOT retrieved (this says nothing about their availability). Continue resumes this same session from where it stopped.",
+          canContinue: true, detail: detailOf(session)
+        };
+      }
+      if (session.lastActionOutcome === "cancelled") {
+        return {
+          state: "cancelled",
+          text: "Retrieval was cancelled before it finished — more retained history may exist. Continue resumes this same session from where it stopped.",
+          canContinue: true, detail: detailOf(session)
+        };
+      }
+      return {
+        state: "budget_exhausted",
+        text: "Retrieval budget reached — more retained history may exist. Continue resumes this same session from where it stopped.",
+        canContinue: true, detail: ""
+      };
+    }
+    // Retrieval finished: every source reached a terminal state. Unavailable
+    // sources and incomplete membership are classified FIRST — an empty
+    // matching-event history must never conceal them.
+    var uncovered = selMsgCountUncoveredSources(session);
+    var gaps = selMsgSessionMembershipGaps(session);
+    var detail = detailOf(session);
+    if (uncovered > 0) {
+      return {
+        state: "unavailable",
+        text: (selMsgState.history.length === 0
+          ? "No retained events were retrieved — " + uncovered + " source(s) were unavailable or missing, so the retained history may not be fully covered. "
+          : "Retrieved partial history — " + uncovered + " source(s) were unavailable or missing, so some retained events may not be covered. ") +
+          "This does NOT mean the message was never propagated.",
+        canContinue: false, detail: detail
+      };
+    }
+    if (gaps.length > 0) {
+      return {
+        state: "partial",
+        text: (selMsgState.history.length === 0
+          ? "No retained events were retrieved, but membership coverage was incomplete, so this is not a complete history. "
+          : "Retrieved partial history — membership coverage was incomplete. ") +
+          "This does NOT mean the message was never propagated.",
+        canContinue: false, detail: detail
+      };
+    }
+    // Boundary Condition 3 correction: check retrieval COMPLETENESS before
+    // concluding an empty outcome. A source with a terminal status of "gap",
+    // "stream_restarted", "disabled", or "incomplete" means the retained
+    // history is NOT fully covered — even when zero matching events were
+    // retrieved. The explicit disclosure of these incomplete source outcomes
+    // is preserved instead of silently collapsing into "empty".
+    var issueList = selMsgSessionIssueSummary(session);
+    if (issueList.length > 0) {
+      return {
+        state: "partial",
+        text: (selMsgState.history.length === 0
+          ? "No retained events were retrieved, but some sources reported incomplete outcomes (" + issueList.join("; ") + "), so this is not a complete history. "
+          : "Retrieved partial history — some sources reported incomplete outcomes. ") +
+          "This does NOT mean the message was never propagated.",
+        canContinue: false, detail: detail
+      };
+    }
+    if (selMsgState.history.length === 0) {
+      return {
+        state: "empty",
+        text: "No retained events match this message. This does NOT mean the message was never propagated — it may simply have no retained history on the observable sources.",
+        canContinue: false, detail: ""
+      };
+    }
+    if (selMsgSessionComplete(session)) {
+      return {
+        state: "complete",
+        text: "Retrieved the retained history for this message from every observed source.",
+        canContinue: false, detail: ""
+      };
+    }
+    return {
+      state: "partial",
+      text: "Retrieved partial history — some sources stopped early, reported gaps, or membership coverage was incomplete.",
+      canContinue: false, detail: detail
+    };
+  }
+
+  // detailOf renders the session's bounded issue + membership detail for the
+  // outcome disclosure's tooltip (the compact status line never grows past
+  // one sentence).
+  function detailOf(session) {
+    if (!session) return "";
+    return selMsgSessionIssueSummary(session).concat(selMsgSessionMembershipGaps(session)).join(" ");
+  }
+
+  // renderLiveRetrieval renders the compact Live retrieval progress + outcome
+  // and the contextual Retry / Continue controls. It reads the shared session
+  // state (the same accounting as the Telemetry panel) — it never keeps its
+  // own copy. Hidden entirely when no message is selected.
+  function renderLiveRetrieval() {
+    var box = document.getElementById("live-retrieval");
+    var statusEl = document.getElementById("live-retrieval-status");
+    var retrieveBtn = document.getElementById("live-retrieve");
+    var continueBtn = document.getElementById("live-continue");
+    if (!box || !statusEl) return;
+    if (!selMsgState.messageId) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    var o = selMsgRetrievalOutcome();
+    statusEl.textContent = o.text;
+    statusEl.className = "live-retrieval-status live-retrieval-" + o.state;
+    statusEl.title = o.detail || o.text;
+    // While retrieving OR waiting for the shared slot, no action control is
+    // meaningful (the progress line carries the state); the run stays
+    // cancellable through the existing cancellation paths.
+    var busy = selMsgState.retrieving || selMsgAutoWaiting;
+    var canContinue = o.canContinue && !busy;
+    if (continueBtn) {
+      // Continue resumes the SAME session; offered only while pending work
+      // remains and no retrieval or slot wait is in flight.
+      continueBtn.hidden = !canContinue;
+      continueBtn.disabled = busy;
+    }
+    if (retrieveBtn) {
+      // A fresh Retrieve/Retry is offered only when Continue is not the
+      // pending action. It is hidden while busy (the progress line carries
+      // that state) to stay compact.
+      retrieveBtn.hidden = canContinue || busy;
+      retrieveBtn.disabled = busy;
+      retrieveBtn.textContent = o.state === "not_retrieved" ? "Retrieve history" : "Retry";
+    }
+  }
+
+  // selMsgAutoFinish is the single terminal handler for an automatic run: it
+  // renders the Live outcome, keeps the Telemetry panel and propagation
+  // summary in sync, and — whenever there IS usable (non-empty) history,
+  // including a run that stopped PARTIALLY — makes it available in the
+  // prepared replay:
+  //   - outside replay mode: enter replay (propSetMode builds a fresh
+  //     bounded snapshot from the current history);
+  //   - already in replay but NOT actively playing (paused at the start/end
+  //     or a stale/empty snapshot): REFRESH the snapshot in place so an
+  //     explicit View-propagation / Retry action makes the newly retrieved
+  //     history available (speed and presentation preferences persist);
+  //   - actively playing: NEVER mutate the running snapshot — the bounded-
+  //     snapshot semantics stay intact and the next replay picks up the
+  //     newer history.
+  // An empty result stays in the honest empty state (no replay from nothing).
+  function selMsgAutoFinish() {
+    renderLiveRetrieval();
+    telRenderSelectedMessage();
+    propRenderSummary();
+    if (selMsgState.history.length === 0 || !propState.active) return;
+    if (propState.mode !== "replay") {
+      propSetMode("replay");
+    } else if (!propState.playing) {
+      propRefreshReplaySnapshot();
+    }
+  }
+
+  // selMsgAutoRetrieve drives bounded AUTOMATIC continuation of the selected
+  // message's historical retrieval by chaining the SINGLE telHistRetrieve
+  // action. fresh=true discards any session and starts over (Retry); otherwise
+  // an existing session is RESUMED and a usable (terminal) session is reused
+  // without redundant requests. The run is bounded by an explicit action
+  // (request) budget and an elapsed-time budget that is enforced BEFORE EVERY
+  // page request (with in-flight cancellation), COORDINATES with the shared
+  // request slot by waiting for a live poll to release it (event-driven,
+  // bounded by the same budget — never a polling loop, never overlapping
+  // requests), stops the moment the selection changes or retrieval is
+  // cancelled, and never spins: a skipped, cancelled, or request-failed
+  // action ends the run with an honest outcome.
+  function selMsgAutoRetrieve(fresh) {
+    if (!selMsgState.messageId) return;
+    if (selMsgAutoActive) return; // an automatic run is already driving
+    var session = selMsgState.retrieveSession;
+    // Avoid unnecessary retrieval: a session that already reached a terminal
+    // state for every source has nothing to continue — prepare replay from
+    // what was already retrieved instead of issuing redundant requests.
+    if (!fresh && session && session.order.length > 0 &&
+        !selMsgState.retrieving && !selMsgSessionHasPending(session)) {
+      selMsgAutoFinish();
+      return;
+    }
+    if (fresh) selMsgState.retrieveSession = null; // Retry/Retrieve starts fresh
+    selMsgAutoActive = true;
+    var runGen = ++selMsgAutoGen; // per-run identity (obsolete runs bail out)
+    var actions = 0;
+    var deadline = selMsgNow() + selMsgAutoBudgetMs();
+    var msgId = selMsgState.messageId;
+    selMsgAutoDeadline = deadline;
+    selMsgAutoTimedOut = false;
+    selMsgAutoWaiting = false;
+    // BC1 correction: reset the preserved stop reason for this new run.
+    selMsgAutoStopReason = "";
+    // BC2 correction: clear any leftover slot-wait cancel from a prior run.
+    selMsgAutoSlotWaitCancel = null;
+    // One-shot elapsed-time bound: when the budget elapses, cancel whatever
+    // request is in flight through the EXISTING cancellation mechanism
+    // (retrieveAbortCtrl) — a single timer, never a polling loop. The run
+    // generation check makes the timer inert once this run is superseded.
+    selMsgAutoClearTimer();
+    selMsgAutoTimer = setTimeout(function () {
+      if (runGen !== selMsgAutoGen || !selMsgAutoActive) return;
+      selMsgAutoTimedOut = true;
+      if (selMsgState.retrieveAbortCtrl) {
+        try { selMsgState.retrieveAbortCtrl.abort(); } catch (e) { /* no-op */ }
+      }
+    }, Math.max(0, deadline - selMsgNow()));
+    renderLiveRetrieval();
+
+    // runCurrent: this continuation point still belongs to THIS run — the
+    // selection is unchanged, the run is active, and no newer/cancelled run
+    // has superseded it. An obsolete continuation never stops or advances a
+    // newer run (including a restart of the SAME message after cancellation).
+    function runCurrent() {
+      return selMsgState.messageId === msgId && selMsgAutoActive && runGen === selMsgAutoGen;
+    }
+
+    function step() {
+      if (!runCurrent()) return;
+      var s = selMsgState.retrieveSession;
+      // Finished when a session exists and no source has pending work.
+      if (s && !selMsgSessionHasPending(s)) return selMsgAutoStop();
+      // Explicit outer bounds on ONE automatic run. BC1 correction: preserve
+      // the budget reason INDEPENDENTLY of session existence so the outcome
+      // classifier can report it even when no session was created yet.
+      if (actions >= selMsgAutoMaxActions()) { selMsgAutoStopReason = "budget"; return selMsgAutoStop(); }
+      if (selMsgNow() >= deadline) { selMsgAutoStopReason = "budget"; return selMsgAutoStop(); }
+      // Shared request-ownership coordination: a live telemetry poll owns
+      // the slot — WAIT for it to release (event-driven handoff, bounded by
+      // the SAME remaining budget). No second polling loop, no overlapping
+      // requests. The waiting state renders honest feedback in Live, and the
+      // wake-up is generation-guarded: a cancelled run never proceeds.
+      if (telActiveRequest !== null && telActiveRequest !== "history") {
+        var remaining = deadline - selMsgNow();
+        if (remaining <= 0) { selMsgAutoStopReason = "budget"; return selMsgAutoStop(); }
+        selMsgAutoWaiting = true;
+        renderLiveRetrieval();
+        var slotWait = telWaitForSlotFree(remaining);
+        // BC2 correction: store the cancel function so cancellation and stop
+        // can REMOVE this waiter immediately instead of letting it accumulate.
+        selMsgAutoSlotWaitCancel = slotWait.cancel;
+        return slotWait.promise.then(function (free) {
+          // BC2 correction: check run identity BEFORE mutating shared state.
+          // An obsolete waiter's timeout must NEVER alter a newer run's state.
+          if (!runCurrent()) return;
+          selMsgAutoWaiting = false;
+          selMsgAutoSlotWaitCancel = null;
+          if (!free) { selMsgAutoStopReason = "budget"; return selMsgAutoStop(); } // the wait outlived the budget
+          return step();
+        });
+      }
+      actions++;
+      var resume = !!s; // resume the existing session, or start fresh
+      var p = telHistRetrieve(resume);
+      renderLiveRetrieval(); // retrieving is set synchronously for a started action
+      return p.then(function (ran) {
+        if (!runCurrent()) return;
+        var s2 = selMsgState.retrieveSession;
+        // An ACTUAL request failure ends the automatic run honestly — the
+        // driver never hammers a failing endpoint within one click (the
+        // user gets a meaningful Retry/Continue instead).
+        if (s2 && (s2.lastActionOutcome === "request_error" || s2.lastActionOutcome === "network_error")) {
+          return selMsgAutoStop();
+        }
+        if (!ran) return selMsgAutoStop(); // skipped / cancelled / empty
+        return step();
+      });
+    }
+    step();
+  }
+
+  function selMsgAutoClearTimer() {
+    if (selMsgAutoTimer !== null) {
+      clearTimeout(selMsgAutoTimer);
+      selMsgAutoTimer = null;
+    }
+  }
+
+  function selMsgAutoStop() {
+    selMsgAutoActive = false;
+    selMsgAutoWaiting = false;
+    selMsgAutoDeadline = 0;
+    // The timeout flag is run-scoped: clearing it here (like the
+    // cancellation path) keeps a later MANUAL Retrieve/Continue action's
+    // aborts classified by their actual cause, never by a stale budget stop.
+    selMsgAutoTimedOut = false;
+    selMsgAutoClearTimer();
+    // BC2 correction: cancel any pending slot waiter IMMEDIATELY so it never
+    // accumulates until its timeout or mutates a newer run's shared state.
+    if (selMsgAutoSlotWaitCancel) { selMsgAutoSlotWaitCancel(); selMsgAutoSlotWaitCancel = null; }
+    selMsgAutoFinish();
+  }
+
+  // selMsgViewPropagation is the Messages-row entry point: select the message
+  // (idempotent — preserves an existing usable session), navigate to Live,
+  // and automatically retrieve its retained propagation history.
+  function selMsgViewPropagation(messageId) {
+    var id = String(messageId || "").trim();
+    if (!id) return;
+    selMsgSelect(id);
+    switchTab("live");
+    selMsgAutoRetrieve(false);
+    renderLiveRetrieval();
   }
 
   // --- Propagation playback (Milestone 6B Stage 3C) --------------------------
@@ -5327,6 +5977,50 @@
   //     and pending observations are not lost by a presentation change;
   //   - a playing session reschedules its pending chain under the new
   //     presentation; a paused session stays paused with its reason visible.
+  // propRefreshReplaySnapshot rebuilds the bounded replay snapshot IN PLACE
+  // from the CURRENT selected-message history (Final Acceptance Corrections,
+  // 2026-12-09). It is used when an explicit View-propagation / Retry action
+  // must make newly retrieved history available in the prepared replay while
+  // a replay session is already prepared but NOT actively playing (paused at
+  // the start/end, or carrying a stale/empty snapshot from before the
+  // retrieval). Semantics preserved:
+  //   - an ACTIVELY PLAYING snapshot is NEVER mutated (propState.playing
+  //     guard) — the bounded-snapshot semantics of an active replay stay
+  //     intact; the next replay picks up the newer history;
+  //   - speed, presentation mode, and dedup state are untouched (user
+  //     preferences persist across selection changes);
+  //   - the snapshot stays bounded (propBuildSnapshot enforces
+  //     PROP_MAX_SNAPSHOT with explicit skip accounting).
+  // Restarting playback after a refresh is the established behavior of
+  // ENTERING replay mode (propSetMode) — the refresh presents the same
+  // prepared replay from the beginning with the new snapshot.
+  function propRefreshReplaySnapshot() {
+    if (!propState.active || propState.mode !== "replay") return;
+    if (propState.playing) return; // never mutate an actively playing snapshot
+    propCancelTransient();
+    propState.gen++;
+    propState.marks = [];
+    propState.marksEvicted = 0;
+    propState.snapshot = [];
+    propState.snapshotSkipped = 0;
+    propState.cursor = 0;
+    propState.currentText = "";
+    propState.currentEntry = null;
+    propState.summarizedCount = 0;
+    propState.pauseReason = "";
+    propBuildSnapshot();
+    propRender();
+    propRenderMarks();
+    propState.playing = true;
+    if (propState.snapshot.length > 0) {
+      propPresentNext(true);
+    } else {
+      propState.playing = false;
+      propState.pauseReason = "no retained events";
+      propRender();
+    }
+  }
+
   function propSetPresentation(presentation) {
     if (presentation !== "propagation" && presentation !== "detailed") return;
     if (presentation === propState.presentation) return;
@@ -5843,6 +6537,24 @@
     retrieve: function () { telHistRetrieve(false); },
     // continueRetrieve RESUMES the existing session (never resets it).
     continueRetrieve: function () { telHistRetrieve(true); },
+    // viewPropagation is the Messages-row entry point (select + navigate to
+    // Live + bounded automatic retrieval). Behavioral tests exercise the ACTUAL
+    // rendered button; this seam exists for targeted programmatic checks.
+    viewPropagation: function (messageId) { selMsgViewPropagation(messageId); },
+    // retrievalOutcome classifies the current retrieval state into the honest
+    // outcome the Live disclosure renders (complete | partial |
+    // budget_exhausted | request_failed | cancelled | unavailable | empty |
+    // waiting | retrieving | not_retrieved | none), reading the same session
+    // accounting as the Telemetry panel.
+    retrievalOutcome: function () {
+      var o = selMsgRetrievalOutcome();
+      return { state: o.state, text: o.text, canContinue: o.canContinue, detail: o.detail || "" };
+    },
+    // autoRetrievalBounds reports the explicit outer bounds on one automatic
+    // continuation run (action/request budget + elapsed-time budget).
+    autoRetrievalBounds: function () {
+      return { maxActions: selMsgAutoMaxActions(), budgetMs: selMsgAutoBudgetMs() };
+    },
     // authorityClass classifies one event using the same rules as the
     // general telemetry panel.
     authorityClass: function (event) {
@@ -6115,6 +6827,22 @@
     if (deselectBtn) {
       deselectBtn.addEventListener("click", function () {
         selMsgDeselect();
+      });
+    }
+    // Live retrieval controls reuse the SAME session machinery as the
+    // Telemetry Retrieve/Continue buttons — no separate retrieval logic.
+    // "Retry"/"Retrieve history" starts a FRESH automatic run; "Continue"
+    // RESUMES the existing session with automatic bounded continuation.
+    var liveRetrieveBtn = document.getElementById("live-retrieve");
+    if (liveRetrieveBtn) {
+      liveRetrieveBtn.addEventListener("click", function () {
+        if (selMsgState.messageId) selMsgAutoRetrieve(true);
+      });
+    }
+    var liveContinueBtn = document.getElementById("live-continue");
+    if (liveContinueBtn) {
+      liveContinueBtn.addEventListener("click", function () {
+        if (selMsgState.messageId) selMsgAutoRetrieve(false);
       });
     }
 

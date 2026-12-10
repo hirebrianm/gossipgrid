@@ -1827,6 +1827,191 @@ would otherwise have broken under the new default).
   with nowrap columns (pre-existing, recorded in the Stage 3B notes; untouched
   here).
 
+#### Follow-up — Automatic propagation-history retrieval (implemented 2026-12-09, final-acceptance corrections 2026-12-10)
+
+**Depends on:** Stage 2 (telemetry collection), Stage 3A (selected-message history,
+bounded retrieval sessions, and the shared request-ownership slot), Stage 3C/3C.1/3C.2
+(the Live view, playback, and the selected-message panel).
+
+**Implementation status:** implemented and locally tested (2026-12-09); six
+independently reproduced defects from the 2026-12-09 architect review corrected
+(2026-12-10 — see "Final-acceptance corrections" below); NOT cluster-verified and
+NOT yet re-accepted by the architect. Full Milestone 7B acceptance remains
+outstanding.
+
+Viewing an EXISTING message's propagation was cumbersome: the operator had to visit
+the Telemetry tab, start the retrieval, possibly continue it across budget actions,
+and then return to Live — all manual steps for what is one intent ("show me this
+message's propagation"). This follow-up makes the Messages-row "View propagation in
+Live" action do the whole job in one click. It is a frontend usability layer ONLY:
+no gossip, authentication, telemetry API, endpoint, transport, or infrastructure
+change; no new retrieval implementation; no second polling loop; no frontend
+framework.
+
+**One entry point, one mechanism.** EVERY message row offers "View propagation in
+Live". Clicking it (real pointer input — the behavioral suite clicks the actual
+rendered button) selects the message, opens the Live view, and retrieves its
+available retained propagation history AUTOMATICALLY:
+
+- The automatic continuation drives the SINGLE existing `telHistRetrieve` session
+  machinery — sessions, fixed source sets, pinned stream identities, cursors,
+  membership accounting, the shared request-ownership slot, and generation/abort
+  cancellation. There is no second retrieval implementation and no new endpoint.
+- The run is bounded by EXPLICIT budgets: the existing per-action page/request
+  budget (reset per action) plus an outer bound of 4 automatic actions
+  (`SELMSG_AUTO_MAX_ACTIONS`) and a 20 s elapsed-time budget
+  (`SELMSG_AUTO_BUDGET_MS`), both overridable through the documented
+  `GossipGridTestHooks` seams (`selMsgAutoMaxActions` / `selMsgAutoBudgetMs`) for
+  deterministic testing. The elapsed-time budget is enforced with a MONOTONIC
+  clock (`performance.now`, `Date.now` fallback) and is checked BEFORE EVERY page
+  request — not only between automatic actions — and the run's single one-shot
+  timer aborts whatever request is in flight when the deadline elapses through the
+  EXISTING cancellation mechanism (`retrieveAbortCtrl`), so the budget genuinely
+  bounds in-flight work. A budget stop leaves an honest `budget_exhausted` outcome
+  with Continue available — the run never loops without limit and never claims
+  completeness it did not reach.
+- The automatic run COORDINATES with normal polling through the shared
+  request-ownership slot: when a live telemetry poll owns the slot, the run WAITS
+  for it to release (an event-driven handoff via `telWaitForSlotFree`, bounded by
+  the SAME remaining elapsed-time budget) instead of silently skipping retrieval.
+  There is NO second polling loop and NO overlapping request; the waiting state
+  renders honest feedback in Live and the run stays cancellable through the
+  existing cancellation paths. Waiter bookkeeping is strictly bounded: a run
+  holds at most ONE waiter, EVERY shared-state mutation in the handoff
+  continuation is guarded by the run's identity, and an obsolete waiter is
+  cancelled and removed immediately when the run stops or is cancelled (never
+  left to accumulate until its timeout).
+- Every automatic run carries a per-run GENERATION identity (`selMsgAutoGen`).
+  Cancellation bumps the generation, so an obsolete continuation of a cancelled
+  run — even for the SAME message restarted afterwards — can never stop or advance
+  a newer run; every continuation point (action resolution, slot-handoff wake)
+  verifies it is still the current run.
+- Redundant retrieval is avoided: re-opening an ALREADY-SELECTED message whose
+  session is complete and usable reuses that session (replay re-prepared, zero new
+  requests). "Retry" in Live starts a fresh session; "Continue" resumes the SAME
+  session (cumulative accounting keeps growing).
+- Cancellation is total: a selection change, deselection, or hidden document stops
+  the automatic run, and the generation/abort guards ensure a delayed response for
+  the old selection can never modify the new message's state or history.
+- Newly submitted messages are unaffected: immediate submission confirmation and
+  Follow-mode collection behavior are preserved (retrieval is only ever an explicit
+  action or the View-propagation entry).
+
+**Compact Live feedback.** The Live selected-message panel gains a compact
+retrieval disclosure (`aria-live` status line + contextual controls): in-flight
+progress ("Retrieving retained history… page N/5") or an explicit WAITING line
+while a live poll owns the shared slot, and exactly ONE honest outcome when
+retrieval ends. The outcome classification distinguishes EVERY terminal condition
+and never conflates them — `complete` (retained history retrieved from every
+observed source), `partial` (gaps / incomplete membership), `budget_exhausted`
+(GENUINE budget stop with work still pending), `request_failed` (an ACTUAL
+HTTP/network failure — the remaining sources stay pending and retriable, and this
+is never misreported as budget exhaustion), `cancelled` (the run was cancelled by
+a selection change or document hide), `unavailable` (one or more sources could not
+be observed), and `empty` (no retained events match — NEVER "never propagated").
+Retry is offered when a fresh run makes sense and Continue ONLY while genuine
+pending work remains. An empty matching-event history NEVER conceals unavailable
+sources or incomplete membership — those are classified FIRST. The same
+completeness check precedes the empty verdict for EVERY incomplete source
+outcome (reported gaps, stream restarts, disabled or unestablished recorders): a
+retrieval that matched zero events but whose sources reported incomplete
+outcomes is classified `partial` WITH explicit disclosure — never `empty`. The
+actual run termination reason is preserved independently of whether a retrieval
+session exists: if the budget expires — or the run is cancelled — while waiting
+for the shared request slot BEFORE any session was created, the outcome is
+`budget_exhausted` or `cancelled` (never `not_retrieved`) and Retry restarts the
+automatic run within a fresh budget. The feedback is
+visible in Live itself; the Telemetry tab is never required for the common path,
+and manual Telemetry retrieval with its full per-source diagnostics remains
+unchanged. The empty outcome explicitly states that missing retained history does
+NOT mean the message was never propagated.
+
+**Replay preparation.** When an automatic run genuinely finishes with available
+history, replay is prepared automatically through the EXISTING bounded replay
+machinery — playback speed, presentation mode, and the snapshot/queue/mark bounds
+are untouched. An explicit View-propagation or Retry action makes the newly
+retrieved history available in the prepared replay EVEN WHEN playback is already
+in Replay mode carrying a stale snapshot: if the replay is NOT actively playing
+(paused at the start/end or stale), the snapshot is REFRESHED in place so the new
+history is presented; if it IS actively playing, the running snapshot is NEVER
+mutated (the bounded-snapshot semantics stay intact and the next replay picks up
+the newer history). A run that stops with partial but usable history is made
+conveniently replayable the same way. An empty result prepares no replay.
+
+**Preserved invariants.** Live collection cursors are never read or written by the
+automatic driver (historical cursors stay separate); the shared live/history
+request-ownership slot is unchanged (live polling and retrieval still never
+overlap); the Telemetry panel's manual Retrieve/Continue and detailed diagnostics
+are unchanged; the established resource bounds (history cap, per-action budgets,
+playback bounds) are unchanged.
+
+**Resource bounds (additions):**
+
+| Bound | Value | Purpose |
+| --- | --- | --- |
+| SELMSG_AUTO_MAX_ACTIONS | 4 | Maximum automatic continuation actions per automatic run |
+| SELMSG_AUTO_BUDGET_MS | 20000 | Elapsed-time budget per automatic run |
+
+**Frontend interface (additions):** `window.GossipGridSelectedHistory` gains
+`viewPropagation(messageId)` (the programmatic entry point — behavioral tests
+exercise the ACTUAL rendered button), `retrievalOutcome()` (the honest outcome
+classification: state + text + canContinue + detail), and `autoRetrievalBounds()`
+(the explicit outer bounds).
+
+**Testing.** The headless-Chrome behavioral suite grew from 128 to 148 scenarios
+(required gate). The nine original scenarios (128→137) verify, through real pointer
+input on the actual rendered controls: the View-propagation interaction end to end
+(select + navigate + automatic retrieval + outcome rendered in Live without any
+Telemetry visit); automatic multi-page continuation across actions (a six-page
+stream completes from one click, live cursors preserved); the action budget and the
+elapsed-time budget each stopping a run honestly with pending work and offering
+Continue directly in Live (Continue resuming the SAME session — the stub's scripted
+telemetry mode gained an optional per-request delay to make the elapsed-time budget
+deterministic); the distinct empty / partial / unavailable outcomes (empty never
+claiming non-propagation and preparing no replay; a reported gap never complete; an
+unobservable source never complete or plain-partial); in-flight progress visibility
+and selection-change isolation (the obsolete run cancelled, the delayed response
+never affecting the new message, no request fallout); and reuse of a usable
+completed session without redundant requests. The 2026-12-10 final-acceptance
+corrections then added eight scenarios (137→145) — real browser regressions for the
+reproduced defects: automatic retrieval WAITING for an in-flight live poll to
+release the shared slot (honest waiting feedback, cancellation while waiting, no
+second polling loop); genuine elapsed-time-budget enforcement (the deadline checked
+before EVERY page request, monotonic clock, the one-shot timer aborting in-flight
+work through the existing cancellation — an overrunning request is the last one);
+honest outcome classification (an actual request failure is never reported as
+budget exhaustion; an all-sources-unavailable session is never `not_retrieved`; an
+empty matching-event history never conceals unavailable sources or incomplete
+membership; cancellation is its own outcome); hidden-document cancellation
+refreshing the Live feedback and a per-run generation guard isolating a cancelled
+run from a restarted run of the SAME message; replay preparation from newly
+retrieved history (a stale empty snapshot is refreshed once retrieval settles while
+an ACTIVELY playing snapshot is never mutated; speed and presentation preferences
+persist); and a HEALTHY, source-consistent cluster-view end-to-end scenario (real
+message-row click → Live → retrieval → replay → the recorded insertion ANIMATED
+between two valid rendered replicas — moving dot observed in flight, final mark and
+ring geometry between the replicas' rendered positions). The 2026-12-10
+boundary-condition corrections then added three scenarios (145→148): a budget
+expiry during the shared-slot wait BEFORE any retrieval session exists reports
+the preserved termination reason `budget_exhausted` (cancellation likewise —
+never `not_retrieved`, with a meaningful Retry); an obsolete slot waiter cannot
+corrupt a newer run (every shared-state mutation is guarded by run identity and
+obsolete waiters are cancelled immediately); and an empty matching-event history
+with a terminal `gap` source status is classified `partial` with explicit
+disclosure — the completeness check precedes the empty verdict.
+
+**Limitations:**
+
+- Not cluster-verified. The 2026-12-09 architect review reproduced six defects,
+  all corrected on 2026-12-10; re-acceptance is still pending.
+- The automatic run is bounded BY DESIGN: a budget-exhausted run requires an
+  explicit Continue — it never silently continues forever.
+- The elapsed-time budget bounds in-flight work through cancellation, so a single
+  request already underway is aborted at the deadline; the budget is a hard
+  automatic-run bound (the underlying request's own timeout is unchanged).
+- The Live disclosure is deliberately compact; per-source diagnostics remain in
+  the Telemetry panel.
+
 #### Stage 3 — Replication visualization
 
 - **Depends on:** Stage 2 (the telemetry event buffers and event types).

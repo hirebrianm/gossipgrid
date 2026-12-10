@@ -236,6 +236,21 @@
             <div id="live-selected-meta" class="live-selected-meta" hidden></div>
             <div id="live-selected-note" class="live-selected-note" hidden></div>
             <div id="live-selected-id" class="live-selected-id"></div>
+            <!-- Automatic propagation-history retrieval (Live). Compact
+                 progress + honest outcome + contextual Retry/Continue. It
+                 reuses the shared selected-message retrieval session and the
+                 single telHistRetrieve implementation — there is no separate
+                 retrieval control state or endpoint here. Hidden until a
+                 message is selected. -->
+            <div class="live-retrieval" id="live-retrieval" hidden>
+              <div class="live-retrieval-status" id="live-retrieval-status" aria-live="polite"></div>
+              <div class="live-retrieval-actions">
+                <button type="button" id="live-retrieve" class="btn btn-secondary"
+                        title="Retrieve this message's retained propagation history from the observed replicas">Retrieve history</button>
+                <button type="button" id="live-continue" class="btn btn-secondary" hidden
+                        title="Resume the same retrieval session where the bounded budget stopped">Continue</button>
+              </div>
+            </div>
             <div class="live-selected-actions">
               <button type="button" id="live-view-telemetry" class="btn btn-secondary" title="View detailed telemetry for this message">View Telemetry</button>
               <button type="button" id="live-deselect" class="btn btn-secondary" title="Clear selection">Clear</button>

@@ -271,6 +271,58 @@ The Stage 2 telemetry foundation is covered at four layers:
   (no stranded `playing=true`); the summary discloses unretrieved history and
   server-side recorder loss explicitly; and a retrieval session's membership
   gaps and per-source issues are surfaced through the summary's own accounting.
+  The suite grew to 137 with the Automatic Propagation History Retrieval
+  follow-up: the
+  Messages-row "View propagation" entry point exercised through the actual
+  rendered button with real pointer input (one click selects the message, opens
+  Live, and retrieves its retained history automatically — the Telemetry tab is
+  never visited and the compact outcome is rendered in Live itself), automatic
+  multi-page continuation within the explicit action and elapsed-time budgets (a
+  six-page stream completes across automatic actions with the live collection
+  cursors preserved; the action budget and the elapsed-time budget each stop a
+  run honestly with pending work and offer Continue directly in Live, which
+  resumes the SAME session — the stub's scripted telemetry mode gained an
+  optional per-request delay to make the elapsed-time budget deterministic), the
+  distinct empty / partial / unavailable outcomes (empty never claims
+  non-propagation and prepares no replay; a reported gap never reports complete;
+  an unobservable source never reports complete or plain-partial), in-flight
+  progress visibility and selection-change isolation (the obsolete run cancelled,
+  the delayed response never affecting the new message, no request fallout), and
+  reuse of a usable completed session without redundant requests. The
+  final-acceptance corrections then extended 137 to 145 scenarios, adding real
+  browser regressions for the architect-reproduced defects: automatic retrieval
+  WAITING for an in-flight live telemetry poll to release the shared request
+  slot (event-driven handoff, honest waiting feedback, cancellation while
+  waiting, no second polling loop and no overlapping requests); genuine
+  elapsed-time-budget enforcement (the deadline checked before EVERY page
+  request, monotonic clock, the run's one-shot timer aborting in-flight work
+  through the existing cancellation mechanism — an overrunning request is the
+  last one, never five requests under a 50 ms budget); honest outcome
+  classification (an actual request failure is never reported as budget
+  exhaustion — HTTP 503 retries and then a retriable `request_failed` outcome;
+  an all-sources-unavailable session is never `not_retrieved`; an empty
+  matching-event history never conceals unavailable sources or incomplete
+  membership; cancellation is its own outcome); hidden-document cancellation
+  refreshing the Live feedback and a per-run generation guard isolating a
+  cancelled run from a restarted run of the SAME message (an obsolete
+  continuation never stops or advances the newer run); replay preparation from
+  newly retrieved history (an explicit View-propagation or Retry makes the
+  retrieved history available in the prepared replay even while playback is
+  already in Replay mode — a stale empty snapshot is refreshed once retrieval
+  settles, while an ACTIVELY playing snapshot is never unpredictably mutated;
+  speed and presentation preferences are preserved); and a healthy,
+  source-consistent cluster-view end-to-end scenario (real message-row click →
+  Live → retrieval → replay → animated recorded insertion between valid
+  rendered replicas, with healthy3-style fixtures instead of the error-500
+  cluster view). The boundary-condition corrections then extended 145 to 148
+  scenarios: a budget expiry — or a cancellation — during the shared-slot wait
+  BEFORE any retrieval session exists reports the preserved termination reason
+  (`budget_exhausted` / `cancelled`, never `not_retrieved`, with a meaningful
+  Retry); an obsolete slot waiter cannot corrupt a newer run (every shared-state
+  mutation is guarded by run identity and obsolete waiters are cancelled
+  immediately); and an empty matching-event history whose sources reported
+  incomplete terminal outcomes (e.g. a reported gap) is classified `partial`
+  with explicit disclosure — the completeness check precedes the empty verdict.
   Scenarios include: confirmed-message display
   after a 201 (pill badge, input cleared,
   telemetry filter focused on the new message ID), confirmed rows surviving server lists that
@@ -442,7 +494,7 @@ The two CI systems map the `make qa` constituent checks onto their execution mod
 | `static-checks` | `fmt-check`, `vet`, `lint`, `security` (gosec), `security-deps` (govulncheck), `docs-lint`, `diagrams-check`, `helm-lint`, `deploy-checks` |
 | `go-tests` | `test` (browser suite explicitly skipped via `GOSSIPGRID_SKIP_BROWSER_TESTS=1`) |
 | `go-tests-race` | `test-race` (browser suite explicitly skipped) |
-| `browser-tests` | `test-browser` — the **required** frontend behavioral gate: Node.js (pinned `actions/setup-node`) and Chrome are provisioned/verified explicitly; `GOSSIPGRID_REQUIRE_BROWSER_TESTS=1` turns every prerequisite, launch, results, and scenario failure into a hard failure; `-count=1` forces a **fresh** execution (a cached result from an earlier run is never accepted as the gate); result-set completeness is validated — the results must contain exactly the 128 harness-defined scenarios with unique nonempty names, so a truncated results file holding only successful scenarios fails |
+| `browser-tests` | `test-browser` — the **required** frontend behavioral gate: Node.js (pinned `actions/setup-node`) and Chrome are provisioned/verified explicitly; `GOSSIPGRID_REQUIRE_BROWSER_TESTS=1` turns every prerequisite, launch, results, and scenario failure into a hard failure; `-count=1` forces a **fresh** execution (a cached result from an earlier run is never accepted as the gate); result-set completeness is validated — the results must contain exactly the 148 harness-defined scenarios with unique nonempty names, so a truncated results file holding only successful scenarios fails |
 | `tools` | `test-evidence`, `test-version-injection`, `test-deploy-pipefail`, `test-coverage-makexpansion` |
 | `build` (gated on all five) | `build` |
 
@@ -460,7 +512,7 @@ reason when Node.js ≥ 22 or Chrome is absent, so backend developers need neith
 same pipeline). Setting both required and skip is a contradiction and fails. The `make test-browser`
 invocation passes `-count=1`, so the required gate always executes a **fresh** run (a cached result
 is never accepted). Result-set **completeness** is validated in every mode: the harness results must
-contain exactly the 128 harness-defined scenarios with unique nonempty names, so a truncated results
+contain exactly the 148 harness-defined scenarios with unique nonempty names, so a truncated results
 file holding only successful scenarios fails (`TestBrowserScenarioResultValidation` pins the
 validation rules).
 

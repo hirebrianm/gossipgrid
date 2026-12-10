@@ -636,6 +636,1125 @@ scenario("tabs.selecting_existing_message_allows_viewing_propagation_in_live", a
   }
 });
 
+// --- Live "View propagation": automatic retained-history retrieval ---------
+//
+// These scenarios exercise the Messages-row "View propagation" entry point
+// through the ACTUAL rendered button with REAL pointer input — never a
+// fabricated ID passed to the public interface. Each one observes what the
+// user actually gets: the message selected, the Live view opened, its
+// retained history retrieved AUTOMATICALLY within explicit bounds, compact
+// progress/outcome feedback visible in Live itself (never requiring a
+// Telemetry visit), replay prepared, and the live collection cursors and
+// session machinery preserved.
+
+const liveTabActiveExpr =
+  "(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-live'; })()";
+const msgsTabActiveExpr =
+  "(function(){ var a = document.querySelector('.tab.active'); return a && a.id === 'tab-btn-messages'; })()";
+
+// liveViewPropagationClick opens the Messages tab with a real click and
+// clicks the nth message row's (1-based) ACTUAL "View propagation in Live"
+// button with real pointer input — the real user entry point.
+async function liveViewPropagationClick(ctx, nth) {
+  await realClickSelector(ctx, "#tab-btn-messages");
+  await ctx.waitFor(msgsTabActiveExpr, 5000, "Messages tab active");
+  await realClickSelector(ctx, "#msg-list li:nth-child(" + nth + ") .msg-view-live");
+}
+
+scenario("live.view_propagation_selects_navigates_and_retrieves", async (ctx) => {
+  // ONE click on the row's "View propagation" button must select the
+  // message, open the Live view, and retrieve its retained history
+  // automatically — with the compact outcome feedback visible in Live
+  // ITSELF. The Telemetry tab is never visited, and the live collection
+  // cursors must be untouched by the historical retrieval.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "retained history for the view-propagation entry", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", views: selBuildStream(10, { 3: msgId, 7: msgId }) },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 8000, "initial snapshot loaded");
+  await liveViewPropagationClick(ctx, 1);
+  // The click lands on the Live tab and selects the message.
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated by View propagation");
+  const selected = await ctx.eval("window.GossipGridSelectedHistory.selected()");
+  if (selected !== msgId) throw new Error("View propagation must select the message: " + JSON.stringify(selected));
+  // The automatic retrieval finishes WITHOUT any Telemetry visit.
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'complete'", 15000, "automatic retrieval completed");
+  // Compact retrieval feedback is visible in Live: the outcome line renders
+  // inside the selected-message panel.
+  if (!await ctx.isVisible("#live-retrieval")) {
+    throw new Error("the Live retrieval disclosure must be visible in Live");
+  }
+  const statusText = await ctx.eval("document.getElementById('live-retrieval-status').textContent");
+  if (statusText.indexOf("Retrieved the retained history") < 0) {
+    throw new Error("the completed outcome must be rendered in Live: " + JSON.stringify(statusText));
+  }
+  // The retained matching events were merged (deduplicated against the
+  // copies seeded from live collection).
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqs = hist.map((h) => h.event.seq).sort((a, b) => a - b);
+  if (seqs.join(",") !== "3,7") throw new Error("automatic retrieval merge failed: " + JSON.stringify(seqs));
+  // Replay of the available history is prepared automatically.
+  const st = await propState(ctx);
+  if (!st.active || st.messageId !== msgId) {
+    throw new Error("propagation must be prepared for the selected message: " + JSON.stringify(st));
+  }
+  if (st.mode !== "replay") throw new Error("completed retrieval must prepare replay: " + JSON.stringify(st));
+  if (st.snapshotCount !== 2) throw new Error("replay snapshot must cover the retrieved history: " + JSON.stringify(st));
+  // The LIVE collection cursors are untouched by historical retrieval.
+  const cursors = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTelemetry.cursors())"));
+  if (cursors["gossipgrid-0"].afterSeq !== 10) throw new Error("live collection cursor changed: " + JSON.stringify(cursors));
+  // Exactly two telemetry requests: the initial snapshot + ONE automatic
+  // retrieval action (one page covers the whole 10-event stream).
+  const c = await ctx.counters();
+  if (c.telRequests !== 2 || c.telAfterCount !== 1) {
+    throw new Error("expected 1 initial + 1 retrieval request, got: " + JSON.stringify(c));
+  }
+  // A completed session offers Retry (never a meaningless Continue).
+  if (!await ctx.eval("document.getElementById('live-continue').hidden")) {
+    throw new Error("Continue must be hidden for a completed session");
+  }
+  if (await ctx.eval("document.getElementById('live-retrieve').hidden")) {
+    throw new Error("Retry must be offered in Live");
+  }
+  const retrText = await ctx.eval("document.getElementById('live-retrieve').textContent");
+  if (retrText !== "Retry") throw new Error("expected the Retry label, got: " + JSON.stringify(retrText));
+});
+
+scenario("live.auto_retrieval_completes_multi_page_and_prepares_replay", async (ctx) => {
+  // A 300-event retained stream spans SIX pages — beyond the per-action
+  // page budget (5). ONE View-propagation click must AUTOMATICALLY continue
+  // across bounded actions (no Telemetry visit, no manual Continue), finish,
+  // prepare replay from the full merged history, and leave the live
+  // collection cursors untouched. The run stays within the explicit default
+  // bounds (action budget + elapsed-time budget).
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "multi-page retained history", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", views: selBuildStream(300, { 5: msgId, 55: msgId, 120: msgId, 260: msgId }) },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 50", 8000, "initial snapshot loaded");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'complete'", 20000, "automatic multi-page retrieval completed");
+  const st = await propState(ctx);
+  if (st.mode !== "replay" || st.snapshotCount !== 4) {
+    throw new Error("replay must be prepared from the full merged history: " + JSON.stringify(st));
+  }
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqs = hist.map((h) => h.event.seq).sort((a, b) => a - b);
+  if (seqs.join(",") !== "5,55,120,260") throw new Error("multi-page merge failed: " + JSON.stringify(seqs));
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (!s.retrieveComplete) throw new Error("the session must complete across automatic actions: " + JSON.stringify(s));
+  if (s.retrievePagesDone !== 6 || s.retrieveRequestsDone !== 6) {
+    throw new Error("all six pages must be retrieved automatically: " + JSON.stringify(s));
+  }
+  // The live collection cursors are untouched (still the snapshot watermark).
+  const cursors = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTelemetry.cursors())"));
+  if (cursors["gossipgrid-0"].afterSeq !== 300) throw new Error("live collection cursor changed: " + JSON.stringify(cursors));
+  // Requests: 1 initial snapshot + 5 pages (action 1, per-action budget)
+  // + 1 page (the AUTOMATIC continuation action) = 7.
+  const c = await ctx.counters();
+  if (c.telRequests !== 7 || c.telAfterCount !== 6) {
+    throw new Error("expected 1 + 5 + 1 requests, got: " + JSON.stringify(c));
+  }
+  // The automatic run is explicitly bounded (defaults pinned here).
+  const bounds = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.autoRetrievalBounds())"));
+  if (bounds.maxActions !== 4 || bounds.budgetMs !== 20000) {
+    throw new Error("automatic bounds must be explicit: " + JSON.stringify(bounds));
+  }
+});
+
+scenario("live.auto_retrieval_respects_action_budget", async (ctx) => {
+  // The automatic run is bounded by an explicit ACTION budget. Pinning the
+  // budget to ONE action (documented GossipGridTestHooks seam) on a
+  // six-page stream: the run must stop after the first action with pending
+  // work — an honest budget_exhausted outcome — and offer Continue DIRECTLY
+  // in Live. Continue must RESUME the SAME session (cumulative accounting
+  // keeps growing; no fresh restart) and finish the retrieval.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "budget-bounded retained history", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", views: selBuildStream(300, { 5: msgId, 120: msgId, 260: msgId }) },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 50", 8000, "initial snapshot loaded");
+  await ctx.eval("window.GossipGridTestHooks = { selMsgAutoMaxActions: 1 };");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'budget_exhausted'", 20000, "automatic run stopped at the action budget");
+  // Pending work genuinely remains: the source stopped before its target.
+  const s1 = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (!s1.hasPendingSources || s1.retrieveComplete) {
+    throw new Error("the budget stop must leave genuine pending work: " + JSON.stringify(s1));
+  }
+  if (s1.historyCount !== 3) throw new Error("action 1 must merge the first pages' matches: " + JSON.stringify(s1));
+  const c1 = await ctx.counters();
+  if (c1.telRequests !== 6) throw new Error("exactly one action (1 + 5 pages) must run: " + JSON.stringify(c1));
+  const bounds = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.autoRetrievalBounds())"));
+  if (bounds.maxActions !== 1) throw new Error("the test hook must pin the action budget: " + JSON.stringify(bounds));
+  // Continue is offered directly in Live; a fresh Retry is suppressed while
+  // pending work remains (Continue is the pending action).
+  if (await ctx.eval("document.getElementById('live-continue').hidden")) {
+    throw new Error("Continue must be offered in Live after a budget stop");
+  }
+  if (!await ctx.eval("document.getElementById('live-retrieve').hidden")) {
+    throw new Error("a fresh Retry must not compete with Continue while pending work remains");
+  }
+  const statusText = await ctx.eval("document.getElementById('live-retrieval-status').textContent");
+  if (statusText.indexOf("budget") < 0) {
+    throw new Error("the outcome must disclose the exhausted budget: " + JSON.stringify(statusText));
+  }
+  // Continue RESUMES the same session (real click on the Live control).
+  await realClickSelector(ctx, "#live-continue");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'complete'", 20000, "continued retrieval completed");
+  const s2 = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (!s2.retrieveComplete || s2.hasPendingSources) {
+    throw new Error("the resumed session must finish: " + JSON.stringify(s2));
+  }
+  if (s2.retrievePagesDone !== 6 || s2.retrieveRequestsDone !== 6) {
+    throw new Error("the resumed session must keep its cumulative accounting: " + JSON.stringify(s2));
+  }
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqs = hist.map((h) => h.event.seq).sort((a, b) => a - b);
+  if (seqs.join(",") !== "5,120,260") throw new Error("continued retrieval merge failed: " + JSON.stringify(seqs));
+  const st = await propState(ctx);
+  if (st.mode !== "replay" || st.snapshotCount !== 3) {
+    throw new Error("replay must be prepared after the continued completion: " + JSON.stringify(st));
+  }
+  const c2 = await ctx.counters();
+  if (c2.telRequests !== 7) throw new Error("the continuation must add exactly one page request: " + JSON.stringify(c2));
+  if (!await ctx.eval("document.getElementById('live-continue').hidden")) {
+    throw new Error("Continue must be hidden once the session is complete");
+  }
+});
+
+scenario("live.auto_retrieval_respects_elapsed_time_budget", async (ctx) => {
+  // The automatic run is ALSO bounded by an elapsed-TIME budget — enforced
+  // BEFORE EVERY page request (monotonic clock), not only between actions
+  // (Final Acceptance Corrections, 2026-12-09). Pinning the budget to 50 ms
+  // while each scripted page takes 300 ms (stub script delay): the FIRST
+  // page request is issued inside the budget, but the deadline passes while
+  // it is in flight (the run's one-shot timer cancels it through the existing
+  // abort mechanism) and the deadline is re-checked BEFORE the next page —
+  // so exactly ONE retrieval page may be requested, never the ~1.5 s /
+  // five-request overrun the previous between-actions-only check permitted.
+  // The run stops with pending work and reports budget_exhausted with
+  // Continue in Live.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "time-budget-bounded retained history", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", ms: 300, views: selBuildStream(300, { 5: msgId, 120: msgId, 260: msgId }) },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 50", 15000, "initial snapshot loaded");
+  await ctx.eval("window.GossipGridTestHooks = { selMsgAutoBudgetMs: 50 };");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'budget_exhausted'", 20000, "automatic run stopped at the elapsed-time budget");
+  // EXACTLY ONE retrieval page request (1 initial snapshot + 1 page): the
+  // deadline is checked before each page, so the second page of the same
+  // action (t ≈ 300 ms >> 50 ms) must never be requested. No further
+  // automatic action may start past the budget.
+  const c1 = await ctx.counters();
+  if (c1.telRequests !== 2) throw new Error("the per-request deadline must bound the action to ONE page: " + JSON.stringify(c1));
+  await sleep(1500);
+  const c2 = await ctx.counters();
+  if (c2.telRequests !== 2) throw new Error("no further automatic request may start past the time budget: " + JSON.stringify(c2));
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (!s.hasPendingSources) throw new Error("the time-budget stop must leave genuine pending work: " + JSON.stringify(s));
+  if (!s.retrieveBudgetExhausted) throw new Error("the time-budget stop must be accounted as budget exhaustion: " + JSON.stringify(s));
+  if (await ctx.eval("document.getElementById('live-continue').hidden")) {
+    throw new Error("Continue must be offered in Live after a time-budget stop");
+  }
+});
+
+scenario("live.retrieval_outcome_empty_never_claims_non_propagation", async (ctx) => {
+  // No retained event matches the selected message: the automatic retrieval
+  // scans the whole retained stream and finishes with an honest EMPTY
+  // outcome that NEVER implies the message was not propagated — and no
+  // replay is prepared from nothing.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "a message without retained matches", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", views: selBuildStream(10, {}) },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 8000, "initial snapshot loaded");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'empty'", 15000, "empty outcome rendered");
+  const statusText = await ctx.eval("document.getElementById('live-retrieval-status').textContent");
+  for (const needle of ["No retained events match", "does NOT mean the message was never propagated"]) {
+    if (statusText.indexOf(needle) < 0) {
+      throw new Error("the empty outcome must be honest and must never claim non-propagation: " + JSON.stringify(statusText));
+    }
+  }
+  const histLen = await ctx.eval("window.GossipGridSelectedHistory.history().length");
+  if (histLen !== 0) throw new Error("no event may be merged: " + histLen);
+  // No replay is prepared from nothing — playback stays in follow mode.
+  const st = await propState(ctx);
+  if (st.mode === "replay" || st.snapshotCount !== 0) {
+    throw new Error("an empty result must not prepare replay: " + JSON.stringify(st));
+  }
+  // The stream WAS scanned to completion: this is an empty result, not a
+  // failed retrieval (Retry is offered, Continue is not).
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (!s.retrieveComplete) throw new Error("the empty result must still be a completed scan: " + JSON.stringify(s));
+  if (!await ctx.eval("document.getElementById('live-continue').hidden")) {
+    throw new Error("Continue must be hidden for an empty completed scan");
+  }
+  const c = await ctx.counters();
+  if (c.telRequests !== 2) throw new Error("expected 1 + 1 requests, got: " + JSON.stringify(c));
+});
+
+scenario("live.retrieval_outcome_partial_history", async (ctx) => {
+  // The retained stream reports a history gap (older events expired before
+  // collection began): the automatic retrieval must finish with an honest
+  // PARTIAL outcome — never complete, never silently narrowed — rendered in
+  // Live, with the session's gap accounting intact.
+  const msgId = SEL_MSG_A;
+  // Retained range 21..50: seq 1..20 expired before collection began.
+  const rangeEvents = [];
+  for (let s = 21; s <= 50; s++) rangeEvents.push(selEv(s, s === 25 ? msgId : "unrelated-" + s));
+  const snapshot = telView([telReplica("gossipgrid-0",
+    selPage(rangeEvents.slice(), { first: 21, last: 50, count: 30 }),
+    { is_local: true, discovery_state: "local" })]);
+  const gapPage = telView([telReplica("gossipgrid-0",
+    selPage(rangeEvents.slice(), { first: 21, last: 50, count: 30 }, { gap_before_cursor: true }))]);
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "gapped retained history", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", views: [snapshot, gapPage] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 30", 8000, "initial snapshot loaded");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'partial'", 15000, "partial outcome rendered");
+  const statusText = await ctx.eval("document.getElementById('live-retrieval-status').textContent");
+  if (statusText.indexOf("partial history") < 0) {
+    throw new Error("the partial outcome must say so in Live: " + JSON.stringify(statusText));
+  }
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.retrieveComplete) throw new Error("a gap must never be reported complete: " + JSON.stringify(s));
+  if (s.retrieveSourceStatus["gossipgrid-0"] !== "gap") {
+    throw new Error("the source status must stay 'gap': " + JSON.stringify(s.retrieveSourceStatus));
+  }
+  // The one matching retained event is merged (deduplicated against the
+  // copy seeded from live collection) — the partial result is not empty.
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqs = hist.map((h) => h.event.seq);
+  if (seqs.join(",") !== "25") throw new Error("the retained match must merge once: " + JSON.stringify(seqs));
+  // A terminal gap has nothing to resume: Continue is hidden, Retry offered.
+  if (!await ctx.eval("document.getElementById('live-continue').hidden")) {
+    throw new Error("Continue must be hidden for a terminal partial session");
+  }
+  if (await ctx.eval("document.getElementById('live-retrieve').hidden")) {
+    throw new Error("Retry must be offered in Live for a terminal partial session");
+  }
+  const cursors = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTelemetry.cursors())"));
+  if (cursors["gossipgrid-0"].afterSeq !== 50) throw new Error("live collection cursor changed: " + JSON.stringify(cursors));
+});
+
+scenario("live.retrieval_outcome_unavailable_sources", async (ctx) => {
+  // One membership source cannot be observed at all (its telemetry
+  // observation failed): the automatic retrieval must finish with the
+  // DISTINCT "unavailable sources" outcome — some retained events may not
+  // be covered — never a complete or plain-partial claim, while the
+  // observed source's history is still retrieved, merged, and replayable.
+  const msgId = SEL_MSG_A;
+  const g0Events = [];
+  for (let s = 1; s <= 10; s++) g0Events.push(selEv(s, s === 3 ? msgId : "unrelated-" + s));
+  const snapshot = telView([
+    telReplica("gossipgrid-0", selPage(g0Events, { first: 1, last: 10, count: 10 }),
+      { is_local: true, discovery_state: "local" }),
+    telReplica("gossipgrid-2", null,
+      Object.assign({ observation_outcome: "unreachable" },
+        { diagnostic_reason: "dial tcp 10.98.12.34:8443: connect: connection refused" })),
+  ]);
+  const retrieval = telView([
+    telReplica("gossipgrid-0", selPage(g0Events, { first: 1, last: 10, count: 10 }),
+      { is_local: true, discovery_state: "local" }),
+  ]);
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "history with an unavailable source", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", views: [snapshot, retrieval] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 8000, "initial snapshot loaded");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'unavailable'", 15000, "unavailable outcome rendered");
+  const statusText = await ctx.eval("document.getElementById('live-retrieval-status').textContent");
+  if (statusText.indexOf("unavailable or missing") < 0) {
+    throw new Error("the outcome must disclose the uncovered source(s): " + JSON.stringify(statusText));
+  }
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  const status = s.retrieveSourceStatus;
+  if (status["gossipgrid-0"] !== "complete" || status["gossipgrid-2"] !== "unavailable") {
+    throw new Error("source outcomes must be distinct: " + JSON.stringify(status));
+  }
+  if (s.retrieveComplete) throw new Error("an unavailable source must never be reported complete: " + JSON.stringify(s));
+  // The observed source's matching event is still retrieved and merged.
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqs = hist.map((h) => h.event.seq);
+  if (seqs.join(",") !== "3") throw new Error("the observed source's history must merge: " + JSON.stringify(seqs));
+  // Replay IS prepared — there IS available history, with the honest caveat.
+  const st = await propState(ctx);
+  if (st.mode !== "replay" || st.snapshotCount !== 1) {
+    throw new Error("available history must prepare replay: " + JSON.stringify(st));
+  }
+  const c = await ctx.counters();
+  if (c.telRequests !== 2) throw new Error("expected 1 + 1 requests, got: " + JSON.stringify(c));
+});
+
+scenario("live.selection_change_during_retrieval_is_isolated", async (ctx) => {
+  // Changing the selection while an automatic retrieval is IN FLIGHT must
+  // cancel the obsolete run — and the delayed response must NEVER affect
+  // the new message. Live shows the in-flight progress immediately, then
+  // the new message's honest un-retrieved state, with no request fallout.
+  const msgA = SEL_MSG_A, msgB = SEL_MSG_B;
+  // One slow fixture serves EVERY request (initial load + retrieval):
+  // seq 3,7 belong to A; seq 5 belongs to B.
+  const fixture = telView([telReplica("gossipgrid-0", selPage([
+    selEv(1, "unrelated-1"), selEv(2, "unrelated-2"), selEv(3, msgA), selEv(4, "unrelated-4"),
+    selEv(5, msgB), selEv(6, "unrelated-6"), selEv(7, msgA), selEv(8, "unrelated-8"),
+    selEv(9, "unrelated-9"), selEv(10, "unrelated-10"),
+  ], { first: 1, last: 10, count: 10 }), { is_local: true, discovery_state: "local" })]);
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 2, messages: [
+      { id: msgA, body: "first message", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+      { id: msgB, body: "second message", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:01Z" },
+    ] },
+    telemetry: { mode: "slow", ms: 2000, fixture: fixture },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 15000, "initial snapshot loaded");
+  await realClickSelector(ctx, "#tab-btn-messages");
+  await ctx.waitFor(msgsTabActiveExpr, 5000, "Messages tab active");
+  await realClickSelector(ctx, "#msg-list li:nth-child(1) .msg-view-live");
+  // The in-flight automatic retrieval is visible in Live IMMEDIATELY.
+  await ctx.waitFor(
+    "document.getElementById('live-retrieval-status').textContent.indexOf('Retrieving retained history') === 0",
+    5000, "in-flight progress visible in Live");
+  if (!await ctx.eval("window.GossipGridSelectedHistory.stats().retrieving")) {
+    throw new Error("the retrieval must be in flight when the progress renders");
+  }
+  // Selecting a DIFFERENT message cancels the obsolete run (real row click).
+  await realClickSelector(ctx, "#tab-btn-messages");
+  await ctx.waitFor(msgsTabActiveExpr, 5000, "Messages tab active");
+  await realClickSelector(ctx, "#msg-list li:nth-child(2) .msg-id");
+  await ctx.waitFor("window.GossipGridSelectedHistory.selected() === " + JSON.stringify(msgB), 5000, "second message selected");
+  await realClickSelector(ctx, "#tab-btn-live");
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab re-activated");
+  // Give the delayed (aborted) response ample time to arrive and be discarded.
+  await sleep(3000);
+  // The new message is NOT contaminated by the obsolete run.
+  const selected = await ctx.eval("window.GossipGridSelectedHistory.selected()");
+  if (selected !== msgB) throw new Error("selection must remain the new message: " + JSON.stringify(selected));
+  const outcome = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.retrievalOutcome())"));
+  if (outcome.state !== "not_retrieved") {
+    throw new Error("the new message must not inherit the obsolete retrieval: " + JSON.stringify(outcome));
+  }
+  const histB = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqsB = histB.map((h) => h.event.seq);
+  if (seqsB.join(",") !== "5") throw new Error("the new message must hold ONLY its own event: " + JSON.stringify(seqsB));
+  for (const h of histB) {
+    if (h.event.message_id !== msgB) throw new Error("a foreign event leaked into the new message: " + JSON.stringify(h));
+  }
+  // Live renders the new message's honest state.
+  const statusText = await ctx.eval("document.getElementById('live-retrieval-status').textContent");
+  if (statusText.indexOf("has not been retrieved yet") < 0) {
+    throw new Error("Live must show the new message's honest state: " + JSON.stringify(statusText));
+  }
+  const retrText = await ctx.eval("document.getElementById('live-retrieve').textContent");
+  if (retrText !== "Retrieve history") throw new Error("expected the fresh Retrieve label: " + JSON.stringify(retrText));
+  if (!await ctx.eval("document.getElementById('live-continue').hidden")) {
+    throw new Error("Continue must be hidden without a session to resume");
+  }
+  // No request fallout: exactly the initial load + the cancelled retrieval
+  // request. The obsolete run must not issue further actions.
+  const c = await ctx.counters();
+  if (c.telRequests !== 2) throw new Error("the cancelled run must leave no request fallout: " + JSON.stringify(c));
+  const cursors = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTelemetry.cursors())"));
+  if (cursors["gossipgrid-0"].afterSeq !== 10) throw new Error("live collection cursor changed: " + JSON.stringify(cursors));
+});
+
+scenario("live.view_propagation_reuses_completed_session", async (ctx) => {
+  // Re-opening the propagation of an ALREADY-SELECTED message whose session
+  // is complete and usable must NOT re-retrieve: the automatic driver
+  // reuses the session (re-preparing replay) and issues no redundant
+  // requests. (Selecting a DIFFERENT message starts a fresh session — the
+  // reuse guarantee is for the same selection's usable session.)
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "reusable completed session", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", views: selBuildStream(10, { 3: msgId, 7: msgId }) },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 8000, "initial snapshot loaded");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'complete'", 15000, "first automatic retrieval completed");
+  const c1 = await ctx.counters();
+  if (c1.telRequests !== 2) throw new Error("expected 1 + 1 requests after the first run: " + JSON.stringify(c1));
+  // Re-open through the ACTUAL button again: the message is still selected,
+  // so the usable completed session must be reused.
+  await realClickSelector(ctx, "#tab-btn-messages");
+  await ctx.waitFor(msgsTabActiveExpr, 5000, "Messages tab active");
+  await realClickSelector(ctx, "#msg-list li:nth-child(1) .msg-view-live");
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated again");
+  await sleep(750); // ample time for any redundant automatic request to fire
+  const c2 = await ctx.counters();
+  if (c2.telRequests !== 2) {
+    throw new Error("a usable completed session must be reused without redundant retrieval: " + JSON.stringify(c2));
+  }
+  const outcome = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.retrievalOutcome())"));
+  if (outcome.state !== "complete") throw new Error("the reused session must still report complete: " + JSON.stringify(outcome));
+  const st = await propState(ctx);
+  if (st.mode !== "replay" || st.snapshotCount !== 2) {
+    throw new Error("replay must remain prepared from the reused session: " + JSON.stringify(st));
+  }
+});
+
+// --- Final Acceptance Corrections (2026-12-09): reproduced-defect
+// regressions ----------------------------------------
+//
+// Each scenario below reproduces one of the architect's independently
+// reproduced defects against the REAL rendered UI, with negative controls
+// where practical.
+
+// disableAutoRefresh takes control of the polling lifecycle: with auto-refresh
+// off, neither the poll timer nor the topology observer issues an unscripted
+// telemetry fetch, so scripted views are consumed strictly by the explicit
+// calls the scenario makes.
+async function disableAutoRefresh(ctx) {
+  await ctx.eval(
+    "(function(){ var a = document.getElementById('cv-auto'); a.checked = false;" +
+    " a.dispatchEvent(new Event('change', {bubbles: true})); })()");
+}
+
+scenario("live.auto_retrieval_waits_for_live_poll_and_retrieves", async (ctx) => {
+  // Defect 1 regression: clicking View propagation while a LIVE telemetry
+  // request owns the shared request slot must NOT silently skip retrieval.
+  // The automatic run WAITS for the slot to free (event-driven handoff — no
+  // polling loop, no overlapping requests), shows honest waiting feedback in
+  // Live, and then retrieves within the same bounded budget.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "slot-coordinated retained history", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "slow", ms: 3000, fixture: selBuildStream(10, { 3: msgId, 7: msgId })[0] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await disableAutoRefresh(ctx);
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 20000, "initial snapshot loaded");
+  // Start a LIVE poll that owns the shared slot for ~3 s. The ownership is
+  // acquired synchronously by telLoadTelemetry, so the poll is guaranteed
+  // in flight before the click below.
+  await ctx.eval("window.GossipGridTelemetry.reload();");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  // Honest waiting feedback — NOT a silent skip.
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'waiting'", 5000, "waiting feedback visible");
+  const statusText = await ctx.eval("document.getElementById('live-retrieval-status').textContent");
+  if (statusText.indexOf("Waiting") < 0) {
+    throw new Error("the waiting state must be honestly disclosed: " + JSON.stringify(statusText));
+  }
+  // While waiting: NO retrieval request has been issued yet (the initial
+  // load + the live poll only), and nothing overlaps the poll.
+  const cw = await ctx.counters();
+  if (cw.telRequests !== 2 || cw.telMaxConcurrent !== 1) {
+    throw new Error("the waiting run must not issue or overlap requests: " + JSON.stringify(cw));
+  }
+  // The poll releases the slot -> the event-driven handoff wakes the run,
+  // which retrieves and completes automatically (no user action).
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'complete'", 20000, "retrieval after the slot handoff");
+  const c = await ctx.counters();
+  if (c.telRequests !== 3 || c.telMaxConcurrent !== 1) {
+    throw new Error("expected initial + poll + retrieval, never overlapping: " + JSON.stringify(c));
+  }
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqs = hist.map((h) => h.event.seq).sort((a, b) => a - b);
+  if (seqs.join(",") !== "3,7") throw new Error("post-handoff retrieval merge failed: " + JSON.stringify(seqs));
+});
+
+scenario("live.retrieval_outcome_request_failed_is_not_budget_exhausted", async (ctx) => {
+  // Defect 3a regression: HTTP 503 retrieval responses must be reported as
+  // an actual REQUEST FAILURE — never retried blindly within the run and
+  // never misreported as budget exhaustion. The sources stay pending and
+  // retriable, Continue resumes the same session, and the recovery completes.
+  const msgId = SEL_MSG_A;
+  const story = selBuildStream(10, { 3: msgId, 7: msgId });
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "request-failure retained history", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", views: story },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await disableAutoRefresh(ctx);
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 8000, "initial snapshot loaded");
+  // Fail EVERY retrieval request with HTTP 503.
+  await ctx.ctl({ telemetry: "error:503" });
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'request_failed'", 15000, "request-failure outcome rendered");
+  const statusText = await ctx.eval("document.getElementById('live-retrieval-status').textContent");
+  if (statusText.indexOf("request failed") < 0) {
+    throw new Error("the outcome must disclose the request failure: " + JSON.stringify(statusText));
+  }
+  if (statusText.indexOf("budget") >= 0) {
+    throw new Error("a request failure must NEVER be reported as budget exhaustion: " + JSON.stringify(statusText));
+  }
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (!s.hasPendingSources) throw new Error("a request failure says nothing about the sources: they stay pending: " + JSON.stringify(s));
+  if (s.retrieveBudgetExhausted) throw new Error("a request failure must not be accounted as budget exhaustion: " + JSON.stringify(s));
+  if (!s.retrieveErrors.some((e) => e.indexOf("HTTP 503") >= 0)) {
+    throw new Error("the HTTP 503 must be accounted explicitly: " + JSON.stringify(s.retrieveErrors));
+  }
+  // The automatic run does NOT hammer the failing endpoint: exactly ONE
+  // retrieval request ran (initial + the single failed request).
+  const c1 = await ctx.counters();
+  if (c1.telRequests !== 2) throw new Error("the run must not retry a failing request within one click: " + JSON.stringify(c1));
+  // Continue is offered and RESUMES the same session — with the failure
+  // cleared, the recovery completes the retrieval.
+  if (await ctx.eval("document.getElementById('live-continue').hidden")) {
+    throw new Error("Continue must be offered after a request failure");
+  }
+  await ctx.ctl({ telemetry: { mode: "script", views: story } });
+  await realClickSelector(ctx, "#live-continue");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'complete'", 15000, "recovered retrieval completed");
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqs = hist.map((h) => h.event.seq).sort((a, b) => a - b);
+  if (seqs.join(",") !== "3,7") throw new Error("recovered retrieval merge failed: " + JSON.stringify(seqs));
+  const c2 = await ctx.counters();
+  if (c2.telRequests !== 3) throw new Error("expected initial + failed + resumed requests, got: " + JSON.stringify(c2));
+});
+
+scenario("live.retrieval_outcome_all_sources_unavailable_never_not_retrieved", async (ctx) => {
+  // Defect 3b regression: a session whose EVERY source is unavailable must
+  // report the distinct "unavailable" outcome — never "not_retrieved" — and
+  // an empty matching-event history must never conceal it (the honest
+  // never-implies-non-propagation caveat stays).
+  const msgId = SEL_MSG_A;
+  const unavailableView = telView([
+    telReplica("gossipgrid-0", null,
+      { is_local: true, discovery_state: "local", observation_outcome: "unreachable" }),
+    telReplica("gossipgrid-1", null,
+      Object.assign({ observation_outcome: "unreachable" },
+        { diagnostic_reason: "dial tcp 10.98.12.33:8443: connect: connection refused" })),
+  ]);
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "history with only unavailable sources", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", views: [unavailableView] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await disableAutoRefresh(ctx);
+  await ctx.waitFor("window.GossipGridTelemetry.stats().requesting === false", 8000, "initial snapshot loaded");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'unavailable'", 15000, "unavailable outcome rendered");
+  const outcome = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.retrievalOutcome())"));
+  if (outcome.state === "not_retrieved") {
+    throw new Error("an all-unavailable session must NEVER be reported as not_retrieved");
+  }
+  const statusText = await ctx.eval("document.getElementById('live-retrieval-status').textContent");
+  if (statusText.indexOf("unavailable or missing") < 0) {
+    throw new Error("the outcome must disclose the uncovered sources: " + JSON.stringify(statusText));
+  }
+  if (statusText.indexOf("does NOT mean the message was never propagated") < 0) {
+    throw new Error("the empty history must never imply non-propagation: " + JSON.stringify(statusText));
+  }
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.retrieveSourceStatus["gossipgrid-0"] !== "unavailable" || s.retrieveSourceStatus["gossipgrid-1"] !== "unavailable") {
+    throw new Error("source statuses must be accounted as unavailable: " + JSON.stringify(s.retrieveSourceStatus));
+  }
+  if (s.retrieveComplete) throw new Error("an all-unavailable session must never be complete: " + JSON.stringify(s));
+  // No retrieval request is even issued (nothing is retrievable) — Retry is
+  // offered for when a source becomes observable; Continue is not (nothing
+  // pending to resume).
+  const c = await ctx.counters();
+  if (c.telRequests !== 1) throw new Error("no retrieval request may be issued for an all-unavailable session: " + JSON.stringify(c));
+  if (await ctx.eval("document.getElementById('live-continue').hidden") !== true) {
+    throw new Error("Continue must be hidden when nothing is pending");
+  }
+  if (await ctx.eval("document.getElementById('live-retrieve').hidden")) {
+    throw new Error("Retry must be offered in Live");
+  }
+});
+
+scenario("live.retrieval_outcome_empty_never_conceals_membership_gaps", async (ctx) => {
+  // Defect 3b negative control: an EMPTY matching-event history must not
+  // conceal incomplete membership. One source is fully observed and scanned,
+  // but the aggregation cap omitted member rows — the outcome must be the
+  // honest incomplete-coverage disclosure, never a plain "empty" claim.
+  const msgId = SEL_MSG_A;
+  const evs = [];
+  for (let s = 1; s <= 10; s++) evs.push(selEv(s, "unrelated-" + s));
+  const view = telView([
+    telReplica("gossipgrid-0", selPage(evs, { first: 1, last: 10, count: 10 }),
+      { is_local: true, discovery_state: "local" }),
+  ], { omitted_member_count: 2 });
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "no matches but omitted members", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", views: [view] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await disableAutoRefresh(ctx);
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 8000, "initial snapshot loaded");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state !== 'retrieving'", 15000, "automatic run settled");
+  const outcome = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.retrievalOutcome())"));
+  if (outcome.state === "empty") {
+    throw new Error("an empty history must NEVER conceal incomplete membership: " + JSON.stringify(outcome));
+  }
+  if (outcome.state !== "partial") {
+    throw new Error("incomplete membership with no matches must report partial coverage: " + JSON.stringify(outcome));
+  }
+  const statusText = await ctx.eval("document.getElementById('live-retrieval-status').textContent");
+  if (statusText.indexOf("membership coverage was incomplete") < 0) {
+    throw new Error("the outcome must disclose the membership gap: " + JSON.stringify(statusText));
+  }
+  if (statusText.indexOf("does NOT mean the message was never propagated") < 0) {
+    throw new Error("the empty history must never imply non-propagation: " + JSON.stringify(statusText));
+  }
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.retrieveMembership.omitted !== 2) {
+    throw new Error("the omitted members must stay accounted: " + JSON.stringify(s.retrieveMembership));
+  }
+});
+
+scenario("live.retrieval_hidden_cancel_refreshes_feedback_and_restart_is_isolated", async (ctx) => {
+  // Defects 3c/3d regression: hiding the document cancels the in-flight
+  // automatic retrieval — the Live feedback must refresh IMMEDIATELY to the
+  // honest cancelled state (never a stale "Retrieving…" line). Restarting
+  // the SAME message afterwards starts a NEW run whose generation guards the
+  // obsolete continuation: the cancelled run's delayed response can never
+  // stop or advance the newer run, and it leaves no request fallout.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "cancellation-isolated retained history", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", ms: 1200, views: selBuildStream(10, { 3: msgId }) },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await disableAutoRefresh(ctx);
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 15000, "initial snapshot loaded");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await ctx.waitFor(
+    "document.getElementById('live-retrieval-status').textContent.indexOf('Retrieving retained history') === 0",
+    5000, "in-flight progress visible in Live");
+  // Hide the document: the existing cancellation path fires.
+  await ctx.eval(
+    "(function(){ Object.defineProperty(document, 'hidden', {value:true, writable:true, configurable:true});" +
+    " document.dispatchEvent(new Event('visibilitychange')); })()");
+  // The Live feedback refreshes IMMEDIATELY to the honest cancelled state.
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'cancelled'", 5000, "cancelled outcome rendered");
+  const statusText = await ctx.eval("document.getElementById('live-retrieval-status').textContent");
+  if (statusText.indexOf("cancelled") < 0) {
+    throw new Error("the cancelled outcome must be disclosed in Live: " + JSON.stringify(statusText));
+  }
+  if (await ctx.eval("window.GossipGridSelectedHistory.stats().retrieving")) {
+    throw new Error("the cancelled retrieval must not stay in flight");
+  }
+  if (await ctx.eval("document.getElementById('live-continue').hidden")) {
+    throw new Error("Continue must be offered to resume the cancelled session");
+  }
+  const c1 = await ctx.counters();
+  if (c1.telRequests !== 2) throw new Error("expected initial + the cancelled retrieval request: " + JSON.stringify(c1));
+  // Restore visibility: the normal polling resumes (and owns the slot).
+  await ctx.eval(
+    "(function(){ delete document.hidden; document.dispatchEvent(new Event('visibilitychange')); })()");
+  // Restart the SAME message through the real entry point: a NEW automatic
+  // run must take over cleanly (the obsolete run is generation-inert).
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  // The resumed run coordinates with the restored live poll through the
+  // SAME bounded slot handoff, then completes the session.
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'complete'", 20000, "restarted retrieval completed");
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqs = hist.map((h) => h.event.seq);
+  if (seqs.join(",") !== "3") throw new Error("the restarted run must merge the retained match: " + JSON.stringify(seqs));
+  // No request fallout: initial + cancelled retrieval + restored poll +
+  // restarted retrieval — exactly four. The obsolete continuation issued
+  // nothing extra and never advanced the newer run early.
+  //
+  // telMaxConcurrent is deliberately NOT asserted here: the aborted
+  // retrieval's stub handler keeps serving its scripted delay AFTER the
+  // browser cancelled the request, so the stub still counts it as in
+  // flight while the restored poll runs — a stub-side artifact, not an
+  // app-side overlap. The app never issues a second request while one is
+  // live; the strict peak-of-one proof lives in
+  // live.auto_retrieval_waits_for_live_poll_and_retrieves, where no abort
+  // occurs and the handler overlap cannot be an artifact.
+  const c2 = await ctx.counters();
+  if (c2.telRequests !== 4) {
+    throw new Error("the obsolete run must leave no request fallout: " + JSON.stringify(c2));
+  }
+});
+
+scenario("live.retrieval_refreshes_stale_replay_snapshot", async (ctx) => {
+  // Defect 4a regression: an explicit View propagation / Retry action must
+  // make newly retrieved history available in the PREPARED replay — even
+  // when playback is already in Replay mode carrying a stale snapshot from
+  // before the retrieval. Speed and presentation preferences persist.
+  const msgId = SEL_MSG_A;
+  propHooks(ctx, 30, 10);
+  await ctx.ctl({
+    cluster: healthy3(),
+    messages: { total: 1, messages: [
+      { id: msgId, body: "stale-replay retained history", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    // ms:1500 per-request delay (same pattern as the never_mutates scenario):
+    // the initial telemetry fetch stays in flight long enough that the
+    // healthy-cluster piggyback — and any poll fired before disableAutoRefresh
+    // takes effect — is deduplicated by telLoadTelemetry's overlap guard. The
+    // load phase is then DETERMINISTICALLY exactly ONE script view (the
+    // snapshot), so the retrieval that follows always maps to the seq-5 page.
+    // Without the delay the fast initial fetch races the piggyback and
+    // intermittently consumes the retrieval's page (the app itself is correct;
+    // this only stabilizes the sequential-script fixture).
+    telemetry: { mode: "script", ms: 1500, views: selBuildStream(60, { 5: msgId, 55: msgId }) },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await disableAutoRefresh(ctx);
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 50", 15000, "initial snapshot loaded");
+  // Select the message through the ACTUAL row (seeds the visible seq-55
+  // event), then enter Replay through the actual control: the snapshot is
+  // built from the CURRENT (single-event) history.
+  await realClickSelector(ctx, "#tab-btn-messages");
+  await ctx.waitFor(msgsTabActiveExpr, 5000, "Messages tab active");
+  await realClickSelector(ctx, "#msg-list li:nth-child(1) .msg-id");
+  await ctx.waitFor("window.GossipGridSelectedHistory.selected() === " + JSON.stringify(msgId), 5000, "message selected");
+  // Precondition: the selection seeded EXACTLY the visible match (seq 55)
+  // from the loaded snapshot window (seq 11..60); the older seq-5 match is
+  // reachable ONLY through retrieval. If a stray telemetry fetch had
+  // consumed the older scripted page before the selection, the seed would
+  // be the wrong event — fail here with the actual seed instead of a
+  // confusing timeout further downstream.
+  const seedSeqs = JSON.parse(await ctx.eval(
+    "JSON.stringify(window.GossipGridSelectedHistory.history().map(function(h){ return h.event.seq; }))"));
+  if (seedSeqs.join(",") !== "55") {
+    throw new Error("the selection must seed exactly the visible seq-55 match (scripted view misalignment?): " + JSON.stringify(seedSeqs));
+  }
+  await realClickSelector(ctx, "#tab-btn-live");
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await realClickSelector(ctx, "#prop-mode-replay");
+  await ctx.waitFor("window.GossipGridPropagation.state().pauseReason === 'replay-complete'", 8000, "stale single-event replay settles");
+  let st = await propState(ctx);
+  if (st.mode !== "replay" || st.snapshotCount !== 1) {
+    throw new Error("the stale replay snapshot must hold the single pre-retrieval event: " + JSON.stringify(st));
+  }
+  // User preferences: a non-default speed and the Detailed presentation.
+  await ctx.eval(
+    "(function(){ var sel = document.getElementById('prop-speed');" +
+    " sel.value = '0.5'; sel.dispatchEvent(new Event('change', {bubbles: true})); })()");
+  await realClickSelector(ctx, "#prop-presentation-detailed");
+  await ctx.waitFor("window.GossipGridPropagation.state().presentation === 'detailed'", 5000, "detailed presentation active");
+  // Explicit View propagation on the still-selected message: the automatic
+  // run retrieves the OLDER matching event (seq 5) and must REFRESH the
+  // stale replay snapshot so the new history is available in the prepared
+  // replay.
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'complete'", 15000, "retrieval completed");
+  try {
+    await ctx.waitFor("window.GossipGridPropagation.state().snapshotCount === 2", 8000, "stale replay snapshot refreshed from the retrieved history");
+  } catch (e) {
+    // Rich failure diagnostics: the full playback + session + outcome state
+    // at the timeout, so a failure pinpoints WHICH precondition of the
+    // refresh broke (an actively-playing guard, a missing merge, a stale
+    // session) instead of only reporting the timeout.
+    const diag = JSON.parse(await ctx.eval(
+      "(function(){ var H = window.GossipGridSelectedHistory; var P = window.GossipGridPropagation;" +
+      " var ps = P.state(); var st = H.stats(); var o = H.retrievalOutcome();" +
+      " return JSON.stringify({" +
+      " prop: {active: ps.active, mode: ps.mode, playing: ps.playing, snapshotCount: ps.snapshotCount," +
+      "  cursor: ps.cursor, pauseReason: ps.pauseReason, presentedCount: ps.presentedCount," +
+      "  presentation: ps.presentation, speed: ps.speed}," +
+      " session: {historyCount: st.historyCount, retrieving: st.retrieving, pages: st.retrievePagesDone," +
+      "  reqs: st.retrieveRequestsDone, budget: st.retrieveBudgetExhausted, complete: st.retrieveComplete," +
+      "  pending: st.hasPendingSources, srcStatus: st.retrieveSourceStatus, membership: st.retrieveMembership," +
+      "  errors: st.retrieveErrors}," +
+      " outcome: {state: o.state, text: o.text, canContinue: o.canContinue}," +
+      " histSeqs: H.history().map(function(h){ return h.event.seq; }), selected: H.selected() }); })()"));
+    const c = await ctx.counters();
+    throw new Error(e.message + " | diag: " + JSON.stringify(diag) + " | counters: " + JSON.stringify(c));
+  }
+  st = await propState(ctx);
+  if (st.mode !== "replay" || st.snapshotCount !== 2) {
+    throw new Error("the refreshed replay must cover the newly retrieved history: " + JSON.stringify(st));
+  }
+  if (st.speed !== 0.5) throw new Error("the speed preference must persist across the refresh: " + JSON.stringify(st));
+  if (st.presentation !== "detailed") throw new Error("the presentation preference must persist across the refresh: " + JSON.stringify(st));
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqs = hist.map((h) => h.event.seq).sort((a, b) => a - b);
+  if (seqs.join(",") !== "5,55") throw new Error("retrieval merge failed: " + JSON.stringify(seqs));
+  const c = await ctx.counters();
+  if (c.telRequests !== 3) throw new Error("expected initial + 2 retrieval pages, got: " + JSON.stringify(c));
+});
+
+scenario("live.retrieval_never_mutates_active_replay", async (ctx) => {
+  // Defect 4b negative control: an ACTIVE (playing) replay snapshot must
+  // NEVER be mutated by retrieval completion — the bounded-snapshot
+  // semantics stay intact even though the retrieval grew the underlying
+  // history. The NEXT replay picks up the newer events.
+  //
+  // Entry point: the in-Live "Retrieve history" action (the Retrieve/Retry
+  // control) — NOT the Messages-row View-propagation button. That button
+  // navigates through the Messages tab, and LEAVING the Live view SUSPENDS
+  // playback by the established rule (playback never runs where the user
+  // cannot see it, and it never silently auto-resumes) — so a retrieval
+  // started from the Messages row can never overlap an ACTIVELY PLAYING
+  // snapshot. Only an in-Live action keeps the user on the Live view and
+  // the replay genuinely playing while the retrieval runs.
+  //
+  // The active window is made genuinely observable with THREE visible
+  // matching events (a MULTI-event snapshot) and a LONG per-event dwell:
+  // playback stays actively playing across the whole retrieval, which
+  // completes well inside the first event's dwell. A single-event snapshot
+  // would settle to replay-complete within one animation frame — the dwell
+  // only paces events WITHIN a snapshot — so it cannot demonstrate an
+  // active window at all.
+  const msgId = SEL_MSG_A;
+  propHooks(ctx, 8000, 50); // a LONG dwell keeps the replay actively playing
+  await ctx.ctl({
+    cluster: healthy3(),
+    messages: { total: 1, messages: [
+      { id: msgId, body: "active-replay retained history", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", ms: 1500, views: selBuildStream(60, { 5: msgId, 55: msgId, 58: msgId, 59: msgId }) },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await disableAutoRefresh(ctx);
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 50", 15000, "initial snapshot loaded");
+  await realClickSelector(ctx, "#tab-btn-messages");
+  await ctx.waitFor(msgsTabActiveExpr, 5000, "Messages tab active");
+  await realClickSelector(ctx, "#msg-list li:nth-child(1) .msg-id");
+  await ctx.waitFor("window.GossipGridSelectedHistory.selected() === " + JSON.stringify(msgId), 5000, "message selected");
+  // Precondition: the selection seeded the THREE visible matches (seq
+  // 55/58/59 — the older seq-5 match is reachable ONLY through retrieval).
+  const seedSeqs = JSON.parse(await ctx.eval(
+    "JSON.stringify(window.GossipGridSelectedHistory.history().map(function(h){ return h.event.seq; }))"));
+  if (seedSeqs.slice().sort((a, b) => a - b).join(",") !== "55,58,59") {
+    throw new Error("the selection must seed the three visible matches (scripted view misalignment?): " + JSON.stringify(seedSeqs));
+  }
+  await realClickSelector(ctx, "#tab-btn-live");
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  // Enter Replay: the three-event snapshot starts PLAYING (long dwell).
+  await realClickSelector(ctx, "#prop-mode-replay");
+  await ctx.waitFor("window.GossipGridPropagation.state().mode === 'replay' && window.GossipGridPropagation.state().playing === true", 5000, "active replay playing");
+  let st = await propState(ctx);
+  if (st.snapshotCount !== 3) {
+    throw new Error("the active replay must start from the three visible matches: " + JSON.stringify(st));
+  }
+  // Explicit retrieval action IN LIVE while the replay is actively playing
+  // (the user never leaves the Live view, so playback is NOT suspended):
+  // the retrieval grows the history (~3 s across its two scripted pages,
+  // well inside the 8 s per-event dwell), but the ACTIVE snapshot must not
+  // change.
+  if (await ctx.eval("document.getElementById('live-retrieve').hidden")) {
+    throw new Error("the Retrieve action must be offered in Live before the first retrieval");
+  }
+  await realClickSelector(ctx, "#live-retrieve");
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'complete'", 20000, "retrieval completed during active replay");
+  st = await propState(ctx);
+  if (st.snapshotCount !== 3) {
+    throw new Error("an ACTIVELY PLAYING replay snapshot must never be mutated by retrieval: " + JSON.stringify(st));
+  }
+  if (st.mode !== "replay" || !st.playing) {
+    throw new Error("the active replay must keep playing undisturbed: " + JSON.stringify(st));
+  }
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.historyCount !== 4) throw new Error("the history must have grown despite the untouched snapshot: " + JSON.stringify(s));
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqs = hist.map((h) => h.event.seq).sort((a, b) => a - b);
+  if (seqs.join(",") !== "5,55,58,59") throw new Error("retrieval merge failed: " + JSON.stringify(seqs));
+  // The NEXT replay picks up the newer history: switching out of replay and
+  // back builds a FRESH bounded snapshot from the grown history — the other
+  // half of the bounded-snapshot contract (the active snapshot itself was
+  // never touched).
+  await realClickSelector(ctx, "#prop-mode-follow");
+  await ctx.waitFor("window.GossipGridPropagation.state().mode === 'follow'", 5000, "switched to follow");
+  await realClickSelector(ctx, "#prop-mode-replay");
+  await ctx.waitFor("window.GossipGridPropagation.state().snapshotCount === 4", 5000, "the next replay covers the retrieved history");
+});
+
+scenario("live.view_propagation_healthy_end_to_end", async (ctx) => {
+  // Defect 5: the COMPLETE intended user experience on a HEALTHY,
+  // source-consistent cluster fixture — real click on an actual message
+  // row's View-propagation button, automatic navigation to Live, retained
+  // events retrieved, replay prepared, and the recorded insertion ANIMATED
+  // between two valid rendered replicas (moving dot observed in flight,
+  // final mark + ring geometry between the replicas' rendered positions).
+  const msgId = PROP_MSG;
+  const STREAM_C = "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e5f6";
+  // The recorded propagation story across the healthy 3-replica topology:
+  // gossipgrid-0 stores and sends; gossipgrid-1 confirms the insertion;
+  // gossipgrid-2 is observed healthy with no matching events. Every source
+  // is observed (source-consistent), so the retrieval can be complete.
+  const storyView = telView([
+    telReplica("gossipgrid-0", telPage(SEL_STREAM, [
+      telEvent({ stream_id: SEL_STREAM, seq: 1, timestamp: "2026-12-04T12:00:01Z", node_id: "gossipgrid-0", kind: "message_local", outcome: "stored", message_id: msgId }),
+      telEvent({ stream_id: SEL_STREAM, seq: 2, timestamp: "2026-12-04T12:00:02Z", node_id: "gossipgrid-0", kind: "gossip_delivery", outcome: "attempted", message_id: msgId, peer: "gossipgrid-1", attempt: 1 }),
+      telEvent({ stream_id: SEL_STREAM, seq: 3, timestamp: "2026-12-04T12:00:04Z", node_id: "gossipgrid-0", kind: "gossip_delivery", outcome: "acknowledged", message_id: msgId, peer: "gossipgrid-1" }),
+    ], { first_seq: 1, last_seq: 3, count: 3 }), { is_local: true, discovery_state: "local" }),
+    telReplica("gossipgrid-1", telPage(PROP_STREAM_B, [
+      telEvent({ stream_id: PROP_STREAM_B, seq: 1, timestamp: "2026-12-04T12:00:03Z", node_id: "gossipgrid-1", kind: "gossip_inbound", outcome: "inserted", message_id: msgId, peer: "gossipgrid-0" }),
+      telEvent({ stream_id: PROP_STREAM_B, seq: 2, timestamp: "2026-12-04T12:00:05Z", node_id: "gossipgrid-1", kind: "gossip_inbound", outcome: "duplicate", message_id: msgId, peer: "gossipgrid-0" }),
+    ], { first_seq: 1, last_seq: 2, count: 2 })),
+    telReplica("gossipgrid-2", telPage(STREAM_C, [], {})),
+  ]);
+  propHooks(ctx, 300, 500); // observable dwell + a dot animation in flight
+  await ctx.ctl({
+    cluster: healthy3(),
+    messages: { total: 1, messages: [
+      { id: msgId, body: "healthy end-to-end propagation message", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", views: [storyView] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await disableAutoRefresh(ctx);
+  // HEALTHY topology baseline: three rendered replicas, no error overlay.
+  await ctx.waitFor("document.querySelectorAll('#cv-nodes .cv-node').length === 3", 8000, "healthy topology rendered");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 5", 8000, "initial snapshot loaded");
+  // Every successful cluster-view load piggybacks ONE coordinated
+  // telemetry refresh (established Milestone 6B behavior), and whether
+  // that piggyback fires depends only on fetch-completion timing (the
+  // overlap guard). Settle briefly so any in-flight piggyback completes
+  // and is counted, then capture the baseline: the final assertion must
+  // isolate the RETRIEVAL's own request accounting from the piggyback's
+  // timing-dependent total. Polling stays disabled, so no further
+  // cluster-view fetch (and therefore no further piggyback) can occur.
+  await sleep(250);
+  const telBaseline = (await ctx.counters()).telRequests;
+  // THE entry point: a real click on the actual message row's button.
+  await liveViewPropagationClick(ctx, 1);
+  // Automatic navigation to Live.
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated automatically");
+  const selected = await ctx.eval("window.GossipGridSelectedHistory.selected()");
+  if (selected !== msgId) throw new Error("View propagation must select the message: " + JSON.stringify(selected));
+  // Retained events retrieved automatically to a COMPLETE outcome.
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'complete'", 15000, "retained events retrieved");
+  if (!await ctx.isVisible("#live-retrieval")) {
+    throw new Error("the retrieval disclosure must be visible in Live");
+  }
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  if (hist.length !== 5) throw new Error("the full recorded story must be in the history: " + JSON.stringify(hist.map((h) => h.event.seq)));
+  // Replay prepared from the retrieved history.
+  await ctx.waitFor("window.GossipGridPropagation.state().mode === 'replay' && window.GossipGridPropagation.state().snapshotCount === 5", 8000, "replay prepared");
+  // THE recorded insertion ANIMATES between two valid rendered replicas:
+  // the moving dot is observed IN FLIGHT traveling toward the receiver.
+  const p0 = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.positionOf('gossipgrid-0'))"));
+  const p1 = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridTopology.positionOf('gossipgrid-1'))"));
+  await ctx.waitFor("document.querySelectorAll('#cv-prop-dots circle.cv-prop-dot').length === 1", 8000, "insertion dot animating");
+  const dotAt = () => ctx.eval(
+    "(function(){ var d = document.querySelector('#cv-prop-dots circle.cv-prop-dot');" +
+    " return d ? {x: +d.getAttribute('cx'), y: +d.getAttribute('cy')} : null; })()");
+  const d1 = await dotAt();
+  await sleep(120);
+  const d2 = await dotAt();
+  if (!d1 || !d2) throw new Error("the moving dot must animate in flight");
+  const distTo = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+  if (!(distTo(d2, p1) < distTo(d1, p1))) {
+    throw new Error("the dot must travel toward the receiving replica: d1=" + JSON.stringify(d1) + " d2=" + JSON.stringify(d2) + " p1=" + JSON.stringify(p1));
+  }
+  if (!(distTo(d1, p0) < distTo(p0, p1) * 0.5)) {
+    throw new Error("the dot must start near the sending replica: d1=" + JSON.stringify(d1) + " p0=" + JSON.stringify(p0));
+  }
+  // The replay settles with the full accounted story: the two non-routine
+  // events stepped (stored + inserted), the three routine events summarized.
+  await ctx.waitFor("window.GossipGridPropagation.state().pauseReason === 'replay-complete'", 15000, "replay settled");
+  const st = await propState(ctx);
+  if (st.presentedCount !== 2 || st.summarizedCount !== 3 || st.cursor !== 5) {
+    throw new Error("the replay must step the story events and summarize the routine ones: " + JSON.stringify(st));
+  }
+  // The FINAL rendered marks: the stored ring ON the origin and the
+  // insertion path + ring BETWEEN the two valid rendered replicas.
+  const dom = await propDomMarks(ctx);
+  if (dom.length !== 2) throw new Error("expected the stored + inserted marks, got " + dom.length + ": " + JSON.stringify(dom));
+  const near = (a, b) => Math.abs(a - b) < 0.5;
+  const byRep = {};
+  dom.forEach((m) => { byRep[m.rep] = m; });
+  const stored = byRep.stored;
+  if (!stored || !stored.ring || stored.line) throw new Error("stored must draw a ring and no path: " + JSON.stringify(stored));
+  if (!near(stored.ring.cx, p0.x) || !near(stored.ring.cy, p0.y)) throw new Error("stored ring not on the origin: " + JSON.stringify(stored));
+  const inserted = byRep.inserted;
+  if (!inserted || !inserted.line || !inserted.ring) throw new Error("inserted must draw a path and a ring: " + JSON.stringify(inserted));
+  if (!near(inserted.line.x1, p0.x) || !near(inserted.line.y1, p0.y) ||
+      !near(inserted.line.x2, p1.x) || !near(inserted.line.y2, p1.y)) {
+    throw new Error("the insertion must animate between the two valid rendered replicas (sender -> receiver): " + JSON.stringify(inserted));
+  }
+  if (!near(inserted.ring.cx, p1.x) || !near(inserted.ring.cy, p1.y)) throw new Error("the insertion ring must be on the receiver: " + JSON.stringify(inserted));
+  // The retrieval adds EXACTLY ONE telemetry request on top of the
+  // pre-click baseline: no duplicate, no overrun, and no extra retrieval
+  // action. (The absolute total is intentionally not asserted — the
+  // piggybacked cluster-view telemetry refresh is timing-dependent and
+  // unrelated to the retrieval's own accounting.)
+  const c = await ctx.counters();
+  if (c.telRequests !== telBaseline + 1) {
+    throw new Error("the retrieval must add exactly one request (baseline " + telBaseline + "): " + JSON.stringify(c));
+  }
+});
+
 scenario("tabs.draft_text_selections_filters_survive_tab_changes", async (ctx) => {
   // Strengthened (architect review): the scenario now ACTUALLY verifies
   // draft text, selections (message + replica), telemetry filters (message
@@ -7956,6 +9075,154 @@ scenario("selmsg.live_selected_panel_shows_real_records_and_honest_unavailable",
   if (submitted.indexOf("from gossipgrid-0") < 0) {
     throw new Error("the submitted origin must be shown: " + submitted);
   }
+});
+
+// Boundary Condition Regression Tests (2026-12-10)
+// These test the three independently reproduced boundary conditions.
+
+scenario("live.auto_retrieval_budget_during_slot_wait_reports_budget_not_not_retrieved", async (ctx) => {
+  // BC1 regression: when the automatic budget expires while waiting for the
+  // shared request slot, BEFORE a retrieval session exists, the outcome must
+  // be "budget_exhausted" — NOT "not_retrieved". The actual run termination
+  // reason is preserved independently of whether a retrieval session exists.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "budget-during-slot-wait test", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    // Slow telemetry: the live poll will hold the slot for 3 seconds.
+    telemetry: { mode: "slow", ms: 3000, fixture: selBuildStream(10, { 3: msgId })[0] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await disableAutoRefresh(ctx);
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 20000, "initial snapshot loaded");
+  // Start a live poll that owns the slot for ~3 s.
+  await ctx.eval("window.GossipGridTelemetry.reload();");
+  // Set a very short budget (100 ms) — it will expire while waiting for the slot.
+  await ctx.eval("window.GossipGridTestHooks = { selMsgAutoBudgetMs: 100 };");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  // The run should enter waiting state (slot is occupied by the live poll).
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'waiting'", 5000, "waiting for slot");
+  // Wait for the budget to expire (100 ms) and the run to stop.
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'budget_exhausted'", 10000, "budget exhausted during wait");
+  // Verify the outcome is budget_exhausted, NOT not_retrieved.
+  const outcome = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.retrievalOutcome())"));
+  if (outcome.state !== "budget_exhausted") {
+    throw new Error("budget expiry during slot wait must report budget_exhausted, not " + outcome.state);
+  }
+  if (outcome.state === "not_retrieved") {
+    throw new Error("budget expiry must NOT be misreported as not_retrieved");
+  }
+  // Verify Retry is offered ( meaningful control when no resumable session exists).
+  if (await ctx.eval("document.getElementById('live-retrieve').hidden")) {
+    throw new Error("Retry must be offered after budget expiry during slot wait");
+  }
+});
+
+scenario("live.auto_retrieval_obsolete_waiter_does_not_corrupt_new_run", async (ctx) => {
+  // BC2 regression: an obsolete waiter's timeout must NOT alter a newer run's
+  // shared state. All shared-state mutations are guarded by run identity.
+  // Obsolete waiters are cancelled immediately rather than accumulating.
+  const msgId = SEL_MSG_A;
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "obsolete-waiter test", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    // Slow telemetry: the live poll will hold the slot for 5 seconds.
+    telemetry: { mode: "slow", ms: 5000, fixture: selBuildStream(10, { 3: msgId, 7: msgId })[0] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await disableAutoRefresh(ctx);
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 20000, "initial snapshot loaded");
+  // Start a live poll that owns the slot for ~5 s.
+  await ctx.eval("window.GossipGridTelemetry.reload();");
+  // Start the first automatic run with a budget that will expire during the wait.
+  await ctx.eval("window.GossipGridTestHooks = { selMsgAutoBudgetMs: 200 };");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  // Wait for the first run to enter waiting state.
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'waiting'", 5000, "first run waiting");
+  // Cancel the first run (this should immediately cancel its waiter).
+  await ctx.eval("window.GossipGridSelectedHistory.deselect();");
+  await ctx.waitFor("window.GossipGridSelectedHistory.selected() === ''", 2000, "deselected");
+  // Immediately restart the same message with a fresh, longer budget.
+  await ctx.eval("window.GossipGridTestHooks = { selMsgAutoBudgetMs: 10000 };");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated again");
+  // The new run should enter waiting state (slot still occupied by the live poll).
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'waiting'", 5000, "new run waiting");
+  // Wait for the live poll to release the slot (5 s). The new run should
+  // then retrieve successfully. The obsolete waiter from the first run should
+  // have been cancelled immediately and must NOT corrupt the new run's state.
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'complete'", 20000, "new run completed after slot freed");
+  // Verify the retrieval completed successfully.
+  const outcome = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.retrievalOutcome())"));
+  if (outcome.state !== "complete") {
+    throw new Error("new run must complete successfully, got: " + outcome.state);
+  }
+  // Verify the history was retrieved.
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  const seqs = hist.map((h) => h.event.seq).sort((a, b) => a - b);
+  if (seqs.join(",") !== "3,7") throw new Error("retrieval merge failed: " + JSON.stringify(seqs));
+});
+
+scenario("live.retrieval_outcome_empty_with_gap_source_is_partial_not_empty", async (ctx) => {
+  // BC3 regression: an empty matching-event history with a terminal source
+  // status of "gap" must be classified as "partial" — NOT "empty". Retrieval
+  // completeness is checked before concluding an empty outcome. Explicit
+  // disclosure of gaps is preserved even when zero matching events were retrieved.
+  const msgId = SEL_MSG_A;
+  // Create a stream with events that do NOT match the selected message, but
+  // with gap_before_cursor=true to simulate a history gap.
+  const events = [];
+  for (let s = 1; s <= 10; s++) events.push(selEv(s, "unrelated-" + s));
+  const snapshot = telView([telReplica("gossipgrid-0",
+    selPage(events.slice(), { first: 1, last: 10, count: 10 }),
+    { is_local: true, discovery_state: "local" })]);
+  const gapPage = telView([telReplica("gossipgrid-0",
+    selPage(events.slice(), { first: 1, last: 10, count: 10 }, { gap_before_cursor: true }))]);
+  await ctx.ctl({
+    cluster: "error:500",
+    messages: { total: 1, messages: [
+      { id: msgId, body: "empty-with-gap test", origin: "gossipgrid-0", created_at: "2026-12-04T12:00:00Z" },
+    ] },
+    telemetry: { mode: "script", views: [snapshot, gapPage] },
+    resetCounters: true,
+  });
+  await ctx.goto("/");
+  await ctx.waitFor("document.querySelectorAll('#tel-events tr').length === 10", 8000, "initial snapshot loaded");
+  await liveViewPropagationClick(ctx, 1);
+  await ctx.waitFor(liveTabActiveExpr, 5000, "Live tab activated");
+  // Wait for the retrieval to complete.
+  await ctx.waitFor("window.GossipGridSelectedHistory.retrievalOutcome().state === 'partial'", 15000, "partial outcome (gap with empty history)");
+  // Verify the outcome is "partial", NOT "empty".
+  const outcome = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.retrievalOutcome())"));
+  if (outcome.state !== "partial") {
+    throw new Error("empty history with gap source must be partial, not " + outcome.state);
+  }
+  if (outcome.state === "empty") {
+    throw new Error("empty history with gap source must NOT be classified as empty");
+  }
+  // Verify the status text discloses the incomplete source outcome.
+  const statusText = await ctx.eval("document.getElementById('live-retrieval-status').textContent");
+  if (statusText.indexOf("incomplete outcomes") < 0 && statusText.indexOf("gap") < 0) {
+    throw new Error("the outcome must disclose the gap: " + JSON.stringify(statusText));
+  }
+  // Verify the source status is "gap".
+  const s = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.stats())"));
+  if (s.retrieveSourceStatus["gossipgrid-0"] !== "gap") {
+    throw new Error("the source status must stay 'gap': " + JSON.stringify(s.retrieveSourceStatus));
+  }
+  // Verify the history is indeed empty.
+  const hist = JSON.parse(await ctx.eval("JSON.stringify(window.GossipGridSelectedHistory.history())"));
+  if (hist.length !== 0) throw new Error("history must be empty: " + hist.length);
+  // Verify the retrieval is not marked complete.
+  if (s.retrieveComplete) throw new Error("a gap must never be reported complete: " + JSON.stringify(s));
 });
 
 // --- Main -------------------------------------------------------------------
